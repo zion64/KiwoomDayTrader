@@ -1,7 +1,9 @@
 // ============================================================================
 // 파일명: SystemRuntimeSettings.swift
-// 생성일시: 2026-12-26 00:48:00
-// 설명: 대상 거래소(KRX/NXT/SOR), NXT 프리마켓(08:00~08:50) 허용 옵션, 공식 API 엔드포인트 및 장 운영 시각 설정 모듈
+// 설명: 대상 거래소(KRX/NXT/SOR), NXT 프리마켓, 공식 API 엔드포인트, API 호출기록 로깅 스위치 및 장 운영 시각 설정 모듈
+// 변경이력:
+// 1. 2026-12-26 00:48, 대상 거래소(KRX/NXT/SOR), NXT 프리마켓(08:00~08:50) 허용 옵션 및 공식 API 엔드포인트 설정
+// 2. 2026-12-26 21:58, 시스템 설정 내 API 호출기록 로깅 토글(enableApiCallLogging) 옵션 추가
 // ============================================================================
 
 import Foundation
@@ -19,12 +21,13 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
     var productionWebSocketURL: String
     var mockWebSocketURL: String
     
-    // 2. REST API 세부 엔드포인트
+    // 2. REST API 세부 엔드포인트 및 호출 로깅
     var tokenEndpoint: String
     var orderEndpoint: String
     var accountEndpoint: String
     var chartEndpoint: String
     var stockInfoEndpoint: String
+    var enableApiCallLogging: Bool
     
     // 3. 거래비용 및 주문 안전 마진
     var roundTripCostPercent: Double
@@ -51,6 +54,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         accountEndpoint: String,
         chartEndpoint: String,
         stockInfoEndpoint: String,
+        enableApiCallLogging: Bool = true,
         roundTripCostPercent: Double,
         buySafetyMarginPercent: Double,
         marketOpenHour: Int,
@@ -72,6 +76,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         self.accountEndpoint = accountEndpoint
         self.chartEndpoint = chartEndpoint
         self.stockInfoEndpoint = stockInfoEndpoint
+        self.enableApiCallLogging = enableApiCallLogging
         self.roundTripCostPercent = roundTripCostPercent
         self.buySafetyMarginPercent = buySafetyMarginPercent
         self.marketOpenHour = marketOpenHour
@@ -82,7 +87,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         self.marketCloseMinute = marketCloseMinute
     }
     
-    /// 구버전 JSON 백업 파일에서 NXT 프리마켓 필드가 누락된 경우에도 안전하게 디코딩하는 생성자
+    /// 구버전 JSON 백업 파일에서 신규 필드가 누락된 경우에도 안전하게 디코딩하는 생성자
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         exchangeOption = try container.decode(TradingExchangeOption.self, forKey: .exchangeOption)
@@ -97,6 +102,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         accountEndpoint = try container.decode(String.self, forKey: .accountEndpoint)
         chartEndpoint = try container.decode(String.self, forKey: .chartEndpoint)
         stockInfoEndpoint = try container.decode(String.self, forKey: .stockInfoEndpoint)
+        enableApiCallLogging = try container.decodeIfPresent(Bool.self, forKey: .enableApiCallLogging) ?? true
         roundTripCostPercent = try container.decode(Double.self, forKey: .roundTripCostPercent)
         buySafetyMarginPercent = try container.decode(Double.self, forKey: .buySafetyMarginPercent)
         marketOpenHour = try container.decode(Int.self, forKey: .marketOpenHour)
@@ -123,6 +129,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
             accountEndpoint: "/api/dostk/acnt",
             chartEndpoint: "/api/dostk/chart",
             stockInfoEndpoint: "/api/dostk/stkinfo",
+            enableApiCallLogging: true,
             roundTripCostPercent: 0.20,
             buySafetyMarginPercent: 0.05,
             marketOpenHour: 9,

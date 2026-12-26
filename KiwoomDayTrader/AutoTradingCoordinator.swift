@@ -1,11 +1,12 @@
 // ============================================================================
 // 파일명: AutoTradingCoordinator.swift
-// 설명: 실시간 시세 스트림·자동매매 주문 엔진 조율, 위험·스팩 차단, 급락장 방어 및 개별 종목 수동 매수·매도 실행 모듈
+// 설명: 실시간 시세 스트림·자동매매 주문 엔진 조율, 위험·스팩 차단, 급락장 방어, 수동 매수·매도 및 API 호출 URL 로그 기록 모듈
 // 변경이력:
 // 1. 2026-12-26 12:43, 모든 원화 금액 로그 및 알림을 천 단위 콤마 형식으로 표준화
 // 2. 2026-12-26 18:45, 관리·거래정지·투자주의/경고/위험·환기·스팩(SPAC) 종목 신규 매수 원천 차단 가드 추가
 // 3. 2026-12-26 18:55, 코스피·코스닥 시장 국면 '급락 경계' 판정 시 해당 시장 소속 종목 신규 매수 자동 방어 가드 추가
 // 4. 2026-12-26 19:42, 개별 종목 카드에서 지정가·시장가 수동 매수 및 수동 매도를 즉시 실행하는 placeManualOrder 메서드 추가
+// 5. 2026-12-26 21:58, 키움 REST API 호출 URL 및 요청·응답 내역을 실시간 시스템 로그에 기록하는 recordApiCallLog 추가
 // ============================================================================
 
 import Foundation
@@ -73,6 +74,11 @@ final class AutoTradingCoordinator: ObservableObject {
         self.maxBudgetPerSymbol = maxBudgetPerSymbol
         
         TradeNotificationService.shared.requestAuthorizationIfNeeded()
+    }
+    
+    /// REST API 호출 시 사용된 전체 URL(baseURL + endpoint) 및 요청·응답 내역을 실시간 시스템 로그에 기록하는 메서드
+    func recordApiCallLog(symbol: String, message: String, isError: Bool) {
+        appendLog(level: isError ? .error : .info, symbol: symbol, message: message)
     }
     
     /// 코스피·코스닥 시장 국면 연동을 위해 상위 MarketOverviewIndexService를 바인딩하는 메서드

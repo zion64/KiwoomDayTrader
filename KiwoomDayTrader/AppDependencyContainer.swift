@@ -4,6 +4,7 @@
 // 변경이력:
 // 1. 2026-12-26 17:02, 시뮬레이션 실행 중 가상 예수금 변경 시 스트림·자동매매를 중단하지 않고 예수금만 즉시 갱신
 // 2. 2026-12-26 18:10, 시뮬레이션 모드 기본 예수금을 50,000,000원으로 설정하고 종목당 투입한도액을 예수금의 20%로 자동 세팅
+// 3. 2026-12-26 21:58, KiwoomOrderClient의 REST API 호출 URL 로깅 콜백을 AutoTradingCoordinator 시스템 로그에 연결
 // ============================================================================
 
 import Foundation
@@ -170,6 +171,7 @@ final class AppDependencyContainer: ObservableObject {
         let resolvedStockListClient: KiwoomStockListClient?
         let resolvedMinuteChartClient: MinuteChartQueryingProtocol?
         let resolvedSimEnv: SimulatedMarketEnvironment?
+        var rawKiwoomOrderClient: KiwoomOrderClient?
         
         if isSimulationMode {
             let simEnv = SimulatedMarketEnvironment(initialDeposit: simulationDeposit)
@@ -193,6 +195,7 @@ final class AppDependencyContainer: ObservableObject {
                 accountNumber: credentials.accountNumber,
                 accountProductCode: credentials.accountProductCode
             )
+            rawKiwoomOrderClient = rawOrderClient
             resolvedOrderExecutor = RateLimitedOrderExecutor(
                 wrappedExecutor: rawOrderClient,
                 rateLimiter: rateLimiter
@@ -248,6 +251,16 @@ final class AppDependencyContainer: ObservableObject {
             scheduler: marketScheduler,
             maxBudgetPerSymbol: maxBudgetPerSymbol
         )
+        
+        if let orderClient = rawKiwoomOrderClient {
+            Task {
+                await orderClient.setApiLogCallback { symbol, message, isError in
+                    Task { @MainActor in
+                        tradingCoordinator.recordApiCallLog(symbol: symbol, message: message, isError: isError)
+                    }
+                }
+            }
+        }
         
         return (
             sharedStateActor,

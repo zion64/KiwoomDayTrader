@@ -1,7 +1,9 @@
 // ============================================================================
 // 파일명: SystemSettingsSheetView.swift
-// 생성일시: 2026-12-26 00:48:00
-// 설명: 거래소(KRX/NXT/SOR), NXT 프리마켓(08:00~08:50) 옵션, 서버 URL, 거래비용 및 전체 백업·복원을 지원하는 설정 시트 모듈
+// 설명: 거래소(KRX/NXT/SOR), NXT 프리마켓 옵션, 서버 URL, API 호출기록 로깅 스위치 및 백업·복원 설정 시트 모듈
+// 변경이력:
+// 1. 2026-12-26 00:48, 거래소(KRX/NXT/SOR), NXT 프리마켓(08:00~08:50) 옵션, 서버 URL 및 전체 백업·복원 지원
+// 2. 2026-12-26 21:58, 'API 호출기록 로깅' 스위치 UI 추가 (조립된 전체 URL 및 요청·응답 시스템 로그 기록 제어)
 // ============================================================================
 
 import SwiftUI
@@ -101,7 +103,7 @@ struct SystemSettingsSheetView: View {
             }
         }
         .padding(22)
-        .frame(width: 680, height: 670)
+        .frame(width: 680, height: 700)
     }
 
     private var exchangeSection: some View {
@@ -163,7 +165,6 @@ struct SystemSettingsSheetView: View {
             return "스마트 최선집행(SOR): 계좌·시세는 KRX 기준을 사용하고, 매수·매도 주문은 유리한 시장으로 자동 배분합니다."
         }
     }
-    
     private var serverUrlSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("1. 키움 API 서버 도메인 및 WebSocket URL")
@@ -178,7 +179,7 @@ struct SystemSettingsSheetView: View {
     
     private var endpointSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("2. REST API 세부 엔드포인트 경로")
+            Text("2. REST API 세부 엔드포인트 경로 및 호출 로깅")
                 .scaledFont(size: 13, weight: .bold, scale: fontScale)
             
             labeledTextField(title: "토큰 발급 (au10001)", text: $settings.tokenEndpoint)
@@ -186,6 +187,19 @@ struct SystemSettingsSheetView: View {
             labeledTextField(title: "계좌 잔고 (kt00004)", text: $settings.accountEndpoint)
             labeledTextField(title: "분봉 차트 (ka10080)", text: $settings.chartEndpoint)
             labeledTextField(title: "종목 정보 (ka10001/99)", text: $settings.stockInfoEndpoint)
+            
+            Toggle(isOn: $settings.enableApiCallLogging) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("API 호출기록 로깅")
+                        .scaledFont(size: 12, weight: .semibold, scale: fontScale)
+                    Text("활성화 시 REST API 호출에 사용된 전체 URL(baseURL + endpoint)과 요청·응답 내역을 실시간 시스템 로그에 기록합니다.")
+                        .scaledFont(size: 10, scale: fontScale)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
         }
     }
     
@@ -304,4 +318,3 @@ struct SystemSettingsSheetView: View {
         }
     }
 }
-
