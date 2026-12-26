@@ -1,12 +1,13 @@
 // ============================================================================
 // 파일명: AutoTradingCoordinator.swift
-// 설명: 실시간 시세 스트림·자동매매 주문 엔진 조율, 위험·스팩 차단, 급락장 방어, 수동 매수·매도 및 API 호출 URL 로그 기록 모듈
+// 설명: 실시간 시세 스트림·자동매매 주문 엔진 조율, 위험·스팩 차단, 급락장 방어, NXT 사전가드, 수동 매수·매도 및 API 호출 URL 로그 기록 모듈
 // 변경이력:
 // 1. 2026-12-26 12:43, 모든 원화 금액 로그 및 알림을 천 단위 콤마 형식으로 표준화
 // 2. 2026-12-26 18:45, 관리·거래정지·투자주의/경고/위험·환기·스팩(SPAC) 종목 신규 매수 원천 차단 가드 추가
 // 3. 2026-12-26 18:55, 코스피·코스닥 시장 국면 '급락 경계' 판정 시 해당 시장 소속 종목 신규 매수 자동 방어 가드 추가
 // 4. 2026-12-26 19:42, 개별 종목 카드에서 지정가·시장가 수동 매수 및 수동 매도를 즉시 실행하는 placeManualOrder 메서드 추가
 // 5. 2026-12-26 21:58, 키움 REST API 호출 URL 및 요청·응답 내역을 실시간 시스템 로그에 기록하는 recordApiCallLog 추가
+// 6. 2026-12-27 00:40, NXT 지원 여부 검증, 거래소 설정 및 API 호출 로깅 필터링을 상위 조율자로 통합하여 하위 계층 결합도 분리
 // ============================================================================
 
 import Foundation
@@ -49,6 +50,7 @@ final class AutoTradingCoordinator: ObservableObject {
     private var maxBudgetPerSymbol: Int
     private var loggedRestrictedSymbols: Set<String> = []
     private var lastMarketCrashLogTime: [String: Date] = [:]
+    private let seoulTimeZone = TimeZone(identifier: "Asia/Seoul")!
     
     init(
         marketStream: MarketStreamProtocol,
@@ -76,8 +78,9 @@ final class AutoTradingCoordinator: ObservableObject {
         TradeNotificationService.shared.requestAuthorizationIfNeeded()
     }
     
-    /// REST API 호출 시 사용된 전체 URL(baseURL + endpoint) 및 요청·응답 내역을 실시간 시스템 로그에 기록하는 메서드
+    /// 시스템 설정의 API 호출기록 로깅 스위치가 활성화된 경우에만 REST URL 및 요청·응답 내역을 기록하는 메서드
     func recordApiCallLog(symbol: String, message: String, isError: Bool) {
+        guard SystemSettingsStore.current.enableApiCallLogging else { return }
         appendLog(level: isError ? .error : .info, symbol: symbol, message: message)
     }
     
@@ -306,6 +309,48 @@ final class AutoTradingCoordinator: ObservableObject {
             appendLog(level: .info, message: "미수 매매 설정 변경: \(preventMargin ? "미수 차단 (현금 100% 한도 내)" : "미수 허용 (계좌 증거금률 적용)")")
         }
     }
+    /// 거래소 옵션 및 NXT 프리마켓 사전 검증을 반영하여 안전한 OrderRequest를 조립하는 상위 계층 헬퍼 메서드
+    private func buildSafeOrderRequest(
+        symbol: String,
+        side: OrderRequest.Side,
+        orderType: OrderRequest.OrderType,
+        quantity: Int,
+        price: Int
+    ) async -> OrderRequest? {
+        let sysSettings = SystemSettingsStore.current
+        let inNXTPreMarket = isCurrentlyNXTPreMarketWindow()
+        
+        if side == .buy && (sysSettings.exchangeOption == .nxt || inNXTPreMarket) {
+            let nxtSupported = await LocalStockMasterDatabase.shared.isNXTEnabled(for: symbol)
+            if !nxtSupported {
+                appendLog(
+                    level: .warning,
+                    symbol: symbol,
+                    message: "[NXT 안전가드] 넥스트레이드(NXT) 미지원 종목(nxtEnable != Y)이므로 주문이 차단되었습니다."
+                )
+                return nil
+            }
+        }
+        
+        return OrderRequest(
+            symbol: symbol,
+            side: side,
+            orderType: orderType,
+            quantity: quantity,
+            price: price,
+            exchangeOption: sysSettings.exchangeOption,
+            forceLimitOrder: inNXTPreMarket
+        )
+    }
+    
+    private func isCurrentlyNXTPreMarketWindow() -> Bool {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = seoulTimeZone
+        let comps = calendar.dateComponents([.hour, .minute], from: Date())
+        let minutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        return minutes >= (8 * 60) && minutes < (8 * 60 + 50)
+    }
+    
     /// 개별 종목 카드에서 지정가 또는 시장가 수동 매수·매도 주문을 즉시 실행하는 메서드
     func placeManualOrder(
         symbol: String,
@@ -346,15 +391,17 @@ final class AutoTradingCoordinator: ObservableObject {
             }
         }
         
-        await stateActor.lockSymbol(symbol)
-        let request = OrderRequest(
+        guard let request = await buildSafeOrderRequest(
             symbol: symbol,
             side: side,
             orderType: orderType,
             quantity: quantity,
-            price: orderType == .market ? 0 : price
-        )
+            price: orderType == .market ? currentPrice : price
+        ) else {
+            return
+        }
         
+        await stateActor.lockSymbol(symbol)
         let typeTag = orderType == .market ? "시장가" : "지정가"
         let reasonText = "수동 주문 (\(typeTag))"
         
@@ -423,6 +470,7 @@ final class AutoTradingCoordinator: ObservableObject {
     func liquidateAllPositions() async {
         appendLog(level: .warning, message: "보유 종목 일괄 시장가 청산 시작")
         let holdings = await stateActor.getAllHoldings()
+        let exchangeOpt = SystemSettingsStore.current.exchangeOption
         
         for (symbol, quantity) in holdings where quantity > 0 {
             guard await stateActor.canExecuteOrder(for: symbol) else { continue }
@@ -437,7 +485,8 @@ final class AutoTradingCoordinator: ObservableObject {
                 side: .sell,
                 orderType: .market,
                 quantity: quantity,
-                price: 0
+                price: 0,
+                exchangeOption: exchangeOpt
             )
             
             do {
@@ -556,16 +605,18 @@ final class AutoTradingCoordinator: ObservableObject {
         }
         
         let quantity = evaluation.quantity
-        guard await stateActor.canExecuteOrder(for: symbol) else { return }
-        await stateActor.lockSymbol(symbol)
-        
-        let request = OrderRequest(
+        guard let request = await buildSafeOrderRequest(
             symbol: symbol,
             side: .buy,
             orderType: .limit,
             quantity: quantity,
             price: price
-        )
+        ) else {
+            return
+        }
+        
+        guard await stateActor.canExecuteOrder(for: symbol) else { return }
+        await stateActor.lockSymbol(symbol)
         
         do {
             let result = try await orderExecutor.placeOrder(request)
@@ -608,16 +659,18 @@ final class AutoTradingCoordinator: ObservableObject {
         guard let currentQty = holdings[symbol], currentQty > 0 else { return }
         guard await stateActor.canExecuteOrder(for: symbol) else { return }
         
-        let avgBuyPrice = accountSummary.holdings.first { $0.symbol == symbol }?.averageBuyPrice ?? price
-        await stateActor.lockSymbol(symbol)
-        
-        let request = OrderRequest(
+        guard let request = await buildSafeOrderRequest(
             symbol: symbol,
             side: .sell,
             orderType: .limit,
             quantity: currentQty,
             price: price
-        )
+        ) else {
+            return
+        }
+        
+        let avgBuyPrice = accountSummary.holdings.first { $0.symbol == symbol }?.averageBuyPrice ?? price
+        await stateActor.lockSymbol(symbol)
         
         do {
             let result = try await orderExecutor.placeOrder(request)
@@ -681,9 +734,10 @@ final class AutoTradingCoordinator: ObservableObject {
         avgBuyPrice: Int,
         reason: String
     ) -> Int {
+        let costRate = max(0.0, SystemSettingsStore.current.roundTripCostPercent / 100.0)
         let grossBuy = avgBuyPrice * quantity
         let grossSell = sellPrice * quantity
-        let estimatedCost = Int(Double(grossSell) * TradeCostCalculator.defaultRoundTripCostRate)
+        let estimatedCost = Int(Double(grossSell) * costRate)
         let netPnL = (grossSell - grossBuy) - estimatedCost
         let returnRate = grossBuy > 0 ? (Double(netPnL) / Double(grossBuy)) * 100.0 : 0.0
         let record = TradeExecutionRecord(
