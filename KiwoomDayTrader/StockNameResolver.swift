@@ -4,6 +4,7 @@
 // 변경이력:
 // 1. 2026-12-25 23:42, 전체 메타데이터·시가총액·시장 내 시가총액 순위 기반 전 종목 검색 및 로컬 DB 동기화
 // 2. 2026-12-26 18:45, 자동매매 신규 진입 차단 대상(관리·투자위험·스팩) 판별 메서드(autoTradeBlockReason) 추가
+// 3. 2026-12-27 00:02, 시뮬레이션 모드 중에도 API 키와 listClient가 연결되어 있으면 DB 갱신(ka10099) REST 호출 허용
 // ============================================================================
 
 import Foundation
@@ -78,7 +79,7 @@ final class StockNameResolver: ObservableObject {
     func syncFullMarketCatalog(force: Bool = false) async {
         await loadFromLocalDatabase()
         
-        guard !isSimulationMode, let listClient = stockListClient, !isSyncingCatalog else { return }
+        guard let listClient = stockListClient, !isSyncingCatalog else { return }
         
         if !force, await localDB.isSyncedToday() {
             return
