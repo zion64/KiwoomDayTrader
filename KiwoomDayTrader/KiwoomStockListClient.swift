@@ -1,28 +1,39 @@
 // ============================================================================
 // 파일명: KiwoomStockListClient.swift
-// 생성일시: 2026-12-25 23:42:00
-// 설명: ka10099 전체 메타데이터 파싱 및 코스피·코스닥 각 시장 내 시가총액·시가총액순위를 산출하는 클라이언트 모듈
+// 설명: ka10099 전체 메타데이터 파싱, 시장별 시가총액 순위 산출 및 호출 URL 시스템 로그 기록 클라이언트 모듈
+// 변경이력:
+// 1. 2026-12-25 23:42, ka10099 전체 메타데이터 파싱 및 코스피·코스닥 각 시장 내 시가총액·시가총액순위를 산출
+// 2. 2026-12-26 23:05, API 호출기록 로깅 스위치 활성 시 전종목 조회 최종 URL(baseURL + endpoint) 및 응답 로그 기록 추가
 // ============================================================================
 
 import Foundation
 
 /// 키움 REST API 상장 종목 전체 리스트 및 메타데이터 조회 클라이언트 액터
 actor KiwoomStockListClient {
+    typealias ApiLogCallback = @Sendable (_ symbol: String?, _ message: String, _ isError: Bool) -> Void
+    
     private let isMockTrading: Bool
     private let authManager: AuthManagingProtocol
     private let rateLimiter: RateLimitingProtocol
     private let session: URLSession
+    private var apiLogCallback: ApiLogCallback?
     
     init(
         isMockTrading: Bool,
         authManager: AuthManagingProtocol,
         rateLimiter: RateLimitingProtocol,
-        session: URLSession = .shared
+        session: URLSession = .shared,
+        apiLogCallback: ApiLogCallback? = nil
     ) {
         self.isMockTrading = isMockTrading
         self.authManager = authManager
         self.rateLimiter = rateLimiter
         self.session = session
+        self.apiLogCallback = apiLogCallback
+    }
+    
+    func setApiLogCallback(_ callback: ApiLogCallback?) {
+        self.apiLogCallback = callback
     }
     
     /// 코스피(0) 및 코스닥(10) 전체 상장 종목의 모든 메타데이터를 조회하고 시장별 시가총액 순위를 계산해 반환하는 메서드
@@ -47,14 +58,29 @@ actor KiwoomStockListClient {
             let payload: [String: String] = ["mrkt_tp": mrktTp]
             urlRequest.httpBody = try JSONSerialization.data(withJSONObject: payload)
             
+            emitApiLogIfEnabled(
+                message: "[REST 호출] POST \(url.absoluteString) | api-id:ka10099 | 시장:\(marketLabel)(mrkt_tp:\(mrktTp))",
+                isError: false
+            )
+            
             let (data, response) = try await session.data(for: urlRequest)
             guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                emitApiLogIfEnabled(
+                    message: "[REST 응답] \(url.absoluteString) | api-id:ka10099 (\(marketLabel)) HTTP 오류",
+                    isError: true
+                )
+                continue
+            }
             
             let list = (json["list"] as? [[String: Any]])
                 ?? (json["stk_list"] as? [[String: Any]])
                 ?? []
             
+            emitApiLogIfEnabled(
+                message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), 시장:\(marketLabel), 수신:\(list.count)종목",
+                isError: false
+            )
             var rawMarketItems: [StockSearchItem] = []
             for item in list {
                 let rawCode = ((item["code"] as? String) ?? (item["stk_cd"] as? String) ?? "")
@@ -123,6 +149,11 @@ actor KiwoomStockListClient {
         }
         
         return combinedResults
+    }
+    
+    private func emitApiLogIfEnabled(message: String, isError: Bool) {
+        guard SystemSettingsStore.current.enableApiCallLogging else { return }
+        apiLogCallback?(nil, message, isError)
     }
     
     private func stringField(_ raw: Any?) -> String {

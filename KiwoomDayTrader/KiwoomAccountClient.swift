@@ -1,25 +1,36 @@
 // ============================================================================
 // 파일명: KiwoomAccountClient.swift
-// 생성일시: 2026-12-25 21:00:00
-// 설명: 계좌평가현황요청(kt00004) 허용 거래소 구분(KRX/NXT)을 반영하여 예수금 및 보유 종목을 조회·파싱하는 구현체 모듈
+// 설명: 계좌평가현황요청(kt00004) 허용 거래소 구분(KRX/NXT) 반영 및 호출 URL 시스템 로그 기록 구현체 모듈
+// 변경이력:
+// 1. 2026-12-25 21:00, 계좌평가현황요청(kt00004) 허용 거래소 구분(KRX/NXT)을 반영하여 예수금 및 보유 종목 조회·파싱
+// 2. 2026-12-26 23:05, API 호출기록 로깅 스위치 활성 시 계좌 조회 최종 URL(baseURL + endpoint) 및 응답 로그 기록 추가
 // ============================================================================
 
 import Foundation
 
 /// 키움 REST API 계좌평가현황(kt00004) 조회 클라이언트 액터
 actor KiwoomAccountClient: AccountQueryingProtocol {
+    typealias ApiLogCallback = @Sendable (_ symbol: String?, _ message: String, _ isError: Bool) -> Void
+    
     private let isMockTrading: Bool
     private let authManager: AuthManagingProtocol
     private let session: URLSession
+    private var apiLogCallback: ApiLogCallback?
     
     init(
         isMockTrading: Bool,
         authManager: AuthManagingProtocol,
-        session: URLSession = .shared
+        session: URLSession = .shared,
+        apiLogCallback: ApiLogCallback? = nil
     ) {
         self.isMockTrading = isMockTrading
         self.authManager = authManager
         self.session = session
+        self.apiLogCallback = apiLogCallback
+    }
+    
+    func setApiLogCallback(_ callback: ApiLogCallback?) {
+        self.apiLogCallback = callback
     }
     
     /// 키움 계좌평가현황요청(kt00004) API를 호출하여 예수금 및 보유 종목 리스트를 반환하는 메서드
@@ -45,6 +56,11 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
         ]
         urlRequest.httpBody = try JSONSerialization.data(withJSONObject: payload)
         
+        emitApiLogIfEnabled(
+            message: "[REST 호출] POST \(url.absoluteString) | api-id:kt00004 | qry_tp:0, 거래소:\(exchangeParam)",
+            isError: false
+        )
+        
         let (data, response) = try await session.data(for: urlRequest)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
@@ -52,6 +68,10 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
         
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             let rawText = String(data: data, encoding: .utf8) ?? "알 수 없는 응답"
+            emitApiLogIfEnabled(
+                message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode) 비정형 응답",
+                isError: true
+            )
             throw NSError(
                 domain: "KiwoomAccountClient",
                 code: httpResponse.statusCode,
@@ -60,12 +80,17 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
         }
         
         let returnCode = parseInt(json["return_code"])
+        let returnMsg = (json["return_msg"] as? String) ?? ""
         if returnCode != 0 {
-            let returnMsg = (json["return_msg"] as? String) ?? "서버 오류 코드 \(returnCode)"
+            let errMsg = returnMsg.isEmpty ? "서버 오류 코드 \(returnCode)" : returnMsg
+            emitApiLogIfEnabled(
+                message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), code:\(returnCode), msg:\(errMsg)",
+                isError: true
+            )
             throw NSError(
                 domain: "KiwoomAccountClient",
                 code: returnCode,
-                userInfo: [NSLocalizedDescriptionKey: "키움 API 거절(\(returnCode)): \(returnMsg)"]
+                userInfo: [NSLocalizedDescriptionKey: "키움 API 거절(\(returnCode)): \(errMsg)"]
             )
         }
         
@@ -105,6 +130,11 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
             }
         }
         
+        emitApiLogIfEnabled(
+            message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), code:0, 예수금:\(CurrencyFormatter.formatKRW(deposit)), 보유:\(parsedHoldings.count)종목",
+            isError: false
+        )
+        
         return AccountSummary(
             depositAmount: deposit,
             totalPurchaseAmount: totalPurchase,
@@ -113,6 +143,11 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
             totalProfitLossRate: totalRate,
             holdings: parsedHoldings
         )
+    }
+    
+    private func emitApiLogIfEnabled(message: String, isError: Bool) {
+        guard SystemSettingsStore.current.enableApiCallLogging else { return }
+        apiLogCallback?(nil, message, isError)
     }
     
     private func parseInt(_ raw: Any?) -> Int {

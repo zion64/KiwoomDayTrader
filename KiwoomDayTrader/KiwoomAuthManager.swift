@@ -1,17 +1,22 @@
 // ============================================================================
 // 파일명: KiwoomAuthManager.swift
-// 생성일시: 2026-12-25 19:40:00
-// 설명: 키움 REST API OAuth 접근 토큰 발급(au10001) 응답을 파싱하고 HTML 점검/오류 응답 시 페이지 제목을 추출해 안내하는 인증 모듈
+// 설명: 키움 REST API OAuth 접근 토큰 발급(au10001) 응답 파싱 및 호출 URL 시스템 로그 기록 모듈
+// 변경이력:
+// 1. 2026-12-25 19:40, 키움 REST API OAuth 접근 토큰 발급(au10001) 응답 파싱 및 HTML 점검 응답 안내
+// 2. 2026-12-26 23:05, API 호출기록 로깅 스위치 활성 시 토큰 발급 최종 URL(baseURL + endpoint) 및 응답 로그 기록 추가
 // ============================================================================
 
 import Foundation
 
 /// 키움 REST API OAuth 토큰 발급 및 캐시 관리 액터
 actor KiwoomAuthManager: AuthManagingProtocol {
+    typealias ApiLogCallback = @Sendable (_ symbol: String?, _ message: String, _ isError: Bool) -> Void
+    
     private let isMockTrading: Bool
     private let appKey: String
     private let appSecret: String
     private let session: URLSession
+    private var apiLogCallback: ApiLogCallback?
     
     private var cachedToken: String?
     private var tokenExpirationDate: Date?
@@ -20,12 +25,18 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         isMockTrading: Bool,
         appKey: String,
         appSecret: String,
-        session: URLSession = .shared
+        session: URLSession = .shared,
+        apiLogCallback: ApiLogCallback? = nil
     ) {
         self.isMockTrading = isMockTrading
         self.appKey = appKey
         self.appSecret = appSecret
         self.session = session
+        self.apiLogCallback = apiLogCallback
+    }
+    
+    func setApiLogCallback(_ callback: ApiLogCallback?) {
+        self.apiLogCallback = callback
     }
     
     /// 유효한 접근 토큰을 반환하며 만료 임박(5분 이내) 또는 미발급 시 즉시 재발급하는 메서드
@@ -45,10 +56,10 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         return try await requestNewToken()
     }
     
-    /// 키움 토큰발급 API(au10001, /oauth2/token)를 호출하여 접근 토큰을 발급받는 내부 메서드
+    /// 키움 토큰발급 API(au10001)를 호출하여 접근 토큰을 발급받는 내부 메서드
     private func requestNewToken() async throws -> String {
         let baseURL = KiwoomConfig.baseURL(isMockTrading: isMockTrading)
-        guard let url = URL(string: baseURL + "/oauth2/token") else {
+        guard let url = URL(string: baseURL + KiwoomConfig.tokenEndpoint) else {
             throw URLError(.badURL)
         }
         
@@ -65,6 +76,11 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         ]
         urlRequest.httpBody = try JSONSerialization.data(withJSONObject: payload)
         
+        emitApiLogIfEnabled(
+            message: "[REST 호출] POST \(url.absoluteString) | api-id:au10001 | grant_type:client_credentials",
+            isError: false
+        )
+        
         let (data, response) = try await session.data(for: urlRequest)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
@@ -73,6 +89,10 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             let rawText = String(data: data, encoding: .utf8) ?? "비정형 응답"
             let htmlTitle = extractHTMLTitle(from: rawText) ?? String(rawText.prefix(100))
+            emitApiLogIfEnabled(
+                message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode) 비정형/HTML 응답 [\(htmlTitle)]",
+                isError: true
+            )
             throw NSError(
                 domain: "KiwoomAuthManager",
                 code: httpResponse.statusCode,
@@ -81,30 +101,49 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         }
         
         let returnCode = parseInt(json["return_code"])
+        let returnMsg = (json["return_msg"] as? String) ?? ""
         if returnCode != 0 {
-            let returnMsg = (json["return_msg"] as? String) ?? "인증 오류 코드 \(returnCode)"
+            let errMsg = returnMsg.isEmpty ? "인증 오류 코드 \(returnCode)" : returnMsg
+            emitApiLogIfEnabled(
+                message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), code:\(returnCode), msg:\(errMsg)",
+                isError: true
+            )
             throw NSError(
                 domain: "KiwoomAuthManager",
                 code: returnCode,
-                userInfo: [NSLocalizedDescriptionKey: "토큰 발급 거절(\(returnCode)): \(returnMsg)"]
+                userInfo: [NSLocalizedDescriptionKey: "토큰 발급 거절(\(returnCode)): \(errMsg)"]
             )
         }
         
         guard let accessToken = json["token"] as? String, !accessToken.isEmpty else {
-            let returnMsg = (json["return_msg"] as? String) ?? "응답에 token 필드가 없습니다"
+            let errMsg = returnMsg.isEmpty ? "응답에 token 필드가 없습니다" : returnMsg
+            emitApiLogIfEnabled(
+                message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), token 누락: \(errMsg)",
+                isError: true
+            )
             throw NSError(
                 domain: "KiwoomAuthManager",
                 code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "토큰 수신 실패: \(returnMsg)"]
+                userInfo: [NSLocalizedDescriptionKey: "토큰 수신 실패: \(errMsg)"]
             )
         }
+        
+        let expiresDt = (json["expires_dt"] as? String) ?? "-"
+        emitApiLogIfEnabled(
+            message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), code:0, 만료:\(expiresDt)",
+            isError: false
+        )
         
         self.cachedToken = accessToken
         self.tokenExpirationDate = parseExpirationDate(json["expires_dt"])
         return accessToken
     }
     
-    /// HTML 응답 본문에서 <title>...</title> 텍스트를 추출하는 헬퍼 메서드
+    private func emitApiLogIfEnabled(message: String, isError: Bool) {
+        guard SystemSettingsStore.current.enableApiCallLogging else { return }
+        apiLogCallback?(nil, message, isError)
+    }
+    
     private func extractHTMLTitle(from html: String) -> String? {
         guard let startRange = html.range(of: "<title>", options: .caseInsensitive),
               let endRange = html.range(of: "</title>", options: .caseInsensitive, range: startRange.upperBound..<html.endIndex) else {
@@ -114,7 +153,6 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         return title.isEmpty ? nil : title
     }
     
-    /// 키움 만료일시 문자열(yyyyMMddHHmmss)을 Date로 변환하며 실패 시 기본 12시간 유효기간을 부여하는 헬퍼 메서드
     private func parseExpirationDate(_ raw: Any?) -> Date {
         if let str = raw as? String {
             let formatter = DateFormatter()
@@ -127,7 +165,6 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         return Date().addingTimeInterval(12 * 3600)
     }
     
-    /// 문자열 또는 정수 JSON 필드를 안전하게 Int로 변환하는 헬퍼 메서드
     private func parseInt(_ raw: Any?) -> Int {
         if let intVal = raw as? Int { return intVal }
         if let strVal = raw as? String {

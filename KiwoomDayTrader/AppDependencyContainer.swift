@@ -5,6 +5,7 @@
 // 1. 2026-12-26 17:02, 시뮬레이션 실행 중 가상 예수금 변경 시 스트림·자동매매를 중단하지 않고 예수금만 즉시 갱신
 // 2. 2026-12-26 18:10, 시뮬레이션 모드 기본 예수금을 50,000,000원으로 설정하고 종목당 투입한도액을 예수금의 20%로 자동 세팅
 // 3. 2026-12-26 21:58, KiwoomOrderClient의 REST API 호출 URL 로깅 콜백을 AutoTradingCoordinator 시스템 로그에 연결
+// 4. 2026-12-26 23:05, 분봉차트를 제외한 모든 키움 REST API 클라이언트(토큰·계좌·주문·종목조회·전종목목록)의 URL 로깅 콜백 연결
 // ============================================================================
 
 import Foundation
@@ -61,13 +62,6 @@ final class AppDependencyContainer: ObservableObject {
         self.scheduler = built.scheduler
         self.coordinator = built.coordinator
         self.activeSimulationEnvironment = built.simulationEnvironment
-        
-        if loadedCredentials.isValid {
-            let resolver = built.nameResolver
-            Task {
-                await resolver.syncFullMarketCatalog()
-            }
-        }
     }
     
     /// 휴장일 백테스트/리플레이용 가상 시뮬레이션 모드를 켜거나 끄고 즉시 가상 잔고(예수금의 20% 한도)를 세팅하는 메서드
@@ -103,12 +97,6 @@ final class AppDependencyContainer: ObservableObject {
         try credentialStore.saveCredentials(credentials)
         self.currentCredentials = credentials
         rebuildInternalPipeline()
-        if credentials.isValid && !isSimulationMode {
-            let resolver = nameResolver
-            Task {
-                await resolver.syncFullMarketCatalog()
-            }
-        }
     }
     
     /// Keychain에 저장된 인증 정보를 삭제하고 빈 인증 상태로 파이프라인을 초기화하는 메서드
@@ -171,7 +159,11 @@ final class AppDependencyContainer: ObservableObject {
         let resolvedStockListClient: KiwoomStockListClient?
         let resolvedMinuteChartClient: MinuteChartQueryingProtocol?
         let resolvedSimEnv: SimulatedMarketEnvironment?
+        
         var rawKiwoomOrderClient: KiwoomOrderClient?
+        var rawKiwoomAccountClient: KiwoomAccountClient?
+        var rawKiwoomStockInfoClient: KiwoomStockInfoClient?
+        var rawKiwoomStockListClient: KiwoomStockListClient?
         
         if isSimulationMode {
             let simEnv = SimulatedMarketEnvironment(initialDeposit: simulationDeposit)
@@ -204,20 +196,27 @@ final class AppDependencyContainer: ObservableObject {
                 isMockTrading: credentials.isMockTrading,
                 authManager: kiwoomAuth
             )
+            rawKiwoomAccountClient = rawAccountClient
             resolvedAccountClient = RateLimitedAccountClient(
                 wrappedClient: rawAccountClient,
                 rateLimiter: rateLimiter
             )
-            resolvedStockInfoClient = KiwoomStockInfoClient(
+            let stockInfoClient = KiwoomStockInfoClient(
                 isMockTrading: credentials.isMockTrading,
                 authManager: kiwoomAuth,
                 rateLimiter: rateLimiter
             )
-            resolvedStockListClient = KiwoomStockListClient(
+            rawKiwoomStockInfoClient = stockInfoClient
+            resolvedStockInfoClient = stockInfoClient
+            
+            let stockListClient = KiwoomStockListClient(
                 isMockTrading: credentials.isMockTrading,
                 authManager: kiwoomAuth,
                 rateLimiter: rateLimiter
             )
+            rawKiwoomStockListClient = stockListClient
+            resolvedStockListClient = stockListClient
+            
             resolvedMinuteChartClient = KiwoomMinuteChartClient(
                 isMockTrading: credentials.isMockTrading,
                 authManager: kiwoomAuth,
@@ -252,13 +251,45 @@ final class AppDependencyContainer: ObservableObject {
             maxBudgetPerSymbol: maxBudgetPerSymbol
         )
         
-        if let orderClient = rawKiwoomOrderClient {
-            Task {
+        let shouldSyncCatalog = credentials.isValid && !isSimulationMode
+        
+        Task {
+            await kiwoomAuth.setApiLogCallback { symbol, message, isError in
+                Task { @MainActor in
+                    tradingCoordinator.recordApiCallLog(symbol: symbol ?? "-", message: message, isError: isError)
+                }
+            }
+            if let orderClient = rawKiwoomOrderClient {
                 await orderClient.setApiLogCallback { symbol, message, isError in
                     Task { @MainActor in
                         tradingCoordinator.recordApiCallLog(symbol: symbol, message: message, isError: isError)
                     }
                 }
+            }
+            if let accountClient = rawKiwoomAccountClient {
+                await accountClient.setApiLogCallback { symbol, message, isError in
+                    Task { @MainActor in
+                        tradingCoordinator.recordApiCallLog(symbol: symbol ?? "-", message: message, isError: isError)
+                    }
+                }
+            }
+            if let stockInfoClient = rawKiwoomStockInfoClient {
+                await stockInfoClient.setApiLogCallback { symbol, message, isError in
+                    Task { @MainActor in
+                        tradingCoordinator.recordApiCallLog(symbol: symbol ?? "-", message: message, isError: isError)
+                    }
+                }
+            }
+            if let stockListClient = rawKiwoomStockListClient {
+                await stockListClient.setApiLogCallback { symbol, message, isError in
+                    Task { @MainActor in
+                        tradingCoordinator.recordApiCallLog(symbol: symbol ?? "-", message: message, isError: isError)
+                    }
+                }
+            }
+            
+            if shouldSyncCatalog {
+                await resolver.syncFullMarketCatalog()
             }
         }
         

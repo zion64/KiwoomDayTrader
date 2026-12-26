@@ -1,7 +1,9 @@
 // ============================================================================
 // 파일명: AppConfigurationBackupService.swift
-// 생성일시: 2026-12-25 23:49:00
-// 설명: API 인증 정보, 감시 종목 바스켓, 시스템 환경설정 및 전략 프리셋 전체를 JSON 파일로 백업·복원하는 서비스 모듈
+// 설명: API 인증 정보(선택 포함), 감시 종목 바스켓, 시스템 환경설정 및 전략 프리셋을 JSON 파일로 백업·복원하는 서비스 모듈
+// 변경이력:
+// 1. 2026-12-25 23:49, API 인증 정보, 감시 종목 바스켓, 시스템 환경설정 및 전략 프리셋 전체 JSON 백업·복원 구현
+// 2. 2026-12-26 22:55, 백업 파일 생성 시 소유자 전용 파일 권한(0600) 적용 및 API 인증키 포함 여부 선택 파라미터 추가
 // ============================================================================
 
 import Foundation
@@ -30,22 +32,26 @@ nonisolated struct AppConfigurationBackupSnapshot: Codable, Sendable {
 /// macOS 파일 대화상자(NSSavePanel / NSOpenPanel)를 통한 전체 설정 JSON 백업·복원 서비스
 @MainActor
 enum AppConfigurationBackupService {
-    /// 현재 API 인증 정보, 감시 종목 바스켓, 시스템 환경설정 및 저장된 전략 프리셋 전체를 .json 파일로 내보내는 메서드
+    /// 현재 API 인증 정보(선택 포함), 감시 종목 바스켓, 시스템 환경설정 및 전략 프리셋을 .json 파일로 내보내는 메서드
     static func exportBackupToFile(
         credentialsDTO: ApiCredentialsBackupDTO?,
         watchlist: [String],
         currentSettings: SystemRuntimeSettings,
-        presets: [StrategyPreset]
+        presets: [StrategyPreset],
+        includeCredentials: Bool = true
     ) -> Result<URL, Error> {
         let panel = NSSavePanel()
-        panel.title = "전체 설정 백업 저장 (API 키 · 감시종목 · 시스템 설정 · 프리셋)"
+        panel.title = includeCredentials
+            ? "전체 설정 백업 저장 (API 키 · 감시종목 · 시스템 설정 · 프리셋)"
+            : "일반 설정 백업 저장 (감시종목 · 시스템 설정 · 프리셋)"
         panel.allowedContentTypes = [.json]
         panel.canCreateDirectories = true
         
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd_HHmmss"
         formatter.timeZone = TimeZone(identifier: "Asia/Seoul")
-        panel.nameFieldStringValue = "KiwoomDayTrader_FullBackup_\(formatter.string(from: Date())).json"
+        let prefix = includeCredentials ? "KiwoomDayTrader_FullBackup" : "KiwoomDayTrader_ConfigBackup"
+        panel.nameFieldStringValue = "\(prefix)_\(formatter.string(from: Date())).json"
         
         guard panel.runModal() == .OK, let targetURL = panel.url else {
             return .failure(NSError(
@@ -59,7 +65,7 @@ enum AppConfigurationBackupService {
             let snapshot = AppConfigurationBackupSnapshot(
                 exportedAt: Date(),
                 appVersion: "1.0",
-                apiCredentials: credentialsDTO,
+                apiCredentials: includeCredentials ? credentialsDTO : nil,
                 watchlist: watchlist,
                 systemSettings: currentSettings,
                 strategyPresets: presets
@@ -69,6 +75,13 @@ enum AppConfigurationBackupService {
             encoder.dateEncodingStrategy = .iso8601
             let jsonData = try encoder.encode(snapshot)
             try jsonData.write(to: targetURL, options: Data.WritingOptions.atomic)
+            
+            // 소유자 본인만 읽기/쓰기 가능하도록 POSIX 파일 권한 0600 적용
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: NSNumber(value: Int16(0o600))],
+                ofItemAtPath: targetURL.path
+            )
+            
             return .success(targetURL)
         } catch {
             return .failure(error)
@@ -106,4 +119,3 @@ enum AppConfigurationBackupService {
         }
     }
 }
-
