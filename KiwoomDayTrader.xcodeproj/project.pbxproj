@@ -6,6 +6,10 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		84930CA130DFFDD3000F5DE8 /* .gitignore in Resources */ = {isa = PBXBuildFile; fileRef = 84930CA030DFFDD3000F5DE8 /* .gitignore */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		846C87EA30DE2E8800844D78 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -27,6 +31,7 @@
 		846C87DC30DE2E8600844D78 /* KiwoomDayTrader.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KiwoomDayTrader.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		846C87E930DE2E8800844D78 /* KiwoomDayTraderTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = KiwoomDayTraderTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		846C87F330DE2E8800844D78 /* KiwoomDayTraderUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = KiwoomDayTraderUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		84930CA030DFFDD3000F5DE8 /* .gitignore */ = {isa = PBXFileReference; lastKnownFileType = text; path = .gitignore; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -75,6 +80,7 @@
 		846C87D330DE2E8600844D78 = {
 			isa = PBXGroup;
 			children = (
+				84930CA030DFFDD3000F5DE8 /* .gitignore */,
 				846C87DE30DE2E8600844D78 /* KiwoomDayTrader */,
 				846C87EC30DE2E8800844D78 /* KiwoomDayTraderTests */,
 				846C87F630DE2E8800844D78 /* KiwoomDayTraderUITests */,
@@ -213,6 +219,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				84930CA130DFFDD3000F5DE8 /* .gitignore in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

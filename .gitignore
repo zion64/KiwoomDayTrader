@@ -1,0 +1,22 @@
+# macOS & Xcode 시스템 파일
+.DS_Store
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+DerivedData/
+build/
+
+# Swift Package Manager
+.swiftpm/
+.build/
+
+# KiwoomDayTrader 민감 백업 · 매매일지 · 로컬 DB 차단
+*Backup*.json
+*backup*.json
+*TradeJournal*.csv
+KiwoomDayTrader_Journals/
+stock_master_db.json
+*.env
+*.p12
+*.pem
+EOF
