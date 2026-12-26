@@ -1,7 +1,9 @@
 // ============================================================================
 // 파일명: StockNameResolver.swift
-// 생성일시: 2026-12-25 23:42:00
-// 설명: 전체 메타데이터·시가총액·시장 내 시가총액 순위 기반 전 종목 검색 및 로컬 DB 동기화를 관리하는 리졸버 모듈
+// 설명: 전체 메타데이터·시가총액·시장 내 시가총액 순위 기반 전 종목 검색, 로컬 DB 동기화 및 위험·스팩 차단 조회 리졸버 모듈
+// 변경이력:
+// 1. 2026-12-25 23:42, 전체 메타데이터·시가총액·시장 내 시가총액 순위 기반 전 종목 검색 및 로컬 DB 동기화
+// 2. 2026-12-26 18:45, 자동매매 신규 진입 차단 대상(관리·투자위험·스팩) 판별 메서드(autoTradeBlockReason) 추가
 // ============================================================================
 
 import Foundation
@@ -46,6 +48,11 @@ final class StockNameResolver: ObservableObject {
     /// 특정 종목코드의 전체 메타데이터(시가총액, 순위, NXT여부, 상태 등)를 반환하는 메서드
     func metadata(for symbol: String) -> StockSearchItem? {
         return symbolToItemMap[symbol]
+    }
+    
+    /// 해당 종목이 관리·투자위험·경고·주의·스팩(SPAC)·정리매매 등 자동매매 차단 대상이면 차단 사유를 반환하는 메서드
+    func autoTradeBlockReason(for symbol: String) -> String? {
+        return symbolToItemMap[symbol]?.autoTradeBlockReason
     }
     
     /// 로컬 전 종목 DB 파일(stock_master_db.json)이 저장된 위치를 Finder 창에서 바로 열어 보여주는 메서드

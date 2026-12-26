@@ -1,7 +1,11 @@
 // ============================================================================
 // 파일명: AutoTradingCoordinator.swift
-// 생성일시: 2026-12-26 11:28:00
-// 설명: 실시간 시세 수신 중 바스켓 종목 동기화, 이평 각도 기준 분봉 반영 및 NXT 프리마켓·정규장 자동매매 조율 모듈
+// 설명: 실시간 시세 스트림·자동매매 주문 엔진 조율, 위험·스팩 차단, 급락장 방어 및 개별 종목 수동 매수·매도 실행 모듈
+// 변경이력:
+// 1. 2026-12-26 12:43, 모든 원화 금액 로그 및 알림을 천 단위 콤마 형식으로 표준화
+// 2. 2026-12-26 18:45, 관리·거래정지·투자주의/경고/위험·환기·스팩(SPAC) 종목 신규 매수 원천 차단 가드 추가
+// 3. 2026-12-26 18:55, 코스피·코스닥 시장 국면 '급락 경계' 판정 시 해당 시장 소속 종목 신규 매수 자동 방어 가드 추가
+// 4. 2026-12-26 19:42, 개별 종목 카드에서 지정가·시장가 수동 매수 및 수동 매도를 즉시 실행하는 placeManualOrder 메서드 추가
 // ============================================================================
 
 import Foundation
@@ -21,11 +25,12 @@ final class AutoTradingCoordinator: ObservableObject {
     @Published private(set) var accountSummary: AccountSummary = .empty
     @Published private(set) var isRefreshingAccount: Bool = false
     @Published private(set) var lastExportedJournalURL: URL?
-    @Published private(set) var dailyRiskGuard: DailyRiskGuard = DailyRiskGuard(maxDailyLossAmount: 300_000)
+    @Published private(set) var dailyRiskGuard: DailyRiskGuard = DailyRiskGuard(maxDailyLossAmount: 150_000)
     @Published private(set) var cashOrderGuard: CashOrderGuard = CashOrderGuard(preventMarginTrading: true)
     @Published private(set) var isDailyLossLimitTriggered: Bool = false
     
     var isRunning: Bool { isStreaming || isAutoTradingEnabled }
+    var currentMaxBudgetPerSymbol: Int { maxBudgetPerSymbol }
     
     let nameResolver: StockNameResolver
     
@@ -38,8 +43,11 @@ final class AutoTradingCoordinator: ObservableObject {
     private let stateActor: TradingStateActor
     private let scheduler: MarketScheduler
     
+    private weak var indexService: MarketOverviewIndexService?
     private var streamTask: Task<Void, Never>?
     private var maxBudgetPerSymbol: Int
+    private var loggedRestrictedSymbols: Set<String> = []
+    private var lastMarketCrashLogTime: [String: Date] = [:]
     
     init(
         marketStream: MarketStreamProtocol,
@@ -67,6 +75,11 @@ final class AutoTradingCoordinator: ObservableObject {
         TradeNotificationService.shared.requestAuthorizationIfNeeded()
     }
     
+    /// 코스피·코스닥 시장 국면 연동을 위해 상위 MarketOverviewIndexService를 바인딩하는 메서드
+    func bindIndexService(_ service: MarketOverviewIndexService) {
+        self.indexService = service
+    }
+    
     func toggleMuteSymbol(_ symbol: String) {
         if mutedSymbols.contains(symbol) {
             mutedSymbols.remove(symbol)
@@ -76,11 +89,22 @@ final class AutoTradingCoordinator: ObservableObject {
             appendLog(level: .warning, symbol: symbol, message: "매수 일시 중지(뮤트) 설정 - 시세 관찰만 유지하고 신규 매수 차단")
         }
     }
-    
     func updateWatchlist(_ watchlist: [String]) async {
         let combinedSymbols = Array(Set(watchlist).union(accountSummary.holdings.map { $0.symbol }))
         await nameResolver.resolveSymbols(combinedSymbols)
         await strategyEngine.updateWatchlist(combinedSymbols)
+        
+        for symbol in combinedSymbols {
+            if let blockReason = nameResolver.autoTradeBlockReason(for: symbol),
+               !loggedRestrictedSymbols.contains(symbol) {
+                loggedRestrictedSymbols.insert(symbol)
+                appendLog(
+                    level: .warning,
+                    symbol: symbol,
+                    message: "⚠️ 자동매매 진입 차단 대상 감지 (\(blockReason)) - 시세 조회만 허용되며 신규 매수는 자동 차단됩니다."
+                )
+            }
+        }
         
         let newlyAdded = combinedSymbols.filter { liveMetricsMap[$0] == nil }
         if !newlyAdded.isEmpty {
@@ -180,11 +204,11 @@ final class AutoTradingCoordinator: ObservableObject {
         await marketStream.disconnect()
         appendLog(level: .info, message: "실시간 시세 수신 종료 완료")
     }
-    
     func startAutoTrading(watchlist: [String]) async {
         let currentPnL = TradePerformanceSummary.calculate(from: executionRecords).totalRealizedPnL
         if dailyRiskGuard.isLossLimitBreached(cumulativeRealizedPnL: currentPnL) {
-            appendLog(level: .error, message: "일일 최대 손실 한도(-\(dailyRiskGuard.maxDailyLossAmount)원) 초과 상태로 자동매매 시작이 차단되었습니다.")
+            let limitText = CurrencyFormatter.formatKRW(dailyRiskGuard.maxDailyLossAmount)
+            appendLog(level: .error, message: "일일 최대 손실 한도(-\(limitText)) 초과 상태로 자동매매 시작이 차단되었습니다.")
             return
         }
         
@@ -200,7 +224,8 @@ final class AutoTradingCoordinator: ObservableObject {
         await stateActor.setKillSwitch(false)
         
         let marginModeText = cashOrderGuard.preventMarginTrading ? "미수차단(현금100%)" : "미수허용(증거금률적용)"
-        appendLog(level: .info, message: "자동매매 시작 (\(marginModeText), 일일 손실한도: -\(dailyRiskGuard.maxDailyLossAmount)원)")
+        let limitText = CurrencyFormatter.formatKRW(dailyRiskGuard.maxDailyLossAmount)
+        appendLog(level: .info, message: "자동매매 시작 (\(marginModeText), 일일 손실한도: -\(limitText))")
         
         scheduler.startMonitoring { [weak self] in
             await self?.liquidateAllPositions()
@@ -235,9 +260,10 @@ final class AutoTradingCoordinator: ObservableObject {
             }
         }
         if warmedCount > 0 {
-            appendLog(level: .info, message: "종목 현재가 및 분봉 차트 동기화 완료 ((warmedCount)개 종목)")
+            appendLog(level: .info, message: "종목 현재가 및 분봉 차트 동기화 완료 (\(warmedCount)개 종목)")
         }
     }
+    
     func triggerEmergencyStop() async {
         await stateActor.setKillSwitch(true)
         await stopTrading()
@@ -263,15 +289,128 @@ final class AutoTradingCoordinator: ObservableObject {
         }
         if let budget = newBudget {
             self.maxBudgetPerSymbol = budget
-            appendLog(level: .info, message: "종목당 최대 투입 예산 변경: \(budget)원")
+            appendLog(level: .info, message: "종목당 최대 투입 예산 변경: \(CurrencyFormatter.formatKRW(budget))")
         }
         if let lossLimit = newDailyLossLimit {
             self.dailyRiskGuard = DailyRiskGuard(maxDailyLossAmount: lossLimit)
-            appendLog(level: .info, message: "일일 최대 손실 한도 변경: -\(dailyRiskGuard.maxDailyLossAmount)원")
+            appendLog(level: .info, message: "일일 최대 손실 한도 변경: -\(CurrencyFormatter.formatKRW(dailyRiskGuard.maxDailyLossAmount))")
         }
         if let preventMargin = preventMarginTrading {
             self.cashOrderGuard = CashOrderGuard(preventMarginTrading: preventMargin)
             appendLog(level: .info, message: "미수 매매 설정 변경: \(preventMargin ? "미수 차단 (현금 100% 한도 내)" : "미수 허용 (계좌 증거금률 적용)")")
+        }
+    }
+    /// 개별 종목 카드에서 지정가 또는 시장가 수동 매수·매도 주문을 즉시 실행하는 메서드
+    func placeManualOrder(
+        symbol: String,
+        side: OrderRequest.Side,
+        orderType: OrderRequest.OrderType,
+        quantity: Int,
+        price: Int
+    ) async {
+        guard quantity > 0 else {
+            appendLog(level: .warning, symbol: symbol, message: "수동 주문 거부: 주문 수량은 1주 이상이어야 합니다.")
+            return
+        }
+        
+        let currentPrice = liveMetricsMap[symbol]?.currentPrice ?? price
+        let effectivePrice = (orderType == .market) ? currentPrice : price
+        guard effectivePrice > 0 else {
+            appendLog(level: .warning, symbol: symbol, message: "수동 주문 거부: 유효한 주문 단가가 없습니다.")
+            return
+        }
+        
+        let holdings = await stateActor.getAllHoldings()
+        let currentQty = holdings[symbol] ?? 0
+        
+        if side == .buy {
+            if cashOrderGuard.preventMarginTrading {
+                let requiredAmount = effectivePrice * quantity
+                if requiredAmount > accountSummary.depositAmount {
+                    let reqText = CurrencyFormatter.formatKRW(requiredAmount)
+                    let depText = CurrencyFormatter.formatKRW(accountSummary.depositAmount)
+                    appendLog(level: .warning, symbol: symbol, message: "수동 매수 거부 (미수차단): 주문금액 \(reqText) > 주문가능 예수금 \(depText)")
+                    return
+                }
+            }
+        } else {
+            guard currentQty >= quantity else {
+                appendLog(level: .warning, symbol: symbol, message: "수동 매도 거부: 매도 가능 보유수량(\(CurrencyFormatter.formatDecimal(currentQty))주) 부족")
+                return
+            }
+        }
+        
+        await stateActor.lockSymbol(symbol)
+        let request = OrderRequest(
+            symbol: symbol,
+            side: side,
+            orderType: orderType,
+            quantity: quantity,
+            price: orderType == .market ? 0 : price
+        )
+        
+        let typeTag = orderType == .market ? "시장가" : "지정가"
+        let reasonText = "수동 주문 (\(typeTag))"
+        
+        do {
+            let result = try await orderExecutor.placeOrder(request)
+            if result.isSuccess {
+                let filledPrice = result.executedPrice > 0 ? result.executedPrice : effectivePrice
+                let stockTitle = nameResolver.displayName(for: symbol)
+                let priceText = CurrencyFormatter.formatKRW(filledPrice)
+                let qtyText = CurrencyFormatter.formatDecimal(quantity)
+                
+                if side == .buy {
+                    let updatedQty = currentQty + quantity
+                    await stateActor.unlockSymbol(symbol, updatedQuantity: updatedQty)
+                    await strategyEngine.recordEntryFill(symbol: symbol, filledPrice: filledPrice)
+                    
+                    let record = TradeExecutionRecord(
+                        symbol: symbol,
+                        stockName: stockTitle,
+                        side: .buy,
+                        quantity: quantity,
+                        price: filledPrice,
+                        reason: reasonText
+                    )
+                    executionRecords.append(record)
+                    appendLog(level: .trade, symbol: symbol, message: "👆 수동 매수 체결 (\(typeTag) \(qtyText)주 @ \(priceText))")
+                    TradeNotificationService.shared.notify(
+                        category: .buyExecuted,
+                        title: "📈 수동 매수 체결: \(stockTitle)",
+                        body: "\(typeTag) \(qtyText)주 @ \(priceText)"
+                    )
+                } else {
+                    let avgBuyPrice = accountSummary.holdings.first { $0.symbol == symbol }?.averageBuyPrice ?? filledPrice
+                    let updatedQty = max(0, currentQty - quantity)
+                    await stateActor.unlockSymbol(symbol, updatedQuantity: updatedQty)
+                    
+                    let netPnL = recordSellExecution(
+                        symbol: symbol,
+                        quantity: quantity,
+                        sellPrice: filledPrice,
+                        avgBuyPrice: avgBuyPrice,
+                        reason: reasonText
+                    )
+                    let pnlText = CurrencyFormatter.formatSignedKRW(netPnL)
+                    appendLog(level: .trade, symbol: symbol, message: "👆 수동 매도 체결 (\(typeTag) \(qtyText)주 @ \(priceText), 세후 \(pnlText))")
+                    TradeNotificationService.shared.notify(
+                        category: netPnL >= 0 ? .sellProfitExecuted : .sellLossExecuted,
+                        title: netPnL >= 0 ? "💰 수동 매도 익절: \(stockTitle)" : "📉 수동 매도 청산: \(stockTitle)",
+                        body: "\(typeTag) \(qtyText)주 @ \(priceText) · 세후손익 \(pnlText)"
+                    )
+                }
+                await refreshAccountSummary()
+                if side == .sell {
+                    await evaluateDailyLossLimitAfterTrade()
+                }
+            } else {
+                await stateActor.unlockSymbol(symbol)
+                appendLog(level: .error, symbol: symbol, message: "수동 주문 거부: \(result.message)")
+            }
+        } catch {
+            await stateActor.unlockSymbol(symbol)
+            appendLog(level: .error, symbol: symbol, message: "수동 주문 오류: \(error.localizedDescription)")
         }
     }
     
@@ -306,7 +445,7 @@ final class AutoTradingCoordinator: ObservableObject {
                         avgBuyPrice: avgBuyPrice,
                         reason: "일괄 시장가 청산"
                     )
-                    appendLog(level: .trade, symbol: symbol, message: "일괄 청산 주문 완료 (\(quantity)주)")
+                    appendLog(level: .trade, symbol: symbol, message: "일괄 청산 주문 완료 (\(CurrencyFormatter.formatDecimal(quantity))주)")
                 } else {
                     await stateActor.unlockSymbol(symbol)
                     appendLog(level: .error, symbol: symbol, message: "일괄 청산 실패: \(result.message)")
@@ -318,7 +457,6 @@ final class AutoTradingCoordinator: ObservableObject {
         }
         await refreshAccountSummary()
     }
-    
     private func handleIncomingTick(_ tick: MarketTickSnapshot) async {
         accountSummary.updateLivePrice(symbol: tick.symbol, newPrice: tick.currentPrice)
         
@@ -337,6 +475,16 @@ final class AutoTradingCoordinator: ObservableObject {
             break
         case .buy(let symbol, let price, let reason):
             guard !mutedSymbols.contains(symbol) else { return }
+            if let blockReason = nameResolver.autoTradeBlockReason(for: symbol) {
+                if !loggedRestrictedSymbols.contains(symbol) {
+                    loggedRestrictedSymbols.insert(symbol)
+                    appendLog(level: .warning, symbol: symbol, message: "🛡️ 매수 시그널 자동 차단 (\(blockReason))")
+                }
+                return
+            }
+            if isBlockedByMarketCrashGuard(symbol: symbol) {
+                return
+            }
             appendLog(level: .signal, symbol: symbol, message: "매수 시그널 포착: \(reason)")
             await executeBuySignal(symbol: symbol, price: price, reason: reason)
         case .sell(let symbol, let price, let reason):
@@ -345,8 +493,48 @@ final class AutoTradingCoordinator: ObservableObject {
         }
     }
     
+    /// 종목이 속한 시장(코스피/코스닥)이 '급락 경계' 국면인지 확인하고, 차단 시 60초 간격으로 1회 경고 로그를 남기는 헬퍼 메서드
+    private func isBlockedByMarketCrashGuard(symbol: String) -> Bool {
+        guard let svc = indexService else { return false }
+        let meta = nameResolver.metadata(for: symbol)
+        let marketHint = "\(meta?.marketName ?? "") \(meta?.marketType ?? "")"
+        let scores = liveMetricsMap.values.map { $0.sentimentScore }
+        let avgSentiment = scores.isEmpty ? nil : (scores.reduce(0, +) / scores.count)
+        
+        let check = svc.isMarketCrashGuardTriggered(
+            marketHint: marketHint,
+            basketAverageSentiment: avgSentiment
+        )
+        guard check.blocked else { return false }
+        
+        let now = Date()
+        if let lastTime = lastMarketCrashLogTime[symbol], now.timeIntervalSince(lastTime) < 60.0 {
+            return true
+        }
+        lastMarketCrashLogTime[symbol] = now
+        let pctText = String(format: "%+.2f%%", check.changePercent)
+        appendLog(
+            level: .warning,
+            symbol: symbol,
+            message: "🛡️ [\(check.marketLabel) 급락 경계(\(pctText))] 하락장 보호 가드로 신규 매수 진입 자동 보류"
+        )
+        return true
+    }
+    
     private func executeBuySignal(symbol: String, price: Int, reason: String) async {
         guard price > 0, isAutoTradingEnabled, !isDailyLossLimitTriggered, !mutedSymbols.contains(symbol) else { return }
+        
+        if let blockReason = nameResolver.autoTradeBlockReason(for: symbol) {
+            if !loggedRestrictedSymbols.contains(symbol) {
+                loggedRestrictedSymbols.insert(symbol)
+                appendLog(level: .warning, symbol: symbol, message: "🛡️ 위험/스팩 종목 자동 매수 차단 (\(blockReason))")
+            }
+            return
+        }
+        
+        if isBlockedByMarketCrashGuard(symbol: symbol) {
+            return
+        }
         
         let evaluation = cashOrderGuard.calculateSafeBuyQuantity(
             orderPrice: price,
@@ -390,11 +578,13 @@ final class AutoTradingCoordinator: ObservableObject {
                 )
                 executionRecords.append(record)
                 
-                appendLog(level: .trade, symbol: symbol, message: "매수 주문 체결 성공 (\(quantity)주 @ \(price)원)")
+                let priceText = CurrencyFormatter.formatKRW(price)
+                let qtyText = CurrencyFormatter.formatDecimal(quantity)
+                appendLog(level: .trade, symbol: symbol, message: "매수 주문 체결 성공 (\(qtyText)주 @ \(priceText))")
                 TradeNotificationService.shared.notify(
                     category: .buyExecuted,
                     title: "📈 매수 체결: \(stockTitle)",
-                    body: "\(quantity)주 @ \(price)원 (\(reason))"
+                    body: "\(qtyText)주 @ \(priceText) (\(reason))"
                 )
                 await refreshAccountSummary()
             } else {
@@ -435,11 +625,14 @@ final class AutoTradingCoordinator: ObservableObject {
                     reason: reason
                 )
                 let stockTitle = nameResolver.displayName(for: symbol)
-                appendLog(level: .trade, symbol: symbol, message: "매도 주문 체결 성공 (\(currentQty)주 @ \(price)원, 세후 \(netPnL > 0 ? "+" : "")\(netPnL)원)")
+                let priceText = CurrencyFormatter.formatKRW(price)
+                let qtyText = CurrencyFormatter.formatDecimal(currentQty)
+                let pnlText = CurrencyFormatter.formatSignedKRW(netPnL)
+                appendLog(level: .trade, symbol: symbol, message: "매도 주문 체결 성공 (\(qtyText)주 @ \(priceText), 세후 \(pnlText))")
                 TradeNotificationService.shared.notify(
                     category: netPnL >= 0 ? .sellProfitExecuted : .sellLossExecuted,
                     title: netPnL >= 0 ? "💰 익절 매도 체결: \(stockTitle)" : "📉 손절/청산 체결: \(stockTitle)",
-                    body: "\(currentQty)주 @ \(price)원 · 세후손익 \(netPnL > 0 ? "+" : "")\(netPnL)원"
+                    body: "\(qtyText)주 @ \(priceText) · 세후손익 \(pnlText)"
                 )
                 await refreshAccountSummary()
                 await evaluateDailyLossLimitAfterTrade()
@@ -456,22 +649,24 @@ final class AutoTradingCoordinator: ObservableObject {
     private func evaluateDailyLossLimitAfterTrade() async {
         guard !isDailyLossLimitTriggered else { return }
         let cumulativePnL = TradePerformanceSummary.calculate(from: executionRecords).totalRealizedPnL
-        
         if dailyRiskGuard.isLossLimitBreached(cumulativeRealizedPnL: cumulativePnL) {
             isDailyLossLimitTriggered = true
+            let cumText = CurrencyFormatter.formatSignedKRW(cumulativePnL)
+            let limitText = CurrencyFormatter.formatKRW(dailyRiskGuard.maxDailyLossAmount)
             appendLog(
                 level: .error,
-                message: "일일 최대 손실 한도 도달(누적 (cumulativePnL)원 / 한도 -(dailyRiskGuard.maxDailyLossAmount)원) - 잔여 포지션 청산 및 자동 정지 발동"
+                message: "일일 최대 손실 한도 도달(누적 \(cumText) / 한도 -\(limitText)) - 잔여 포지션 청산 및 자동 정지 발동"
             )
             TradeNotificationService.shared.notify(
                 category: .emergencyOrRiskBreach,
                 title: "🛑 일일 최대 손실 한도 도달 자동 정지",
-                body: "당일 누적 손실 (cumulativePnL)원 도달로 전량 청산 및 매매가 차단되었습니다."
+                body: "당일 누적 손실 \(cumText) 도달로 전량 청산 및 매매가 차단되었습니다."
             )
             await liquidateAllPositions()
             await triggerEmergencyStop()
         }
     }
+    
     @discardableResult
     private func recordSellExecution(
         symbol: String,

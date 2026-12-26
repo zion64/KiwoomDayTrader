@@ -1,7 +1,9 @@
 // ============================================================================
 // 파일명: TradingDashboardViewModel.swift
-// 생성일시: 2026-12-26 11:22:00
-// 설명: 이평선 각도 기준 분봉(1·3·5분봉) 선택 상태 관리 및 전략 엔진·관제 패널 연동 뷰모델 모듈
+// 설명: 바스켓 종목 추가·삭제 시 활성 시세 스트림에 즉시 동기화하고 기본 3분봉 각도 필터를 관리하는 뷰모델 모듈
+// 변경이력:
+// 1. 2026-12-26 17:45, 바스켓 종목 추가·삭제 시 활성 시세 스트림에 즉시 동기화 및 기본 3분봉 각도 필터 반영
+// 2. 2026-12-26 18:10, 시뮬레이션 기본 예수금(50,000,000원)·20% 투입한도액(10,000,000원)·일일 손실한도 기본값(150,000원) 반영
 // ============================================================================
 
 import Foundation
@@ -18,16 +20,18 @@ final class TradingDashboardViewModel: ObservableObject {
     
     @Published var watchlist: [String] = [] {
         didSet {
+            guard watchlist != oldValue else { return }
             saveWatchlistToDefaults()
+            syncWatchlistWithActiveStream()
         }
     }
     @Published var searchQuery: String = ""
-    @Published var maxBudgetText: String = "1000000"
-    @Published var dailyLossLimitText: String = "300000"
+    @Published var maxBudgetText: String = "1,000,000"
+    @Published var dailyLossLimitText: String = "150,000"
     @Published var preventMarginTrading: Bool = true
-    @Published var simulationDepositText: String = "10000000"
+    @Published var simulationDepositText: String = "50,000,000"
     
-    @Published var selectedMATimeframe: CandleTimeframeOption = .min1
+    @Published var selectedMATimeframe: CandleTimeframeOption = .min3
     @Published var useMA3Angle: Bool = false
     @Published var minAngleMA3: Double = 10.0
     @Published var useMA5Angle: Bool = false
@@ -56,6 +60,7 @@ final class TradingDashboardViewModel: ObservableObject {
     private let container: AppDependencyContainer
     private let presetStore = StrategyPresetStore()
     private let watchlistStorageKey = "com.kiwoomdaytrader.saved.watchlist.v1"
+    private var cancellables = Set<AnyCancellable>()
     
     init(container: AppDependencyContainer) {
         self.container = container
@@ -71,6 +76,17 @@ final class TradingDashboardViewModel: ObservableObject {
         }
         
         applyPresetValues(first)
+        
+        container.$isSimulationMode
+            .receive(on: RunLoop.main)
+            .sink { [weak self] isSim in
+                guard let self = self, isSim else { return }
+                let deposit = self.container.simulationInitialDeposit
+                let twentyPct = max(10_000, deposit / 5)
+                self.simulationDepositText = CurrencyFormatter.formatDecimal(deposit)
+                self.maxBudgetText = CurrencyFormatter.formatDecimal(twentyPct)
+            }
+            .store(in: &cancellables)
     }
     
     private func saveWatchlistToDefaults() {
@@ -84,6 +100,10 @@ final class TradingDashboardViewModel: ObservableObject {
     func applyPreset(id: UUID) {
         guard let preset = savedPresets.first(where: { $0.id == id }) else { return }
         applyPresetValues(preset)
+        if container.isSimulationMode {
+            let twentyPct = max(10_000, container.simulationInitialDeposit / 5)
+            maxBudgetText = CurrencyFormatter.formatDecimal(twentyPct)
+        }
         applyBudgetAndRiskConfiguration()
         applyStrategyParameters()
     }
@@ -91,7 +111,6 @@ final class TradingDashboardViewModel: ObservableObject {
     func restorePresetsFromBackup(_ restoredPresets: [StrategyPreset], restoredWatchlist: [String]? = nil) {
         if let list = restoredWatchlist, !list.isEmpty {
             self.watchlist = list
-            syncWatchlistWithActiveStream()
         }
         guard !restoredPresets.isEmpty else { return }
         self.savedPresets = restoredPresets
@@ -104,7 +123,7 @@ final class TradingDashboardViewModel: ObservableObject {
     
     func saveCurrentAsPreset(name: String) {
         let budget = Int(maxBudgetText.filter { $0.isNumber }) ?? 1_000_000
-        let lossLimit = Int(dailyLossLimitText.filter { $0.isNumber }) ?? 300_000
+        let lossLimit = Int(dailyLossLimitText.filter { $0.isNumber }) ?? 150_000
         
         let newPreset = StrategyPreset(
             id: UUID(),
@@ -145,8 +164,8 @@ final class TradingDashboardViewModel: ObservableObject {
     }
     
     private func applyPresetValues(_ preset: StrategyPreset) {
-        maxBudgetText = String(preset.maxBudgetPerSymbol)
-        dailyLossLimitText = String(preset.dailyLossLimit)
+        maxBudgetText = CurrencyFormatter.formatDecimal(preset.maxBudgetPerSymbol)
+        dailyLossLimitText = CurrencyFormatter.formatDecimal(preset.dailyLossLimit)
         preventMarginTrading = preset.preventMarginTrading
         
         useMA3Angle = preset.useMA3
@@ -177,7 +196,6 @@ final class TradingDashboardViewModel: ObservableObject {
         }
         watchlist.append(item.symbol)
         searchQuery = ""
-        syncWatchlistWithActiveStream()
     }
     
     func submitSearchQuery() {
@@ -187,7 +205,6 @@ final class TradingDashboardViewModel: ObservableObject {
         if trimmed.count == 6, trimmed.allSatisfy({ $0.isNumber }) {
             if !watchlist.contains(trimmed) {
                 watchlist.append(trimmed)
-                syncWatchlistWithActiveStream()
             }
             searchQuery = ""
             return
@@ -201,7 +218,6 @@ final class TradingDashboardViewModel: ObservableObject {
     
     func removeSymbolFromWatchlist(_ symbol: String) {
         watchlist.removeAll { $0 == symbol }
-        syncWatchlistWithActiveStream()
     }
     
     func syncWatchlistWithActiveStream() {
@@ -242,6 +258,8 @@ final class TradingDashboardViewModel: ObservableObject {
     func applySimulationDeposit() {
         let digitsOnly = simulationDepositText.filter { $0.isNumber }
         guard let deposit = Int(digitsOnly), deposit >= 100_000 else { return }
+        let twentyPct = max(10_000, deposit / 5)
+        self.maxBudgetText = CurrencyFormatter.formatDecimal(twentyPct)
         Task {
             await container.updateSimulationDeposit(deposit)
         }
@@ -274,7 +292,7 @@ final class TradingDashboardViewModel: ObservableObject {
     func toggleAutoTrading() {
         let activeCoordinator = container.coordinator
         let budget = Int(maxBudgetText.filter { $0.isNumber }) ?? 1_000_000
-        let lossLimit = Int(dailyLossLimitText.filter { $0.isNumber }) ?? 300_000
+        let lossLimit = Int(dailyLossLimitText.filter { $0.isNumber }) ?? 150_000
         let preventMargin = preventMarginTrading
         let currentStrategy = buildCurrentStrategy()
         let selectedTf = selectedMATimeframe

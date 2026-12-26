@@ -1,7 +1,9 @@
 // ============================================================================
 // 파일명: AppDependencyContainer.swift
-// 생성일시: 2026-12-25 17:32:00
-// 설명: Keychain 인증 정보, 과거 분봉 워밍업 클라이언트(KiwoomMinuteChartClient) 및 전체 계층 의존성을 조립하는 DI 컨테이너 모듈
+// 설명: Keychain 인증 정보, 과거 분봉 워밍업 클라이언트 및 전체 계층 의존성을 조립하는 DI 컨테이너 모듈
+// 변경이력:
+// 1. 2026-12-26 17:02, 시뮬레이션 실행 중 가상 예수금 변경 시 스트림·자동매매를 중단하지 않고 예수금만 즉시 갱신
+// 2. 2026-12-26 18:10, 시뮬레이션 모드 기본 예수금을 50,000,000원으로 설정하고 종목당 투입한도액을 예수금의 20%로 자동 세팅
 // ============================================================================
 
 import Foundation
@@ -12,7 +14,7 @@ import Combine
 final class AppDependencyContainer: ObservableObject {
     @Published private(set) var currentCredentials: ApiCredentials
     @Published private(set) var isSimulationMode: Bool = false
-    @Published private(set) var simulationInitialDeposit: Int = 10_000_000
+    @Published private(set) var simulationInitialDeposit: Int = 50_000_000
     @Published private(set) var stateActor: TradingStateActor
     @Published private(set) var authManager: AuthManagingProtocol
     @Published private(set) var marketStream: MarketStreamProtocol
@@ -24,6 +26,7 @@ final class AppDependencyContainer: ObservableObject {
     @Published private(set) var coordinator: AutoTradingCoordinator
     
     private let credentialStore: CredentialStoringProtocol
+    private var activeSimulationEnvironment: SimulatedMarketEnvironment?
     private var savedWatchlist: [String]
     private var savedBudgetPerSymbol: Int
     
@@ -43,7 +46,7 @@ final class AppDependencyContainer: ObservableObject {
         let built = Self.buildPipeline(
             credentials: loadedCredentials,
             isSimulationMode: false,
-            simulationDeposit: 10_000_000,
+            simulationDeposit: 50_000_000,
             watchlist: initialWatchlist,
             maxBudgetPerSymbol: maxBudgetPerSymbol
         )
@@ -56,6 +59,7 @@ final class AppDependencyContainer: ObservableObject {
         self.strategyEngine = built.strategyEngine
         self.scheduler = built.scheduler
         self.coordinator = built.coordinator
+        self.activeSimulationEnvironment = built.simulationEnvironment
         
         if loadedCredentials.isValid {
             let resolver = built.nameResolver
@@ -65,27 +69,30 @@ final class AppDependencyContainer: ObservableObject {
         }
     }
     
-    /// 휴장일 백테스트/리플레이용 가상 시뮬레이션 모드를 켜거나 끄고 즉시 가상 잔고를 조회하는 메서드
+    /// 휴장일 백테스트/리플레이용 가상 시뮬레이션 모드를 켜거나 끄고 즉시 가상 잔고(예수금의 20% 한도)를 세팅하는 메서드
     func toggleSimulationMode(_ enabled: Bool) async {
         if coordinator.isRunning {
             await coordinator.stopTrading()
         }
         self.isSimulationMode = enabled
+        if enabled {
+            self.savedBudgetPerSymbol = max(10_000, simulationInitialDeposit / 5)
+        }
         rebuildInternalPipeline()
         if enabled {
             await coordinator.refreshAccountSummary()
         }
     }
     
-    /// 시뮬레이션 모드의 초기 가상 예수금을 변경하고 가상 계좌를 재초기화하는 메서드
+    /// 실시간 시세수신이나 자동매매를 중단하지 않고 시뮬레이션 주문가능 예수금과 20% 종목당 투입한도액을 즉시 변경하는 메서드
     func updateSimulationDeposit(_ newDeposit: Int) async {
         guard newDeposit >= 100_000 else { return }
-        if coordinator.isRunning {
-            await coordinator.stopTrading()
-        }
         self.simulationInitialDeposit = newDeposit
-        if isSimulationMode {
-            rebuildInternalPipeline()
+        let twentyPercentBudget = max(10_000, newDeposit / 5)
+        self.savedBudgetPerSymbol = twentyPercentBudget
+        if isSimulationMode, let simEnv = activeSimulationEnvironment {
+            await simEnv.updateDepositAmount(newDeposit)
+            await coordinator.updateTradingConfiguration(newBudget: twentyPercentBudget)
             await coordinator.refreshAccountSummary()
         }
     }
@@ -128,8 +135,8 @@ final class AppDependencyContainer: ObservableObject {
         self.strategyEngine = built.strategyEngine
         self.scheduler = built.scheduler
         self.coordinator = built.coordinator
+        self.activeSimulationEnvironment = built.simulationEnvironment
     }
-    
     /// 시뮬레이션 여부에 따라 가상 클라이언트 또는 키움 API 실제 클라이언트를 조립하는 정적 팩토리 메서드
     private static func buildPipeline(
         credentials: ApiCredentials,
@@ -146,7 +153,8 @@ final class AppDependencyContainer: ObservableObject {
         nameResolver: StockNameResolver,
         strategyEngine: BasketStrategyEngine,
         scheduler: MarketScheduler,
-        coordinator: AutoTradingCoordinator
+        coordinator: AutoTradingCoordinator,
+        simulationEnvironment: SimulatedMarketEnvironment?
     ) {
         let sharedStateActor = TradingStateActor()
         let kiwoomAuth = KiwoomAuthManager(
@@ -161,9 +169,11 @@ final class AppDependencyContainer: ObservableObject {
         let resolvedStockInfoClient: StockInfoQueryingProtocol?
         let resolvedStockListClient: KiwoomStockListClient?
         let resolvedMinuteChartClient: MinuteChartQueryingProtocol?
+        let resolvedSimEnv: SimulatedMarketEnvironment?
         
         if isSimulationMode {
             let simEnv = SimulatedMarketEnvironment(initialDeposit: simulationDeposit)
+            resolvedSimEnv = simEnv
             resolvedStream = SimulatedWebSocketClient(environment: simEnv, tickIntervalSeconds: 0.35)
             resolvedOrderExecutor = SimulatedOrderClient(environment: simEnv)
             resolvedAccountClient = SimulatedAccountClient(environment: simEnv)
@@ -171,6 +181,7 @@ final class AppDependencyContainer: ObservableObject {
             resolvedStockListClient = nil
             resolvedMinuteChartClient = nil
         } else {
+            resolvedSimEnv = nil
             let rateLimiter = ApiRateLimiter.forEnvironment(isMockTrading: credentials.isMockTrading)
             resolvedStream = KiwoomWebSocketClient(
                 isMockTrading: credentials.isMockTrading,
@@ -247,7 +258,8 @@ final class AppDependencyContainer: ObservableObject {
             resolver,
             engine,
             marketScheduler,
-            tradingCoordinator
+            tradingCoordinator,
+            resolvedSimEnv
         )
     }
 }

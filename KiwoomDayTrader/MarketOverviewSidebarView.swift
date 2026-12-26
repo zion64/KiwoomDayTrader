@@ -1,16 +1,16 @@
 // ============================================================================
 // 파일명: MarketOverviewSidebarView.swift
-// 생성일시: 2026-12-26 02:38:00
-// 설명: 하단 [종합시황정보] 탭 선택 시 코스피·코스닥·코스피200·나스닥 선물·나스닥·필라델피아 반도체 6대 핵심 지수를 표시하는 뷰 모듈
+// 생성일시: 2026-12-26 15:46:00
+// 설명: 상단 코스피·코스닥 실시간 시장 국면 배지 바 및 국내·미국 6대 핵심 지수 현황판 뷰 모듈
 // ============================================================================
 
 import SwiftUI
 
-/// [종합시황정보] 탭 메인 뷰 구조체 (국내·미국 6대 핵심 지수 실시간 현황판)
+/// [종합시황정보] 탭 메인 뷰 구조체 (코스피·코스닥 국면 배지 + 국내·미국 6대 핵심 지수 실시간 현황판)
 struct MarketOverviewSidebarView: View {
     @Environment(\.appFontScale) private var fontScale
     @ObservedObject var container: AppDependencyContainer
-    @StateObject private var indexService = MarketOverviewIndexService()
+    @ObservedObject var indexService: MarketOverviewIndexService
     
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -55,6 +55,8 @@ struct MarketOverviewSidebarView: View {
                 .disabled(indexService.isLoading)
             }
             
+            marketRegimeBannerBar
+            
             Divider()
             
             ScrollView {
@@ -84,15 +86,67 @@ struct MarketOverviewSidebarView: View {
             }
         }
         .padding(16)
-        .onAppear {
-            indexService.bindCredentialsProvider { [weak container] in
-                container?.currentCredentials ?? .empty
+    }
+    
+    /// 코스피·코스닥 5단계 시장 국면 요약 배지 바
+    private var marketRegimeBannerBar: some View {
+        let avgSentiment = averageBasketSentimentScore()
+        let kospi = indexService.evaluateMarketRegime(marketId: "KOSPI", basketAverageSentiment: avgSentiment)
+        let kosdaq = indexService.evaluateMarketRegime(marketId: "KOSDAQ", basketAverageSentiment: avgSentiment)
+        
+        return HStack(spacing: 12) {
+            regimeDetailBadge(title: "코스피 흐름", result: kospi)
+            regimeDetailBadge(title: "코스닥 흐름", result: kosdaq)
+            
+            Spacer()
+            
+            if let score = avgSentiment {
+                Text("바스켓 평균 매매심리: \(score)점")
+                    .scaledFont(size: 11, weight: .semibold, design: .monospaced, scale: fontScale)
+                    .foregroundColor(.secondary)
             }
-            indexService.startAutoRefresh()
         }
-        .onDisappear {
-            indexService.stopAutoRefresh()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.secondary.opacity(0.22), lineWidth: 1)
+        )
+    }
+    
+    private func regimeDetailBadge(
+        title: String,
+        result: (phase: MarketRegimePhase, changePercent: Double, isReady: Bool)
+    ) -> some View {
+        let color = result.isReady ? result.phase.badgeColor : .secondary
+        return HStack(spacing: 6) {
+            Text(title)
+                .scaledFont(size: 11, weight: .semibold, scale: fontScale)
+                .foregroundColor(.secondary)
+            
+            if result.isReady {
+                Label(
+                    String(format: "%@ (%+.2f%%)", result.phase.rawValue, result.changePercent),
+                    systemImage: result.phase.symbolIcon
+                )
+                .scaledFont(size: 11, weight: .bold, design: .monospaced, scale: fontScale)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(color.opacity(0.16)))
+                .foregroundColor(color)
+            } else {
+                Text("데이터 수신 대기")
+                    .scaledFont(size: 11, scale: fontScale)
+                    .foregroundColor(.secondary)
+            }
         }
+    }
+    
+    private func averageBasketSentimentScore() -> Int? {
+        let scores = container.coordinator.liveMetricsMap.values.map { $0.sentimentScore }
+        guard !scores.isEmpty else { return nil }
+        return scores.reduce(0, +) / scores.count
     }
     
     /// 개별 지수 카드 뷰 헬퍼 메서드
@@ -108,12 +162,26 @@ struct MarketOverviewSidebarView: View {
                     .scaledFont(size: 13, weight: .bold, scale: fontScale)
                     .lineLimit(1)
                 Spacer()
-                Text(item.regionLabel)
-                    .scaledFont(size: 10, weight: .semibold, scale: fontScale)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.14)))
-                    .foregroundColor(.secondary)
+                
+                if (item.id == "KOSPI" || item.id == "KOSDAQ"), item.price > 0 {
+                    let regime = indexService.evaluateMarketRegime(
+                        marketId: item.id,
+                        basketAverageSentiment: averageBasketSentimentScore()
+                    )
+                    Text(regime.phase.rawValue)
+                        .scaledFont(size: 10, weight: .bold, scale: fontScale)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(regime.phase.badgeColor.opacity(0.16)))
+                        .foregroundColor(regime.phase.badgeColor)
+                } else {
+                    Text(item.regionLabel)
+                        .scaledFont(size: 10, weight: .semibold, scale: fontScale)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.14)))
+                        .foregroundColor(.secondary)
+                }
             }
             
             HStack(alignment: .firstTextBaseline) {
@@ -150,4 +218,3 @@ struct MarketOverviewSidebarView: View {
         return formatter.string(from: date)
     }
 }
-

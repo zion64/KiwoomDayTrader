@@ -1,7 +1,7 @@
 // ============================================================================
 // 파일명: BasketStrategyEngine.swift
-// 생성일시: 2026-12-26 11:22:00
-// 설명: 바스켓 종목의 실시간 시세 컨텍스트, 선택된 기준 분봉 이평 각도·VWAP·매매심리·10호가 스냅샷을 산출하는 엔진 모듈
+// 생성일시: 2026-12-26 16:08:00
+// 설명: 바스켓 종목의 실시간 시세 컨텍스트, 선택된 기준 분봉(기본값: 3분봉) 이평 각도·VWAP·매매심리·10호가 스냅샷 산출 엔진 모듈
 // ============================================================================
 
 import Foundation
@@ -13,7 +13,7 @@ actor BasketStrategyEngine {
     private var entryPrices: [String: Int] = [:]
     private var highestPricesSinceEntry: [String: Int] = [:]
     private var activeStrategy: TradingStrategyProtocol
-    private var activeAngleTimeframe: CandleTimeframeOption = .min1
+    private var activeAngleTimeframe: CandleTimeframeOption = .min3
     private let stateActor: TradingStateActor
     
     init(initialSymbols: [String], strategy: TradingStrategyProtocol, stateActor: TradingStateActor) {

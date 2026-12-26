@@ -1,7 +1,7 @@
 // ============================================================================
 // 파일명: VWAPBreakoutMomentumStrategy.swift
-// 생성일시: 2026-12-26 11:22:00
-// 설명: VWAP 상향 돌파·선택된 분봉(1·3·5분봉) 이평 각도·매매심리 필터 및 매도벽·패닉 투매 선제 청산 전략 모듈
+// 생성일시: 2026-12-26 16:12:00
+// 설명: VWAP 상향 돌파·선택된 분봉(기본값: 3분봉) 이평 각도·매매심리 필터 및 매도벽·패닉 투매 선제 청산 전략 전체 모듈
 // ============================================================================
 
 import Foundation
@@ -32,7 +32,7 @@ struct VWAPBreakoutMomentumStrategy: TradingStrategyProtocol {
         minBuyPressure: Double = 0.65,
         maxBidCancellationRate: Double = 0.25,
         maAngleRule: MovingAverageAngleRule = MovingAverageAngleRule(
-            timeframe: .min1,
+            timeframe: .min3,
             useMA3: false, minAngleMA3: 10.0,
             useMA5: false, minAngleMA5: 10.0,
             useMA20: true, minAngleMA20: 0.0

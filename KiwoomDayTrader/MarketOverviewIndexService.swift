@@ -1,11 +1,43 @@
 // ============================================================================
 // 파일명: MarketOverviewIndexService.swift
-// 생성일시: 2026-12-26 02:45:00
-// 설명: 국내 3대 지수(키움 공식 API) 및 미국·필라델피아 반도체 3대 지수(CNBC SOX.X + Stooq 2일 종가 비교 보정) 모듈
+// 설명: 국내·미국 6대 핵심 지수 조회, 코스피·코스닥 5단계 시장 국면 실시간 판별 및 급락 경계 매수 방어 판정 모듈
+// 변경이력:
+// 1. 2026-12-26 15:52, 국내·미국 6대 핵심 지수 조회 및 코스피·코스닥 5단계 시장 국면(강세 상승장~급락 경계) 실시간 판별
+// 2. 2026-12-26 18:55, 종목 소속 시장(KOSPI/KOSDAQ)의 급락 경계 국면 여부를 판정하는 isMarketCrashGuardTriggered 메서드 추가
 // ============================================================================
 
 import Foundation
 import Combine
+import SwiftUI
+
+/// 코스피·코스닥 시장 흐름 5단계 국면 열거형
+nonisolated enum MarketRegimePhase: String, Sendable, Equatable {
+    case strongBull = "강세 상승장"
+    case bull = "상승장"
+    case neutral = "횡보/혼조"
+    case bear = "하락장"
+    case strongBear = "급락 경계"
+    
+    var badgeColor: Color {
+        switch self {
+        case .strongBull: return .red
+        case .bull: return .orange
+        case .neutral: return .secondary
+        case .bear: return .blue
+        case .strongBear: return .indigo
+        }
+    }
+    
+    var symbolIcon: String {
+        switch self {
+        case .strongBull: return "arrow.up.right.circle.fill"
+        case .bull: return "arrow.up.right"
+        case .neutral: return "arrow.left.and.right"
+        case .bear: return "arrow.down.right"
+        case .strongBear: return "exclamationmark.triangle.fill"
+        }
+    }
+}
 
 /// 개별 시장 지수 항목 모델
 nonisolated struct MarketIndexQuote: Identifiable, Sendable, Equatable {
@@ -31,7 +63,7 @@ nonisolated struct MarketIndexQuote: Identifiable, Sendable, Equatable {
     }
 }
 
-/// 6대 국내·해외 주요 지수(코스피, 코스닥, 코스피200, 나스닥 선물, 나스닥, 필라델피아 반도체) 조회 및 주기적 갱신 클래스
+/// 6대 국내·해외 주요 지수 조회 및 코스피·코스닥 시장 국면 실시간 판별 클래스
 @MainActor
 final class MarketOverviewIndexService: ObservableObject {
     @Published private(set) var indices: [MarketIndexQuote] = []
@@ -40,6 +72,7 @@ final class MarketOverviewIndexService: ObservableObject {
     
     private var pollingTask: Task<Void, Never>?
     private var credentialsProvider: (@MainActor () -> ApiCredentials)?
+    private var previousPriceMap: [String: Double] = [:]
     
     init() {
         self.indices = [
@@ -50,6 +83,57 @@ final class MarketOverviewIndexService: ObservableObject {
             MarketIndexQuote(id: "IXIC", name: "나스닥 종합", regionLabel: "US Market", price: 0, change: 0, changePercent: 0, isMarketClosed: true),
             MarketIndexQuote(id: "SOX", name: "필라델피아 반도체", regionLabel: "US Semi", price: 0, change: 0, changePercent: 0, isMarketClosed: true)
         ]
+    }
+    /// 코스피("KOSPI") 또는 코스닥("KOSDAQ")의 현재 시장 국면과 등락률을 종합 판별해 반환하는 메서드
+    func evaluateMarketRegime(marketId: String, basketAverageSentiment: Int? = nil) -> (phase: MarketRegimePhase, changePercent: Double, isReady: Bool) {
+        guard let quote = indices.first(where: { $0.id == marketId }), quote.price > 0 else {
+            return (.neutral, 0.0, false)
+        }
+        
+        var compositeScore: Double = quote.changePercent * 10.0
+        
+        if let prev = previousPriceMap[marketId], prev > 0 {
+            let intradayStepPct = ((quote.price - prev) / prev) * 100.0
+            compositeScore += intradayStepPct * 15.0
+        }
+        
+        if let sentiment = basketAverageSentiment {
+            let sentimentBias = (Double(sentiment) - 50.0) / 10.0
+            compositeScore += sentimentBias
+        }
+        
+        let phase: MarketRegimePhase
+        switch compositeScore {
+        case 12.0...:
+            phase = .strongBull
+        case 3.0..<12.0:
+            phase = .bull
+        case -3.0..<3.0:
+            phase = .neutral
+        case -12.0..<(-3.0):
+            phase = .bear
+        default:
+            phase = .strongBear
+        }
+        
+        return (phase, quote.changePercent, true)
+    }
+    
+    /// 특정 종목의 시장 구분(코스피/코스닥)을 기준으로 해당 시장이 '급락 경계' 국면인지 판정하는 메서드
+    func isMarketCrashGuardTriggered(
+        marketHint: String,
+        basketAverageSentiment: Int? = nil
+    ) -> (blocked: Bool, marketLabel: String, changePercent: Double) {
+        let upper = marketHint.uppercased()
+        let isKosdaq = upper.contains("KOSDAQ") || upper.contains("코스닥")
+        let targetId = isKosdaq ? "KOSDAQ" : "KOSPI"
+        let label = isKosdaq ? "코스닥" : "코스피"
+        
+        let eval = evaluateMarketRegime(marketId: targetId, basketAverageSentiment: basketAverageSentiment)
+        guard eval.isReady else {
+            return (false, label, 0.0)
+        }
+        return (eval.phase == .strongBear, label, eval.changePercent)
     }
     
     func bindCredentialsProvider(_ provider: @escaping @MainActor () -> ApiCredentials) {
@@ -75,6 +159,10 @@ final class MarketOverviewIndexService: ObservableObject {
         guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
+        
+        for existing in indices where existing.price > 0 {
+            previousPriceMap[existing.id] = existing.price
+        }
         
         let domesticDefs: [(id: String, name: String, sectorCode: String, cnbcSym: String)] = [
             ("KOSPI", "코스피 (KOSPI)", "001", ".KS11"),
@@ -136,7 +224,6 @@ final class MarketOverviewIndexService: ObservableObject {
             self.lastUpdated = Date()
         }
     }
-    
     private func fetchDomesticIndexFromKiwoom(
         id: String,
         name: String,
@@ -207,7 +294,7 @@ final class MarketOverviewIndexService: ObservableObject {
             isMarketClosed: false
         )
     }
-
+    
     private func fetchFromCNBC(id: String, name: String, region: String, symbols: [String]) async -> MarketIndexQuote? {
         let hostName = "quote" + ".cnbc.com"
         for sym in symbols {
@@ -262,7 +349,6 @@ final class MarketOverviewIndexService: ObservableObject {
         return nil
     }
     
-    /// Stooq 실시간 시세(/q/l/) 및 일봉 히스토리(/q/d/l/)의 직전 거래일 종가를 결합해 정확한 전일 대비 등락을 산출하는 메서드
     private func fetchFromStooqWithAccurateDiff(id: String, name: String, region: String, symbol: String) async -> MarketIndexQuote? {
         let hostName = "stooq" + ".com"
         var components = URLComponents()
@@ -325,7 +411,6 @@ final class MarketOverviewIndexService: ObservableObject {
         }
     }
     
-    /// Stooq 일봉 히스토리 CSV에서 직전 거래일 종가를 추출하는 보조 메서드
     private func fetchPreviousCloseFromStooqHistory(symbol: String, latestClose: Double) async -> Double? {
         let hostName = "stooq" + ".com"
         var components = URLComponents()
@@ -361,7 +446,6 @@ final class MarketOverviewIndexService: ObservableObject {
            let lastBarClose = Double(lastCols[4]),
            let prevBarClose = Double(prevCols[4]),
            prevBarClose > 0 {
-            // 히스토리 마지막 행이 이미 당일 종가라면 그 앞 행(prevBarClose)이 전일 종가
             if abs(lastBarClose - latestClose) < 1.0 {
                 return prevBarClose
             }

@@ -1,12 +1,15 @@
 // ============================================================================
 // 파일명: TradeJournalExporter.swift
-// 생성일시: 2026-12-25 15:46:00
-// 설명: 당일 체결 내역과 실현손익 요약을 UTF-8 BOM CSV 파일로 생성하여 로컬 문서 폴더에 자동 저장하는 인프라 모듈
+// 설명: 당일 체결 내역 CSV 저장 및 저장된 과거 CSV 매매일지 통합 불러오기 인프라 모듈
+// 변경이력:
+// 1. 2026-12-25 15:46, 당일 체결 내역과 실현손익 요약을 UTF-8 BOM CSV 파일로 자동 저장
+// 2. 2026-12-26 19:08, 저장 폴더의 누적 CSV 매매일지를 파싱해 정량 성과 분석용으로 복원하는 loadHistoricalRecords 추가
+// 3. 2026-12-26 19:15, TradeExecutionRecord.side의 실제 타입인 OrderRequest.Side로 타입 지정 수정
 // ============================================================================
 
 import Foundation
 
-/// 로컬 CSV 매매 일지 생성 및 파일 저장 액터
+/// 로컬 CSV 매매 일지 생성, 파일 저장 및 누적 일지 파싱 액터
 actor TradeJournalExporter {
     private let fileManager: FileManager
     private let folderName: String
@@ -32,6 +35,97 @@ actor TradeJournalExporter {
         
         try data.write(to: fileURL, options: .atomic)
         return fileURL
+    }
+    
+    /// 저장 폴더(~/Documents/KiwoomDayTrader_Journals) 내 누적 CSV 파일들을 읽어 체결 기록 배열로 복원하는 메서드
+    func loadHistoricalRecords(isSimulationMode: Bool) -> (records: [TradeExecutionRecord], fileCount: Int) {
+        guard let directoryURL = try? resolveJournalDirectory(),
+              let files = try? fileManager.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil) else {
+            return ([], 0)
+        }
+        
+        let targetPrefix = isSimulationMode ? "SIM_TradeJournal_" : "LIVE_TradeJournal_"
+        let csvFiles = files
+            .filter { $0.pathExtension.lowercased() == "csv" && $0.lastPathComponent.hasPrefix(targetPrefix) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        
+        let timeFormatter = DateFormatter()
+        timeFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        timeFormatter.timeZone = TimeZone(identifier: "Asia/Seoul")
+        
+        var loadedRecords: [TradeExecutionRecord] = []
+        
+        for fileURL in csvFiles {
+            guard let rawText = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
+            let cleanedText = rawText.replacingOccurrences(of: "\u{FEFF}", with: "")
+            let lines = cleanedText.components(separatedBy: .newlines)
+            
+            for line in lines.dropFirst() {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, !trimmed.hasPrefix("당일요약") else { continue }
+                
+                let cols = parseCSVLine(trimmed)
+                guard cols.count >= 6 else { continue }
+                
+                let timestamp = timeFormatter.date(from: cols[0]) ?? Date()
+                let symbol = cols[1]
+                let stockName = cols[2]
+                let side: OrderRequest.Side = (cols[3] == "매수") ? .buy : .sell
+                let quantity = Int(cols[4]) ?? 0
+                let price = Int(cols[5]) ?? 0
+                guard !symbol.isEmpty, quantity > 0, price > 0 else { continue }
+                
+                let entryAvg = cols.count >= 7 ? Int(cols[6]) : nil
+                let realizedPnL = cols.count >= 8 ? Int(cols[7]) : nil
+                let realizedRate = cols.count >= 9 ? Double(cols[8]) : nil
+                let reason = cols.count >= 10 ? cols[9] : ""
+                
+                let record = TradeExecutionRecord(
+                    timestamp: timestamp,
+                    symbol: symbol,
+                    stockName: stockName,
+                    side: side,
+                    quantity: quantity,
+                    price: price,
+                    entryAveragePrice: entryAvg,
+                    realizedPnL: realizedPnL,
+                    realizedReturnRate: realizedRate,
+                    reason: reason
+                )
+                loadedRecords.append(record)
+            }
+        }
+        
+        return (loadedRecords.sorted { $0.timestamp < $1.timestamp }, csvFiles.count)
+    }
+    
+    /// 큰따옴표로 감싸진 사유 컬럼 내 쉼표를 안전하게 분리하는 CSV 라인 파서
+    private func parseCSVLine(_ line: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var inQuotes = false
+        let chars = Array(line)
+        var i = 0
+        
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "\"" {
+                if inQuotes, i + 1 < chars.count, chars[i + 1] == "\"" {
+                    current.append("\"")
+                    i += 1
+                } else {
+                    inQuotes.toggle()
+                }
+            } else if ch == "," && !inQuotes {
+                result.append(current)
+                current = ""
+            } else {
+                current.append(ch)
+            }
+            i += 1
+        }
+        result.append(current)
+        return result
     }
     
     /// 저장 경로(~/Documents/KiwoomDayTrader_Journals)를 확인하고 없으면 생성하는 내부 메서드

@@ -1,7 +1,7 @@
 // ============================================================================
 // 파일명: SimulatedMarketEnvironment.swift
-// 생성일시: 2026-12-26 10:36:00
-// 설명: 로컬 전 종목 DB(LocalStockMasterDatabase)의 실제 전일 종가(lastPrice)를 출발 기준가로 사용하여 6가지 수급 국면을 시뮬레이션하는 모듈
+// 생성일시: 2026-12-26 17:02:00
+// 설명: 실시간 시세 및 자동매매를 중단하지 않고 주문가능 예수금만 즉시 변경할 수 있는 가상 시장 환경 모듈
 // ============================================================================
 
 import Foundation
@@ -39,6 +39,11 @@ actor SimulatedMarketEnvironment {
     init(initialDeposit: Int = 10_000_000) {
         self.depositAmount = initialDeposit
         self.simulationStartEpoch = Date().timeIntervalSince1970 - 1800
+    }
+    
+    /// 실행 중인 시뮬레이션의 보유 종목·시세는 그대로 유지하면서 주문가능 예수금만 즉시 변경하는 메서드
+    func updateDepositAmount(_ newDeposit: Int) {
+        self.depositAmount = max(0, newDeposit)
     }
     
     /// 바스켓 종목 목록에 맞춰 로컬 전 종목 DB(LocalStockMasterDatabase)의 실제 전일 종가(lastPrice)와 종목명을 출발 기준가로 설정하는 메서드
@@ -142,6 +147,8 @@ actor SimulatedMarketEnvironment {
             bestAskPrice: nextPrice + tickUnit
         )
     }
+
+
     private func pickNextRegime(
         after current: SimulatedMarketRegime,
         currentPrice: Int,
@@ -334,3 +341,4 @@ actor SimulatedMarketEnvironment {
         }
     }
 }
+

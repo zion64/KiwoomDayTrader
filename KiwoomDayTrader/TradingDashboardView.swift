@@ -1,7 +1,9 @@
 // ============================================================================
 // 파일명: TradingDashboardView.swift
-// 생성일시: 2026-12-26 02:38:00
-// 설명: 실시간 지표 · 캔들 차트 · 시스템 로그 · 종합시황정보 · 매매 일지 5개 관제 탭을 통합하는 메인 대시보드 모듈
+// 설명: MarketOverviewIndexService를 상위 공유 상태로 통합하여 상단 헤더·시황 탭·자동매매 급락장 방어 가드에 연동하는 모듈
+// 변경이력:
+// 1. 2026-12-26 15:52, MarketOverviewIndexService를 상위 공유 상태로 통합하여 상단 헤더와 종합시황정보 탭 동기화
+// 2. 2026-12-26 18:55, AutoTradingCoordinator에 indexService를 바인딩해 코스피·코스닥 급락 경계 시 신규 매수 자동 방어 연동
 // ============================================================================
 
 import SwiftUI
@@ -19,6 +21,7 @@ struct TradingDashboardView: View {
     @Environment(\.appFontScale) private var fontScale
     @ObservedObject var container: AppDependencyContainer
     @StateObject private var viewModel: TradingDashboardViewModel
+    @StateObject private var indexService = MarketOverviewIndexService()
     @State private var showApiSettingsSheet: Bool = false
     @State private var showSystemSettingsSheet: Bool = false
     @State private var selectedTab: BottomPaneTab = .liveMetrics
@@ -40,6 +43,7 @@ struct TradingDashboardView: View {
                 viewModel: viewModel,
                 coordinator: container.coordinator,
                 scheduler: container.scheduler,
+                indexService: indexService,
                 showApiSettingsSheet: $showApiSettingsSheet,
                 showSystemSettingsSheet: $showSystemSettingsSheet
             )
@@ -83,7 +87,10 @@ struct TradingDashboardView: View {
                             isSimulationMode: container.isSimulationMode
                         )
                     case .marketOverview:
-                        MarketOverviewSidebarView(container: container)
+                        MarketOverviewSidebarView(
+                            container: container,
+                            indexService: indexService
+                        )
                     case .tradeJournal:
                         TradeJournalViewerView(
                             coordinator: container.coordinator,
@@ -95,14 +102,23 @@ struct TradingDashboardView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .task {
-            if container.currentCredentials.isValid || container.isSimulationMode {
-                await container.coordinator.startMarketStreaming(watchlist: viewModel.watchlist)
+        .onAppear {
+            indexService.bindCredentialsProvider { [weak container] in
+                container?.currentCredentials ?? .empty
             }
+            container.coordinator.bindIndexService(indexService)
+            indexService.startAutoRefresh()
         }
         .onDisappear {
+            indexService.stopAutoRefresh()
             Task {
                 await container.coordinator.stopTrading()
+            }
+        }
+        .task {
+            container.coordinator.bindIndexService(indexService)
+            if container.currentCredentials.isValid || container.isSimulationMode {
+                await container.coordinator.startMarketStreaming(watchlist: viewModel.watchlist)
             }
         }
         .onChange(of: container.currentCredentials) { _, newCreds in
@@ -111,6 +127,9 @@ struct TradingDashboardView: View {
                     await container.coordinator.startMarketStreaming(watchlist: viewModel.watchlist)
                 }
             }
+        }
+        .onChange(of: container.isSimulationMode) { _, _ in
+            container.coordinator.bindIndexService(indexService)
         }
         .sheet(isPresented: $showApiSettingsSheet) {
             ApiSettingsSheetView(container: container)
@@ -162,4 +181,3 @@ struct TradingDashboardView: View {
         .background(Color(nsColor: .controlBackgroundColor))
     }
 }
-

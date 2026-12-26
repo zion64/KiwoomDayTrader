@@ -1,20 +1,22 @@
 // ============================================================================
 // 파일명: LiveSymbolMetricsPanelView.swift
-// 생성일시: 2026-12-26 11:24:00
-// 설명: 바스켓 감시 종목별 기준가·현재가·VWAP, 선택된 기준 분봉(1·3·5분봉) 이평 각도 및 10호가 호가창 뷰 모듈
+// 설명: 바스켓 종목별 실시간 지표·10호가 호가창 및 10호가 클릭 연동 원클릭 수동 매수·매도 패널 모듈
+// 변경이력:
+// 1. 2026-12-26 15:12, 현재 보유 중인 종목의 카드 테두리를 굵은 강조 테두리(2.8pt)와 보유 수량 배지로 구별
+// 2. 2026-12-26 19:42, 10호가 클릭 가격 연동 및 지정가·시장가 수동 매수·매도 원클릭 주문 패널(SymbolManualOrderBar) 추가
 // ============================================================================
 
 import SwiftUI
 
-/// 바스켓 종목별 실시간 전략 지표, 매매심리 및 10호가 호가창 현황판 뷰 구조체
+/// 바스켓 종목별 실시간 전략 지표, 매매심리, 10호가 호가창 및 수동매매 패널 뷰 구조체
 struct LiveSymbolMetricsPanelView: View {
     @Environment(\.appFontScale) private var fontScale
     @ObservedObject var coordinator: AutoTradingCoordinator
     @ObservedObject var nameResolver: StockNameResolver
     @ObservedObject var viewModel: TradingDashboardViewModel
     
-    @State private var toggledOrderBookSymbols: Set<String> = []
     @State private var showAllOrderBooks: Bool = true
+    @State private var selectedOrderPriceMap: [String: Int] = [:]
     
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -32,6 +34,7 @@ struct LiveSymbolMetricsPanelView: View {
                             symbolMetricCard(symbol: symbol)
                         }
                     }
+                    .id(showAllOrderBooks)
                 }
             }
         }
@@ -40,14 +43,15 @@ struct LiveSymbolMetricsPanelView: View {
     
     private var panelHeaderView: some View {
         HStack(spacing: 8) {
-            Text("감시 바스켓 실시간 지표 & 10호가 모니터링")
+            Text("감시 바스켓 실시간 지표 & 10호가 · 수동매매")
                 .scaledFont(size: 14, weight: .bold, scale: fontScale)
             
             Spacer()
             
             Button {
-                showAllOrderBooks.toggle()
-                toggledOrderBookSymbols.removeAll()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showAllOrderBooks.toggle()
+                }
             } label: {
                 Label(
                     showAllOrderBooks ? "전체 호가창 접기" : "전체 호가창 펼치기",
@@ -69,14 +73,20 @@ struct LiveSymbolMetricsPanelView: View {
         let stockName = nameResolver.displayName(for: symbol)
         let isMuted = coordinator.mutedSymbols.contains(symbol)
         let basePrice = resolveBasePrice(for: symbol)
-        let isOrderBookVisible = showAllOrderBooks != toggledOrderBookSymbols.contains(symbol)
+        let holding = coordinator.accountSummary.holdings.first { $0.symbol == symbol && $0.quantity > 0 }
+        let isHeld = holding != nil
+        
+        let borderColor: Color = isHeld
+        ? .accentColor
+        : (isMuted ? Color.orange.opacity(0.45) : Color.secondary.opacity(0.25))
+        let borderWidth: CGFloat = isHeld ? 2.8 : 1.0
         
         return VStack(alignment: .leading, spacing: 8) {
             cardTitleRow(
                 symbol: symbol,
                 stockName: stockName,
                 isMuted: isMuted,
-                isOrderBookVisible: isOrderBookVisible
+                heldQuantity: holding?.quantity
             )
             
             cardPriceRow(metrics: metrics, basePrice: basePrice)
@@ -90,25 +100,42 @@ struct LiveSymbolMetricsPanelView: View {
             cardMovingAverageRow(metrics: metrics)
             cardFilterMetricsRow(metrics: metrics)
             
-            if isOrderBookVisible, let m = metrics, (!m.askLevels.isEmpty || !m.bidLevels.isEmpty) {
+            if showAllOrderBooks, let m = metrics, m.currentPrice > 0 {
                 Divider()
                 OrderBook10LevelView(
                     metrics: m,
                     basePrice: basePrice,
+                    fontScale: fontScale,
+                    onSelectPrice: { clickedPrice in
+                        selectedOrderPriceMap[symbol] = clickedPrice
+                    }
+                )
+            }
+            
+            if let m = metrics, m.currentPrice > 0 {
+                Divider()
+                SymbolManualOrderBar(
+                    symbol: symbol,
+                    currentPrice: m.currentPrice,
+                    selectedTickPrice: selectedOrderPriceMap[symbol],
+                    heldQuantity: holding?.quantity ?? 0,
+                    coordinator: coordinator,
                     fontScale: fontScale
                 )
             }
         }
         .padding(12)
         .opacity(isMuted ? 0.78 : 1.0)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isHeld ? Color.accentColor.opacity(0.06) : Color(nsColor: .controlBackgroundColor))
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .stroke(isMuted ? Color.orange.opacity(0.45) : Color.secondary.opacity(0.25), lineWidth: 1)
+                .stroke(borderColor, lineWidth: borderWidth)
         )
     }
-    
-    private func cardTitleRow(symbol: String, stockName: String, isMuted: Bool, isOrderBookVisible: Bool) -> some View {
+    private func cardTitleRow(symbol: String, stockName: String, isMuted: Bool, heldQuantity: Int?) -> some View {
         HStack(spacing: 6) {
             Text(stockName)
                 .scaledFont(size: 13, weight: .bold, scale: fontScale)
@@ -117,23 +144,17 @@ struct LiveSymbolMetricsPanelView: View {
                 .scaledFont(size: 11, design: .monospaced, scale: fontScale)
                 .foregroundColor(.secondary)
             
-            Spacer()
-            
-            Button {
-                if toggledOrderBookSymbols.contains(symbol) {
-                    toggledOrderBookSymbols.remove(symbol)
-                } else {
-                    toggledOrderBookSymbols.insert(symbol)
-                }
-            } label: {
-                Text(isOrderBookVisible ? "10호가 ▲" : "10호가 ▼")
-                    .scaledFont(size: 10, weight: .semibold, scale: fontScale)
+            if let qty = heldQuantity, qty > 0 {
+                Text("보유 \(CurrencyFormatter.formatDecimal(qty))주")
+                    .scaledFont(size: 10, weight: .bold, design: .monospaced, scale: fontScale)
                     .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.secondary.opacity(0.14)))
-                    .foregroundColor(.primary)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.20)))
+                    .foregroundColor(.accentColor)
+                    .lineLimit(1)
             }
-            .buttonStyle(.plain)
+            
+            Spacer()
             
             Button {
                 coordinator.toggleMuteSymbol(symbol)
@@ -220,6 +241,7 @@ struct LiveSymbolMetricsPanelView: View {
             }
         }
     }
+    
     private func cardFilterMetricsRow(metrics: SymbolLiveMetrics?) -> some View {
         HStack(spacing: 12) {
             metricItem(
@@ -244,7 +266,6 @@ struct LiveSymbolMetricsPanelView: View {
             )
         }
     }
-    
     private func resolveBasePrice(for symbol: String) -> Int {
         if let firstBar = coordinator.liveCandlesMap[symbol]?[.min1]?.first, firstBar.open > 0 {
             if let meta = nameResolver.metadata(for: symbol), meta.lastPrice > 0 {
@@ -336,15 +357,222 @@ struct LiveSymbolMetricsPanelView: View {
     }
 }
 
+/// 개별 종목 카드 하단 수동 매수·매도(지정가/시장가 전환, 호가 클릭 가격 연동, 빠른 수량 비율 계산) 패널 뷰
+private struct SymbolManualOrderBar: View {
+    let symbol: String
+    let currentPrice: Int
+    let selectedTickPrice: Int?
+    let heldQuantity: Int
+    @ObservedObject var coordinator: AutoTradingCoordinator
+    let fontScale: CGFloat
+    
+    @State private var orderType: OrderRequest.OrderType = .limit
+    @State private var priceText: String = ""
+    @State private var quantityText: String = "1"
+    @State private var isSubmitting: Bool = false
+    
+    private var resolvedOrderPrice: Int {
+        if orderType == .market {
+            return currentPrice
+        }
+        let digits = priceText.filter { $0.isNumber }
+        return Int(digits) ?? currentPrice
+    }
+    
+    private var resolvedQuantity: Int {
+        let digits = quantityText.filter { $0.isNumber }
+        return max(0, Int(digits) ?? 0)
+    }
+    
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("수동 주문")
+                    .scaledFont(size: 10.5, weight: .bold, scale: fontScale)
+                    .foregroundColor(.secondary)
+                
+                Picker("주문유형", selection: $orderType) {
+                    Text("지정가").tag(OrderRequest.OrderType.limit)
+                    Text("시장가").tag(OrderRequest.OrderType.market)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 112 * fontScale)
+                
+                Spacer()
+                
+                Text("주문총액: \(CurrencyFormatter.formatKRW(resolvedOrderPrice * resolvedQuantity))")
+                    .scaledFont(size: 10, weight: .semibold, design: .monospaced, scale: fontScale)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+            
+            HStack(spacing: 6) {
+                HStack(spacing: 3) {
+                    Text("단가")
+                        .scaledFont(size: 10, scale: fontScale)
+                        .foregroundColor(.secondary)
+                    
+                    TextField("단가", text: $priceText)
+                        .scaledFont(size: 11, weight: .bold, design: .monospaced, scale: fontScale)
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.trailing)
+                        .disabled(orderType == .market)
+                        .onChange(of: priceText) { _, newValue in
+                            let formatted = CurrencyFormatter.formatNumericString(newValue)
+                            if formatted != newValue {
+                                priceText = formatted
+                            }
+                        }
+                    
+                    Button("현재가") {
+                        orderType = .limit
+                        priceText = CurrencyFormatter.formatDecimal(currentPrice)
+                    }
+                    .scaledFont(size: 9.5, weight: .semibold, scale: fontScale)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                
+                HStack(spacing: 3) {
+                    Text("수량")
+                        .scaledFont(size: 10, scale: fontScale)
+                        .foregroundColor(.secondary)
+                    
+                    Button("-") {
+                        let next = max(1, resolvedQuantity - 1)
+                        quantityText = CurrencyFormatter.formatDecimal(next)
+                    }
+                    .scaledFont(size: 10, weight: .bold, scale: fontScale)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    
+                    TextField("1", text: $quantityText)
+                        .scaledFont(size: 11, weight: .bold, design: .monospaced, scale: fontScale)
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 52 * fontScale)
+                        .onChange(of: quantityText) { _, newValue in
+                            let formatted = CurrencyFormatter.formatNumericString(newValue)
+                            if formatted != newValue {
+                                quantityText = formatted
+                            }
+                        }
+                    
+                    Button("+") {
+                        let next = resolvedQuantity + 1
+                        quantityText = CurrencyFormatter.formatDecimal(next)
+                    }
+                    .scaledFont(size: 10, weight: .bold, scale: fontScale)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+            
+            HStack(spacing: 5) {
+                quickPresetButton(title: "매수25%") {
+                    applyBuyRatioQuantity(0.25)
+                }
+                quickPresetButton(title: "매수50%") {
+                    applyBuyRatioQuantity(0.50)
+                }
+                quickPresetButton(title: "매수최대") {
+                    applyBuyRatioQuantity(1.0)
+                }
+                
+                if heldQuantity > 0 {
+                    quickPresetButton(title: "보유50%") {
+                        let qty = max(1, heldQuantity / 2)
+                        quantityText = CurrencyFormatter.formatDecimal(qty)
+                    }
+                    quickPresetButton(title: "전량") {
+                        quantityText = CurrencyFormatter.formatDecimal(heldQuantity)
+                    }
+                }
+                
+                Spacer(minLength: 2)
+                
+                Button {
+                    submitManualOrder(side: .buy)
+                } label: {
+                    Text("매수")
+                        .scaledFont(size: 11, weight: .bold, scale: fontScale)
+                        .padding(.horizontal, 8)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+                .disabled(isSubmitting || resolvedQuantity <= 0 || resolvedOrderPrice <= 0)
+                Button {
+                    submitManualOrder(side: .sell)
+                } label: {
+                    Text("매도")
+                        .scaledFont(size: 11, weight: .bold, scale: fontScale)
+                        .padding(.horizontal, 8)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
+                .controlSize(.small)
+                .disabled(isSubmitting || heldQuantity <= 0 || resolvedQuantity <= 0 || resolvedOrderPrice <= 0)
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .windowBackgroundColor).opacity(0.6)))
+        .onAppear {
+            if priceText.isEmpty && currentPrice > 0 {
+                priceText = CurrencyFormatter.formatDecimal(currentPrice)
+            }
+        }
+        .onChange(of: selectedTickPrice) { _, newTick in
+            if let tick = newTick, tick > 0 {
+                orderType = .limit
+                priceText = CurrencyFormatter.formatDecimal(tick)
+            }
+        }
+    }
+    private func quickPresetButton(title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .scaledFont(size: 9.5, weight: .medium, scale: fontScale)
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+    }
+    private func applyBuyRatioQuantity(_ ratio: Double) {
+        let unitPrice = max(1, resolvedOrderPrice)
+        let deposit = coordinator.accountSummary.depositAmount
+        let budgetCap = coordinator.currentMaxBudgetPerSymbol
+        let usable = min(deposit, budgetCap)
+        let targetAmount = Int(Double(usable) * ratio)
+        let qty = max(1, targetAmount / unitPrice)
+        quantityText = CurrencyFormatter.formatDecimal(qty)
+    }
+    private func submitManualOrder(side: OrderRequest.Side) {
+        let qty = resolvedQuantity
+        let price = resolvedOrderPrice
+        guard qty > 0, price > 0, !isSubmitting else { return }
+        isSubmitting = true
+        Task {
+            await coordinator.placeManualOrder(
+                symbol: symbol,
+                side: side,
+                orderType: orderType,
+                quantity: qty,
+                price: price
+            )
+            isSubmitting = false
+        }
+    }
+}
 /// 실시간 10단계 호가창(좌상단 매도잔량 · 중앙 호가 및 호가단위 등락률 · 좌하단 실시간 체결 · 우하단 매수잔량) 전용 서브뷰
 private struct OrderBook10LevelView: View {
     let metrics: SymbolLiveMetrics
     let basePrice: Int
     let fontScale: CGFloat
+    var onSelectPrice: ((Int) -> Void)? = nil
     
     var body: some View {
-        let asks = Array(metrics.askLevels.suffix(10))
-        let bids = Array(metrics.bidLevels.prefix(10))
+        let resolved = resolveDisplayOrderBook()
+        let asks = resolved.asks
+        let bids = resolved.bids
         let trades = Array(metrics.recentTrades.prefix(10))
         let maxVol = computeMaxVolume(asks: asks, bids: bids)
         
@@ -353,7 +581,7 @@ private struct OrderBook10LevelView: View {
                 Text("매도잔량")
                     .foregroundColor(.blue)
                 Spacer()
-                Text("10호가 · 등락률")
+                Text(metrics.askLevels.isEmpty ? "10호가 (클릭 시 단가 입력)" : "10호가 · 클릭 시 단가 입력")
                     .foregroundColor(.secondary)
                 Spacer()
                 Text("매수잔량")
@@ -364,6 +592,10 @@ private struct OrderBook10LevelView: View {
             
             ForEach(asks) { level in
                 askRowView(level: level, maxVol: maxVol)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onSelectPrice?(level.price)
+                    }
             }
             
             Divider()
@@ -372,6 +604,10 @@ private struct OrderBook10LevelView: View {
             ForEach(Array(bids.enumerated()), id: \.element.id) { idx, level in
                 let tradeRecord = idx < trades.count ? trades[idx] : nil
                 bidWithBottomLeftTradeRow(level: level, maxVol: maxVol, trade: tradeRecord)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onSelectPrice?(level.price)
+                    }
             }
             
             HStack {
@@ -389,6 +625,37 @@ private struct OrderBook10LevelView: View {
         }
         .padding(7)
         .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .windowBackgroundColor).opacity(0.65)))
+    }
+    
+    /// 실시간 0D 호가가 있으면 그대로 사용하고, 장 마감/워밍업 직후 비어 있으면 현재가 기준 KRX 표준 10호가 그리드를 생성하는 헬퍼 메서드
+    private func resolveDisplayOrderBook() -> (asks: [OrderBookLevel], bids: [OrderBookLevel]) {
+        if !metrics.askLevels.isEmpty || !metrics.bidLevels.isEmpty {
+            return (Array(metrics.askLevels.suffix(10)), Array(metrics.bidLevels.prefix(10)))
+        }
+        let price = max(1, metrics.currentPrice)
+        let tick = krxTickUnit(for: price)
+        var fallbackAsks: [OrderBookLevel] = []
+        var fallbackBids: [OrderBookLevel] = []
+        for step in stride(from: 10, through: 1, by: -1) {
+            fallbackAsks.append(OrderBookLevel(price: price + (step * tick), volume: 0))
+        }
+        for step in 0..<10 {
+            let bidPrice = max(tick, price - (step * tick))
+            fallbackBids.append(OrderBookLevel(price: bidPrice, volume: 0))
+        }
+        return (fallbackAsks, fallbackBids)
+    }
+    
+    private func krxTickUnit(for price: Int) -> Int {
+        switch price {
+        case ..<2_000: return 1
+        case ..<5_000: return 5
+        case ..<20_000: return 10
+        case ..<50_000: return 50
+        case ..<200_000: return 100
+        case ..<500_000: return 500
+        default: return 1_000
+        }
     }
     
     private func computeMaxVolume(asks: [OrderBookLevel], bids: [OrderBookLevel]) -> Int {
@@ -459,8 +726,10 @@ private struct OrderBook10LevelView: View {
                 .frame(maxWidth: .infinity)
         }
     }
+    
     private func bidWithBottomLeftTradeRow(level: OrderBookLevel, maxVol: Int, trade: RecentTradeTickRecord?) -> some View {
         let ratio = CGFloat(level.volume) / CGFloat(maxVol)
+        
         return HStack(spacing: 4) {
             HStack(spacing: 3) {
                 if let t = trade {
@@ -480,7 +749,9 @@ private struct OrderBook10LevelView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: 15)
             .background(Color.secondary.opacity(0.05))
+            
             centerPriceAndRateCell(price: level.price, fallbackColor: .red)
+            
             ZStack(alignment: .leading) {
                 GeometryReader { geo in
                     RoundedRectangle(cornerRadius: 2)

@@ -1,7 +1,7 @@
 // ============================================================================
 // 파일명: StrategyConfigSidebarView.swift
-// 생성일시: 2026-12-26 11:28:00
-// 설명: 전략 프리셋 관리·매매 전략 알고리즘 및 이평선 각도 기준 분봉(1·3·5분봉) 선택 UI를 통합한 사이드바 모듈
+// 생성일시: 2026-12-26 15:02:00
+// 설명: 자금·리스크 통제 설정을 상단 헤더 바로 이관하고 감시 바스켓·프리셋·매매 전략 알고리즘에 집중한 사이드바 모듈
 // ============================================================================
 
 import SwiftUI
@@ -21,79 +21,11 @@ struct StrategyConfigSidebarView: View {
                     nameResolver: nameResolver
                 )
                 Divider()
-                budgetSection
-                Divider()
                 StrategyPresetSectionView(viewModel: viewModel)
                 Divider()
                 strategyTuningSection
             }
             .padding(20)
-        }
-    }
-    
-    private var budgetSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("자금 및 리스크 통제 설정")
-                .scaledFont(size: 14, weight: .bold, scale: fontScale)
-            
-            HStack {
-                Text("종목당 최대 투입금(원):")
-                    .scaledFont(size: 13, scale: fontScale)
-                TextField("1000000", text: $viewModel.maxBudgetText)
-                    .scaledFont(size: 13, design: .monospaced, scale: fontScale)
-                    .textFieldStyle(.roundedBorder)
-                    .multilineTextAlignment(.trailing)
-            }
-            
-            HStack {
-                Text("일일 최대 손실 한도(원):")
-                    .scaledFont(size: 13, scale: fontScale)
-                    .foregroundColor(.red)
-                TextField("300000", text: $viewModel.dailyLossLimitText)
-                    .scaledFont(size: 13, design: .monospaced, scale: fontScale)
-                    .textFieldStyle(.roundedBorder)
-                    .multilineTextAlignment(.trailing)
-            }
-            
-            Toggle(isOn: $viewModel.preventMarginTrading) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("미수 매매 차단 (예수금 한도 내 주문)")
-                        .scaledFont(size: 12, weight: .semibold, scale: fontScale)
-                    Text(viewModel.preventMarginTrading ? "보유 현금 100% 범위 내에서만 매수 실행" : "계좌 증거금률에 따라 미수 레버리지 주문 허용")
-                        .scaledFont(size: 10, scale: fontScale)
-                        .foregroundColor(viewModel.preventMarginTrading ? .secondary : .orange)
-                }
-            }
-            .toggleStyle(.switch)
-            .padding(.vertical, 2)
-            
-            Button("자금 및 리스크 설정 즉시 반영") {
-                viewModel.applyBudgetAndRiskConfiguration()
-            }
-            .scaledFont(size: 12, weight: .medium, scale: fontScale)
-            .buttonStyle(.bordered)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            
-            if isSimulationMode {
-                Divider()
-                HStack {
-                    Text("가상 예수금 세팅(원):")
-                        .scaledFont(size: 13, scale: fontScale)
-                        .foregroundColor(.purple)
-                    TextField("10000000", text: $viewModel.simulationDepositText)
-                        .scaledFont(size: 13, design: .monospaced, scale: fontScale)
-                        .textFieldStyle(.roundedBorder)
-                        .multilineTextAlignment(.trailing)
-                }
-                
-                Button("가상 예수금 세팅 및 초기화") {
-                    viewModel.applySimulationDeposit()
-                }
-                .scaledFont(size: 12, weight: .medium, scale: fontScale)
-                .buttonStyle(.bordered)
-                .tint(.purple)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-            }
         }
     }
     

@@ -1,7 +1,8 @@
 // ============================================================================
 // 파일명: StrategyPreset.swift
-// 생성일시: 2026-12-26 00:18:00
 // 설명: 이동평균선 각도, 주가방어력, 매도벽 방어 및 매매심리 필터(과열 추격 방지·투매 선제 청산)를 포함하는 프리셋 모델 모듈
+// 변경이력:
+// 1. 2026-12-26 18:10, 기본 균형형 프리셋의 일일 손실한도 기본값을 150,000원으로 하향 조정
 // ============================================================================
 
 import Foundation
@@ -125,7 +126,7 @@ nonisolated struct StrategyPreset: Identifiable, Codable, Sendable, Equatable {
             id: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
             name: "기본 균형형 (MA20 0° 이상 + 방어력)",
             maxBudgetPerSymbol: 1_000_000,
-            dailyLossLimit: 300_000,
+            dailyLossLimit: 150_000,
             preventMarginTrading: true,
             useMA3: false, minAngleMA3: 10.0,
             useMA5: false, minAngleMA5: 10.0,
