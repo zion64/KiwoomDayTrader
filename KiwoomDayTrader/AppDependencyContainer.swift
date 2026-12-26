@@ -1,0 +1,253 @@
+// ============================================================================
+// 파일명: AppDependencyContainer.swift
+// 생성일시: 2026-12-25 17:32:00
+// 설명: Keychain 인증 정보, 과거 분봉 워밍업 클라이언트(KiwoomMinuteChartClient) 및 전체 계층 의존성을 조립하는 DI 컨테이너 모듈
+// ============================================================================
+
+import Foundation
+import Combine
+
+/// 애플리케이션 전역 의존성 조립 및 생명주기 관리 컨테이너 클래스
+@MainActor
+final class AppDependencyContainer: ObservableObject {
+    @Published private(set) var currentCredentials: ApiCredentials
+    @Published private(set) var isSimulationMode: Bool = false
+    @Published private(set) var simulationInitialDeposit: Int = 10_000_000
+    @Published private(set) var stateActor: TradingStateActor
+    @Published private(set) var authManager: AuthManagingProtocol
+    @Published private(set) var marketStream: MarketStreamProtocol
+    @Published private(set) var orderExecutor: OrderExecutingProtocol
+    @Published private(set) var accountClient: AccountQueryingProtocol
+    @Published private(set) var nameResolver: StockNameResolver
+    @Published private(set) var strategyEngine: BasketStrategyEngine
+    @Published private(set) var scheduler: MarketScheduler
+    @Published private(set) var coordinator: AutoTradingCoordinator
+    
+    private let credentialStore: CredentialStoringProtocol
+    private var savedWatchlist: [String]
+    private var savedBudgetPerSymbol: Int
+    
+    init(
+        credentialStore: CredentialStoringProtocol? = nil,
+        initialWatchlist: [String] = ["005930", "000660", "035420"],
+        maxBudgetPerSymbol: Int = 1_000_000
+    ) {
+        let resolvedStore = credentialStore ?? KeychainCredentialStore()
+        self.credentialStore = resolvedStore
+        self.savedWatchlist = initialWatchlist
+        self.savedBudgetPerSymbol = maxBudgetPerSymbol
+        
+        let loadedCredentials = (try? resolvedStore.loadCredentials()) ?? .empty
+        self.currentCredentials = loadedCredentials
+        
+        let built = Self.buildPipeline(
+            credentials: loadedCredentials,
+            isSimulationMode: false,
+            simulationDeposit: 10_000_000,
+            watchlist: initialWatchlist,
+            maxBudgetPerSymbol: maxBudgetPerSymbol
+        )
+        self.stateActor = built.stateActor
+        self.authManager = built.authManager
+        self.marketStream = built.marketStream
+        self.orderExecutor = built.orderExecutor
+        self.accountClient = built.accountClient
+        self.nameResolver = built.nameResolver
+        self.strategyEngine = built.strategyEngine
+        self.scheduler = built.scheduler
+        self.coordinator = built.coordinator
+        
+        if loadedCredentials.isValid {
+            let resolver = built.nameResolver
+            Task {
+                await resolver.syncFullMarketCatalog()
+            }
+        }
+    }
+    
+    /// 휴장일 백테스트/리플레이용 가상 시뮬레이션 모드를 켜거나 끄고 즉시 가상 잔고를 조회하는 메서드
+    func toggleSimulationMode(_ enabled: Bool) async {
+        if coordinator.isRunning {
+            await coordinator.stopTrading()
+        }
+        self.isSimulationMode = enabled
+        rebuildInternalPipeline()
+        if enabled {
+            await coordinator.refreshAccountSummary()
+        }
+    }
+    
+    /// 시뮬레이션 모드의 초기 가상 예수금을 변경하고 가상 계좌를 재초기화하는 메서드
+    func updateSimulationDeposit(_ newDeposit: Int) async {
+        guard newDeposit >= 100_000 else { return }
+        if coordinator.isRunning {
+            await coordinator.stopTrading()
+        }
+        self.simulationInitialDeposit = newDeposit
+        if isSimulationMode {
+            rebuildInternalPipeline()
+            await coordinator.refreshAccountSummary()
+        }
+    }
+    
+    /// 새로운 API 인증 정보 및 실전/모의투자 설정을 Keychain에 저장하고 파이프라인과 전 종목 검색 사전을 갱신하는 메서드
+    func applyNewCredentials(_ credentials: ApiCredentials) throws {
+        try credentialStore.saveCredentials(credentials)
+        self.currentCredentials = credentials
+        rebuildInternalPipeline()
+        if credentials.isValid && !isSimulationMode {
+            let resolver = nameResolver
+            Task {
+                await resolver.syncFullMarketCatalog()
+            }
+        }
+    }
+    
+    /// Keychain에 저장된 인증 정보를 삭제하고 빈 인증 상태로 파이프라인을 초기화하는 메서드
+    func clearSavedCredentials() throws {
+        try credentialStore.deleteCredentials()
+        self.currentCredentials = .empty
+        rebuildInternalPipeline()
+    }
+    
+    /// 현재 인증 및 시뮬레이션 모드 설정을 바탕으로 하위 의존성 객체 그래프를 재구성하는 내부 메서드
+    private func rebuildInternalPipeline() {
+        let built = Self.buildPipeline(
+            credentials: currentCredentials,
+            isSimulationMode: isSimulationMode,
+            simulationDeposit: simulationInitialDeposit,
+            watchlist: savedWatchlist,
+            maxBudgetPerSymbol: savedBudgetPerSymbol
+        )
+        self.stateActor = built.stateActor
+        self.authManager = built.authManager
+        self.marketStream = built.marketStream
+        self.orderExecutor = built.orderExecutor
+        self.accountClient = built.accountClient
+        self.nameResolver = built.nameResolver
+        self.strategyEngine = built.strategyEngine
+        self.scheduler = built.scheduler
+        self.coordinator = built.coordinator
+    }
+    
+    /// 시뮬레이션 여부에 따라 가상 클라이언트 또는 키움 API 실제 클라이언트를 조립하는 정적 팩토리 메서드
+    private static func buildPipeline(
+        credentials: ApiCredentials,
+        isSimulationMode: Bool,
+        simulationDeposit: Int,
+        watchlist: [String],
+        maxBudgetPerSymbol: Int
+    ) -> (
+        stateActor: TradingStateActor,
+        authManager: AuthManagingProtocol,
+        marketStream: MarketStreamProtocol,
+        orderExecutor: OrderExecutingProtocol,
+        accountClient: AccountQueryingProtocol,
+        nameResolver: StockNameResolver,
+        strategyEngine: BasketStrategyEngine,
+        scheduler: MarketScheduler,
+        coordinator: AutoTradingCoordinator
+    ) {
+        let sharedStateActor = TradingStateActor()
+        let kiwoomAuth = KiwoomAuthManager(
+            isMockTrading: credentials.isMockTrading,
+            appKey: credentials.appKey,
+            appSecret: credentials.appSecret
+        )
+        
+        let resolvedStream: MarketStreamProtocol
+        let resolvedOrderExecutor: OrderExecutingProtocol
+        let resolvedAccountClient: AccountQueryingProtocol
+        let resolvedStockInfoClient: StockInfoQueryingProtocol?
+        let resolvedStockListClient: KiwoomStockListClient?
+        let resolvedMinuteChartClient: MinuteChartQueryingProtocol?
+        
+        if isSimulationMode {
+            let simEnv = SimulatedMarketEnvironment(initialDeposit: simulationDeposit)
+            resolvedStream = SimulatedWebSocketClient(environment: simEnv, tickIntervalSeconds: 0.35)
+            resolvedOrderExecutor = SimulatedOrderClient(environment: simEnv)
+            resolvedAccountClient = SimulatedAccountClient(environment: simEnv)
+            resolvedStockInfoClient = nil
+            resolvedStockListClient = nil
+            resolvedMinuteChartClient = nil
+        } else {
+            let rateLimiter = ApiRateLimiter.forEnvironment(isMockTrading: credentials.isMockTrading)
+            resolvedStream = KiwoomWebSocketClient(
+                isMockTrading: credentials.isMockTrading,
+                authManager: kiwoomAuth
+            )
+            let rawOrderClient = KiwoomOrderClient(
+                isMockTrading: credentials.isMockTrading,
+                authManager: kiwoomAuth,
+                accountNumber: credentials.accountNumber,
+                accountProductCode: credentials.accountProductCode
+            )
+            resolvedOrderExecutor = RateLimitedOrderExecutor(
+                wrappedExecutor: rawOrderClient,
+                rateLimiter: rateLimiter
+            )
+            let rawAccountClient = KiwoomAccountClient(
+                isMockTrading: credentials.isMockTrading,
+                authManager: kiwoomAuth
+            )
+            resolvedAccountClient = RateLimitedAccountClient(
+                wrappedClient: rawAccountClient,
+                rateLimiter: rateLimiter
+            )
+            resolvedStockInfoClient = KiwoomStockInfoClient(
+                isMockTrading: credentials.isMockTrading,
+                authManager: kiwoomAuth,
+                rateLimiter: rateLimiter
+            )
+            resolvedStockListClient = KiwoomStockListClient(
+                isMockTrading: credentials.isMockTrading,
+                authManager: kiwoomAuth,
+                rateLimiter: rateLimiter
+            )
+            resolvedMinuteChartClient = KiwoomMinuteChartClient(
+                isMockTrading: credentials.isMockTrading,
+                authManager: kiwoomAuth,
+                rateLimiter: rateLimiter
+            )
+        }
+        
+        let resolver = StockNameResolver(
+            stockInfoClient: resolvedStockInfoClient,
+            stockListClient: resolvedStockListClient,
+            isSimulationMode: isSimulationMode
+        )
+        let defaultStrategy = PriceDefenseMomentumStrategy()
+        let engine = BasketStrategyEngine(
+            initialSymbols: watchlist,
+            strategy: defaultStrategy,
+            stateActor: sharedStateActor
+        )
+        let marketScheduler = MarketScheduler(
+            stateActor: sharedStateActor,
+            isSimulationOverride: isSimulationMode
+        )
+        let tradingCoordinator = AutoTradingCoordinator(
+            marketStream: resolvedStream,
+            strategyEngine: engine,
+            orderExecutor: resolvedOrderExecutor,
+            accountClient: resolvedAccountClient,
+            minuteChartClient: resolvedMinuteChartClient,
+            nameResolver: resolver,
+            stateActor: sharedStateActor,
+            scheduler: marketScheduler,
+            maxBudgetPerSymbol: maxBudgetPerSymbol
+        )
+        
+        return (
+            sharedStateActor,
+            kiwoomAuth,
+            resolvedStream,
+            resolvedOrderExecutor,
+            resolvedAccountClient,
+            resolver,
+            engine,
+            marketScheduler,
+            tradingCoordinator
+        )
+    }
+}

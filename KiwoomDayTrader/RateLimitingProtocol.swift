@@ -1,8 +1,13 @@
-//
-//  RateLimitingProtocol.swift
-//  KiwoomDayTrader
-//
-//  Created by 안종덕 on 12/25/26.
-//
+// ============================================================================
+// 파일명: RateLimitingProtocol.swift
+// 생성일시: 2026-12-25 14:20:00
+// 설명: 외부 증권사 API의 초당 호출 한도(Rate Limit)를 준수하기 위한 비동기 슬롯 획득 규약을 정의하는 인터페이스 프로토콜 모듈
+// ============================================================================
 
 import Foundation
+
+/// API 호출 유량 제한 제어 추상화 프로토콜
+protocol RateLimitingProtocol: Sendable {
+    /// 다음 API 요청을 안전하게 전송할 수 있을 때까지 비동기로 대기한 뒤 실행 권한을 획득하는 메서드
+    func acquireSlot() async throws
+}

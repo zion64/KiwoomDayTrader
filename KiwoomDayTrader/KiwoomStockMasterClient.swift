@@ -1,8 +1,86 @@
-//
-//  KiwoomStockMasterClient.swift
-//  KiwoomDayTrader
-//
-//  Created by 안종덕 on 12/25/26.
-//
+// ============================================================================
+// 파일명: KiwoomStockMasterClient.swift
+// 생성일시: 2026-12-25 22:57:00
+// 설명: 키움 REST API 종목정보 리스트(ka10099)를 호출하여 코스피(0)·코스닥(10) 전체 상장 종목코드와 종목명을 조회하는 클라이언트 모듈
+// ============================================================================
 
 import Foundation
+
+/// 키움 REST API 전 종목 마스터(ka10099) 조회 클라이언트 액터
+actor KiwoomStockMasterClient {
+    private let isMockTrading: Bool
+    private let authManager: AuthManagingProtocol
+    private let session: URLSession
+    
+    init(
+        isMockTrading: Bool,
+        authManager: AuthManagingProtocol,
+        session: URLSession = .shared
+    ) {
+        self.isMockTrading = isMockTrading
+        self.authManager = authManager
+        self.session = session
+    }
+    
+    /// 코스피(0) 및 코스닥(10) 전체 상장 종목을 조회하여 [종목코드: 종목명] 사전으로 반환하는 메서드
+    func fetchAllListedStocks() async throws -> [String: String] {
+        var combined: [String: String] = [:]
+        
+        // 0: 코스피, 10: 코스닥
+        for marketType in ["0", "10"] {
+            if let marketStocks = try? await fetchMarketStocks(marketType: marketType) {
+                for (code, name) in marketStocks {
+                    combined[code] = name
+                }
+            }
+        }
+        return combined
+    }
+    
+    /// 특정 시장 구분(0: 코스피, 10: 코스닥)의 종목 리스트(ka10099)를 조회하는 내부 메서드
+    private func fetchMarketStocks(marketType: String) async throws -> [String: String] {
+        let token = try await authManager.getValidToken()
+        let baseURL = KiwoomConfig.baseURL(isMockTrading: isMockTrading)
+        guard let url = URL(string: baseURL + KiwoomConfig.stockInfoEndpoint) else {
+            throw URLError(.badURL)
+        }
+        
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
+        urlRequest.setValue("ka10099", forHTTPHeaderField: "api-id")
+        urlRequest.setValue("N", forHTTPHeaderField: "cont-yn")
+        urlRequest.setValue("", forHTTPHeaderField: "next-key")
+        
+        let payload: [String: String] = [
+            "mrkt_tp": marketType
+        ]
+        urlRequest.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        
+        let (data, response) = try await session.data(for: urlRequest)
+        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        
+        let rawList = (json["list"] as? [[String: Any]])
+            ?? (json["stk_list"] as? [[String: Any]])
+            ?? []
+        
+        var result: [String: String] = [:]
+        for item in rawList {
+            let rawCode = (item["code"] as? String) ?? (item["stk_cd"] as? String) ?? ""
+            let cleanCode = rawCode
+                .replacingOccurrences(of: "A", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = ((item["name"] as? String) ?? (item["stk_nm"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            
+            if cleanCode.count == 6, !name.isEmpty {
+                result[cleanCode] = name
+            }
+        }
+        return result
+    }
+}

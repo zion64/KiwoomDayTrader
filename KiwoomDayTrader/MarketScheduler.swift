@@ -1,0 +1,164 @@
+// ============================================================================
+// 파일명: MarketScheduler.swift
+// 생성일시: 2026-12-26 00:50:00
+// 설명: KRX 휴장일 판별, 08:00~08:50 NXT 프리마켓 가동·청산 스케줄 및 09:00~15:30 정규장 상태를 관리하는 스케줄러 모듈
+// ============================================================================
+
+import Foundation
+import Combine
+
+/// 시장 운영 상태 열거형
+enum MarketSessionStatus: String, Sendable {
+    case preMarketWait = "장 시작 전 대기"
+    case nxtPreMarketTrading = "NXT 프리마켓 가동중"
+    case nxtPreMarketLiquidate = "NXT 프리마켓 일괄 청산"
+    case activeTrading = "정규장 자동매매 중"
+    case closingLiquidate = "장 마감 전 일괄 청산"
+    case marketClosed = "장 종료 (대기)"
+    case holidayClosed = "휴장일 (주말·공휴일)"
+}
+
+/// KST 기준 장 운영 시각과 KRX 휴장일 및 NXT 프리마켓 세션을 제어하는 스케줄러 클래스
+@MainActor
+final class MarketScheduler: ObservableObject {
+    @Published private(set) var currentStatus: MarketSessionStatus = .preMarketWait
+    @Published private(set) var holidayReason: String?
+    
+    /// 현재 자동매매 진입이 허용되는 거래 시간대(NXT 프리마켓 또는 정규장)인지 반환하는 계산 프로퍼티
+    var isMarketOpen: Bool {
+        if isSimulationOverride { return true }
+        return currentStatus == .nxtPreMarketTrading || currentStatus == .activeTrading
+    }
+    
+    private let stateActor: TradingStateActor
+    private let isSimulationOverride: Bool
+    private var timerTask: Task<Void, Never>?
+    private var onLiquidationTriggered: (@Sendable () async -> Void)?
+    private var hasTriggeredNXTPreLiquidationToday: Bool = false
+    private var hasTriggeredClosingLiquidationToday: Bool = false
+    private let seoulTimeZone = TimeZone(identifier: "Asia/Seoul")!
+    
+    init(stateActor: TradingStateActor, isSimulationOverride: Bool = false) {
+        self.stateActor = stateActor
+        self.isSimulationOverride = isSimulationOverride
+        evaluateImmediateStatus()
+    }
+    
+    func startMonitoring(onLiquidate: @escaping @Sendable () async -> Void) {
+        self.onLiquidationTriggered = onLiquidate
+        timerTask?.cancel()
+        evaluateImmediateStatus()
+        
+        timerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                await self?.evaluateScheduleTick()
+            }
+        }
+    }
+    
+    func stopMonitoring() {
+        timerTask?.cancel()
+        timerTask = nil
+    }
+    
+    /// 외부에서 호출할 수 있는 즉시 상태 판별 메서드
+    func evaluateImmediateStatus() {
+        if isSimulationOverride {
+            self.holidayReason = nil
+            self.currentStatus = .activeTrading
+            return
+        }
+        
+        let now = Date()
+        if let reason = KRXMarketHolidayCalendar.holidayDescription(for: now) {
+            self.holidayReason = reason
+            self.currentStatus = .holidayClosed
+            return
+        }
+        
+        self.holidayReason = nil
+        let status = computeSessionStatus(for: now)
+        self.currentStatus = status
+    }
+    
+    private func evaluateScheduleTick() async {
+        if isSimulationOverride {
+            self.holidayReason = nil
+            self.currentStatus = .activeTrading
+            return
+        }
+        
+        let now = Date()
+        if let reason = KRXMarketHolidayCalendar.holidayDescription(for: now) {
+            self.holidayReason = reason
+            self.currentStatus = .holidayClosed
+            return
+        }
+        
+        self.holidayReason = nil
+        let nextStatus = computeSessionStatus(for: now)
+        self.currentStatus = nextStatus
+        
+        switch nextStatus {
+        case .nxtPreMarketTrading, .activeTrading:
+            break
+            
+        case .nxtPreMarketLiquidate:
+            if !hasTriggeredNXTPreLiquidationToday {
+                hasTriggeredNXTPreLiquidationToday = true
+                await onLiquidationTriggered?()
+            }
+            
+        case .closingLiquidate:
+            if !hasTriggeredClosingLiquidationToday {
+                hasTriggeredClosingLiquidationToday = true
+                await onLiquidationTriggered?()
+            }
+            
+        case .preMarketWait, .marketClosed, .holidayClosed:
+            if nextStatus == .preMarketWait {
+                hasTriggeredNXTPreLiquidationToday = false
+                hasTriggeredClosingLiquidationToday = false
+            }
+        }
+    }
+    
+    /// 현재 KST 시각과 시스템 설정(NXT 프리마켓 허용 여부, 장 운영 시각)을 바탕으로 세션 상태를 계산하는 헬퍼 메서드
+    private func computeSessionStatus(for date: Date) -> MarketSessionStatus {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = seoulTimeZone
+        let comps = calendar.dateComponents([.hour, .minute], from: date)
+        let minutesFromMidnight = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        
+        let sys = SystemSettingsStore.current
+        let openMinutes = sys.marketOpenHour * 60 + sys.marketOpenMinute
+        let liquidateMinutes = sys.autoLiquidateHour * 60 + sys.autoLiquidateMinute
+        let closeMinutes = sys.marketCloseHour * 60 + sys.marketCloseMinute
+        
+        // 08:00 (480분) ~ 08:50 (530분) NXT 프리마켓 구간 판별
+        let nxtPreOpenMinutes = 8 * 60
+        let nxtPreLiquidateMinutes = 8 * 60 + 48
+        let nxtPreCloseMinutes = 8 * 60 + 50
+        
+        if sys.exchangeOption == .nxt && sys.enableNXTPreMarket {
+            if minutesFromMidnight >= nxtPreOpenMinutes && minutesFromMidnight < nxtPreLiquidateMinutes {
+                return .nxtPreMarketTrading
+            } else if minutesFromMidnight >= nxtPreLiquidateMinutes && minutesFromMidnight < nxtPreCloseMinutes {
+                return sys.autoLiquidateNXTPreMarket ? .nxtPreMarketLiquidate : .nxtPreMarketTrading
+            } else if minutesFromMidnight >= nxtPreCloseMinutes && minutesFromMidnight < openMinutes {
+                return .preMarketWait
+            }
+        }
+        
+        if minutesFromMidnight < openMinutes {
+            return .preMarketWait
+        } else if minutesFromMidnight < liquidateMinutes {
+            return .activeTrading
+        } else if minutesFromMidnight < closeMinutes {
+            return .closingLiquidate
+        } else {
+            return .marketClosed
+        }
+    }
+}

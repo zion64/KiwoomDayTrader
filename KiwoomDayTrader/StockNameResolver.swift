@@ -1,8 +1,209 @@
-//
-//  StockNameResolver.swift
-//  KiwoomDayTrader
-//
-//  Created by 안종덕 on 12/25/26.
-//
+// ============================================================================
+// 파일명: StockNameResolver.swift
+// 생성일시: 2026-12-25 23:42:00
+// 설명: 전체 메타데이터·시가총액·시장 내 시가총액 순위 기반 전 종목 검색 및 로컬 DB 동기화를 관리하는 리졸버 모듈
+// ============================================================================
 
 import Foundation
+import Combine
+import AppKit
+
+/// 종목코드 <-> 한글 종목명 양방향 조회, 전 종목 메타데이터 DB 동기화 및 검색 관리 클래스
+@MainActor
+final class StockNameResolver: ObservableObject {
+    @Published private(set) var symbolToItemMap: [String: StockSearchItem] = [:]
+    @Published private(set) var lastMasterSyncDate: String?
+    @Published private(set) var isSyncingCatalog: Bool = false
+    
+    /// 하위 호환용 종목코드 -> 종목명 사전 프로퍼티
+    var symbolToNameMap: [String: String] {
+        symbolToItemMap.mapValues { $0.name }
+    }
+    
+    private let stockInfoClient: StockInfoQueryingProtocol?
+    private let stockListClient: KiwoomStockListClient?
+    private let isSimulationMode: Bool
+    private let localDB = LocalStockMasterDatabase.shared
+    
+    init(
+        stockInfoClient: StockInfoQueryingProtocol? = nil,
+        stockListClient: KiwoomStockListClient? = nil,
+        isSimulationMode: Bool = false
+    ) {
+        self.stockInfoClient = stockInfoClient
+        self.stockListClient = stockListClient
+        self.isSimulationMode = isSimulationMode
+        
+        for (code, name) in Self.extendedDefaultStocks {
+            symbolToItemMap[code] = StockSearchItem(symbol: code, name: name, marketType: "KRX")
+        }
+        
+        Task {
+            await loadFromLocalDatabase()
+        }
+    }
+    
+    /// 특정 종목코드의 전체 메타데이터(시가총액, 순위, NXT여부, 상태 등)를 반환하는 메서드
+    func metadata(for symbol: String) -> StockSearchItem? {
+        return symbolToItemMap[symbol]
+    }
+    
+    /// 로컬 전 종목 DB 파일(stock_master_db.json)이 저장된 위치를 Finder 창에서 바로 열어 보여주는 메서드
+    func revealDatabaseInFinder() {
+        Task {
+            let fileURL = await localDB.databaseFileURL()
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+            } else {
+                NSWorkspace.shared.open(fileURL.deletingLastPathComponent())
+            }
+        }
+    }
+    
+    /// 로컬 DB 파일에서 기존에 저장된 전 종목 마스터를 메모리 사전에 즉시 적재하는 메서드
+    func loadFromLocalDatabase() async {
+        guard let record = await localDB.loadRecord() else { return }
+        applyItemsToMemory(record.items)
+        self.lastMasterSyncDate = record.syncDateKST
+    }
+    
+    /// 당일(KST) 최초 실행 또는 수동 강제 갱신(force: true) 시 키움 서버(ka10099)에서 전 종목 메타데이터를 받아 로컬 DB에 저장하는 메서드
+    func syncFullMarketCatalog(force: Bool = false) async {
+        await loadFromLocalDatabase()
+        
+        guard !isSimulationMode, let listClient = stockListClient, !isSyncingCatalog else { return }
+        
+        if !force, await localDB.isSyncedToday() {
+            return
+        }
+        
+        isSyncingCatalog = true
+        defer { isSyncingCatalog = false }
+        
+        guard let fetchedItems = try? await listClient.fetchAllListedStocks(), !fetchedItems.isEmpty else {
+            return
+        }
+        
+        applyItemsToMemory(fetchedItems)
+        try? await localDB.saveMasterItems(fetchedItems)
+        self.lastMasterSyncDate = await localDB.todayKSTDateString()
+    }
+    
+    /// 이미 확보된 종목코드-종목명 사전을 메모리 맵에 병합하는 메서드
+    func registerKnownNames(_ mapping: [String: String]) {
+        for (symbol, name) in mapping {
+            let cleanSymbol = symbol.replacingOccurrences(of: "A", with: "").trimmingCharacters(in: .whitespaces)
+            let cleanName = name.trimmingCharacters(in: .whitespaces)
+            guard !cleanSymbol.isEmpty, !cleanName.isEmpty else { continue }
+            
+            if let existing = symbolToItemMap[cleanSymbol] {
+                symbolToItemMap[cleanSymbol] = StockSearchItem(
+                    symbol: cleanSymbol,
+                    name: cleanName,
+                    marketType: existing.marketType,
+                    marketCode: existing.marketCode,
+                    marketName: existing.marketName,
+                    lastPrice: existing.lastPrice,
+                    listCount: existing.listCount,
+                    marketCap: existing.marketCap,
+                    marketCapRank: existing.marketCapRank,
+                    upName: existing.upName,
+                    upSizeName: existing.upSizeName,
+                    companyClassName: existing.companyClassName,
+                    regDay: existing.regDay,
+                    state: existing.state,
+                    orderWarning: existing.orderWarning,
+                    auditInfo: existing.auditInfo,
+                    nxtEnable: existing.nxtEnable
+                )
+            } else {
+                symbolToItemMap[cleanSymbol] = StockSearchItem(symbol: cleanSymbol, name: cleanName, marketType: "KRX")
+            }
+        }
+    }
+    
+    /// 종목코드에 해당하는 한글 종목명을 반환하며 미등록 시 코드 자체를 반환하는 메서드
+    func displayName(for symbol: String) -> String {
+        return symbolToItemMap[symbol]?.name ?? symbol
+    }
+    
+    /// "삼성전자 (005930)" 형식으로 표시할 통합 타이틀을 반환하는 메서드
+    func formattedTitle(for symbol: String) -> String {
+        if let item = symbolToItemMap[symbol], item.name != symbol {
+            return "\(item.name) (\(symbol))"
+        }
+        return symbol
+    }
+    
+    /// 검색어(종목명 부분 일치 또는 종목코드 앞자리 일치)로 후보 종목 리스트를 시가총액 순위·일치도 순으로 반환하는 메서드
+    func searchStocks(query: String, excluding: Set<String> = []) -> [StockSearchItem] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let normalizedQuery = trimmed.replacingOccurrences(of: " ", with: "").lowercased()
+        
+        let matches = symbolToItemMap.values.filter { item in
+            guard !excluding.contains(item.symbol) else { return false }
+            let normalizedName = item.name.replacingOccurrences(of: " ", with: "").lowercased()
+            return normalizedName.contains(normalizedQuery) || item.symbol.hasPrefix(normalizedQuery)
+        }
+        
+        return matches.sorted { lhs, rhs in
+            let lExact = lhs.name.lowercased() == normalizedQuery || lhs.symbol == normalizedQuery
+            let rExact = rhs.name.lowercased() == normalizedQuery || rhs.symbol == normalizedQuery
+            if lExact != rExact { return lExact }
+            
+            let lPrefix = lhs.name.lowercased().hasPrefix(normalizedQuery) || lhs.symbol.hasPrefix(normalizedQuery)
+            let rPrefix = rhs.name.lowercased().hasPrefix(normalizedQuery) || rhs.symbol.hasPrefix(normalizedQuery)
+            if lPrefix != rPrefix { return lPrefix }
+            
+            if lhs.marketCap != rhs.marketCap {
+                return lhs.marketCap > rhs.marketCap
+            }
+            return lhs.name < rhs.name
+        }
+    }
+    
+    /// 미등록 종목코드 목록에 대해 키움 API로 실제 종목명을 비동기 조회하여 메모리 사전을 갱신하는 메서드
+    func resolveSymbols(_ symbols: [String]) async {
+        guard let client = stockInfoClient else { return }
+        for symbol in symbols {
+            if let existing = symbolToItemMap[symbol], existing.name != symbol {
+                continue
+            }
+            if let fetchedName = try? await client.fetchStockName(symbol: symbol), !fetchedName.isEmpty {
+                registerKnownNames([symbol: fetchedName])
+            }
+        }
+    }
+    
+    private func applyItemsToMemory(_ items: [StockSearchItem]) {
+        for item in items {
+            let cleanSymbol = item.symbol.replacingOccurrences(of: "A", with: "").trimmingCharacters(in: .whitespaces)
+            guard !cleanSymbol.isEmpty, !item.name.isEmpty else { continue }
+            symbolToItemMap[cleanSymbol] = item
+        }
+    }
+    
+    private static let extendedDefaultStocks: [String: String] = [
+        "005930": "삼성전자", "005935": "삼성전자우", "000660": "SK하이닉스", "373220": "LG에너지솔루션",
+        "207940": "삼성바이오로직스", "005380": "현대차", "000270": "기아", "068270": "셀트리온",
+        "005490": "POSCO홀딩스", "035420": "NAVER", "035720": "카카오", "051910": "LG화학",
+        "006400": "삼성SDI", "105560": "KB금융", "055550": "신한지주", "086790": "하나금융지주",
+        "316140": "우리금융지주", "028260": "삼성물산", "012330": "현대모비스", "066570": "LG전자",
+        "003550": "LG", "034730": "SK", "096770": "SK이노베이션", "017670": "SK텔레콤",
+        "030200": "KT", "032640": "LG유플러스", "015760": "한국전력", "034020": "두산에너빌리티",
+        "042660": "한화오션", "012450": "한화에어로스페이스", "009540": "HD한국조선해양", "329180": "HD현대중공업",
+        "267260": "HD현대일렉트릭", "010120": "LS ELECTRIC", "006260": "LS", "003670": "포스코퓨처엠",
+        "247540": "에코프로비엠", "086520": "에코프로", "196170": "알테오젠", "028300": "HLB",
+        "000100": "유한양행", "128940": "한미약품", "326030": "SK바이오팜", "042700": "한미반도체",
+        "058470": "리노공업", "403870": "HPSP", "039030": "이오테크닉스", "000990": "DB하이텍",
+        "005070": "코스모신소재", "066970": "엘앤에프", "277810": "레인보우로보틱스", "454910": "두산로보틱스",
+        "259960": "크래프톤", "036570": "엔씨소프트", "251270": "넷마블", "293490": "카카오게임즈",
+        "352820": "하이브", "041510": "에스엠", "035900": "JYP Ent.", "122870": "와이지엔터테인먼트",
+        "003490": "대한항공", "011200": "HMM", "010130": "고려아연", "004020": "현대제철",
+        "090430": "아모레퍼시픽", "051900": "LG생활건강", "097950": "CJ제일제당", "000120": "CJ대한통운",
+        "032830": "삼성생명", "000810": "삼성화재", "006800": "미래에셋증권", "005940": "NH투자증권",
+        "039490": "키움증권", "071050": "한국금융지주", "016360": "삼성증권", "377300": "카카오페이",
+        "323410": "카카오뱅크", "272210": "한화시스템", "079550": "LIG넥스원", "064350": "현대로템"
+    ]
+}

@@ -1,8 +1,159 @@
-//
-//  SystemRuntimeSettings.swift
-//  KiwoomDayTrader
-//
-//  Created by 안종덕 on 12/25/26.
-//
+// ============================================================================
+// 파일명: SystemRuntimeSettings.swift
+// 생성일시: 2026-12-26 00:48:00
+// 설명: 대상 거래소(KRX/NXT/SOR), NXT 프리마켓(08:00~08:50) 허용 옵션, 공식 API 엔드포인트 및 장 운영 시각 설정 모듈
+// ============================================================================
 
 import Foundation
+
+/// 앱 전역 시스템 런타임 환경설정 모델
+nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
+    // 0. 대상 거래소 구분 및 NXT 프리마켓 옵션
+    var exchangeOption: TradingExchangeOption
+    var enableNXTPreMarket: Bool
+    var autoLiquidateNXTPreMarket: Bool
+    
+    // 1. 서버 도메인 및 WebSocket 엔드포인트
+    var productionRestBaseURL: String
+    var mockRestBaseURL: String
+    var productionWebSocketURL: String
+    var mockWebSocketURL: String
+    
+    // 2. REST API 세부 엔드포인트
+    var tokenEndpoint: String
+    var orderEndpoint: String
+    var accountEndpoint: String
+    var chartEndpoint: String
+    var stockInfoEndpoint: String
+    
+    // 3. 거래비용 및 주문 안전 마진
+    var roundTripCostPercent: Double
+    var buySafetyMarginPercent: Double
+    
+    // 4. 장 운영 및 자동 일괄 청산 시각 (시/분)
+    var marketOpenHour: Int
+    var marketOpenMinute: Int
+    var autoLiquidateHour: Int
+    var autoLiquidateMinute: Int
+    var marketCloseHour: Int
+    var marketCloseMinute: Int
+    
+    init(
+        exchangeOption: TradingExchangeOption,
+        enableNXTPreMarket: Bool = true,
+        autoLiquidateNXTPreMarket: Bool = true,
+        productionRestBaseURL: String,
+        mockRestBaseURL: String,
+        productionWebSocketURL: String,
+        mockWebSocketURL: String,
+        tokenEndpoint: String,
+        orderEndpoint: String,
+        accountEndpoint: String,
+        chartEndpoint: String,
+        stockInfoEndpoint: String,
+        roundTripCostPercent: Double,
+        buySafetyMarginPercent: Double,
+        marketOpenHour: Int,
+        marketOpenMinute: Int,
+        autoLiquidateHour: Int,
+        autoLiquidateMinute: Int,
+        marketCloseHour: Int,
+        marketCloseMinute: Int
+    ) {
+        self.exchangeOption = exchangeOption
+        self.enableNXTPreMarket = enableNXTPreMarket
+        self.autoLiquidateNXTPreMarket = autoLiquidateNXTPreMarket
+        self.productionRestBaseURL = productionRestBaseURL
+        self.mockRestBaseURL = mockRestBaseURL
+        self.productionWebSocketURL = productionWebSocketURL
+        self.mockWebSocketURL = mockWebSocketURL
+        self.tokenEndpoint = tokenEndpoint
+        self.orderEndpoint = orderEndpoint
+        self.accountEndpoint = accountEndpoint
+        self.chartEndpoint = chartEndpoint
+        self.stockInfoEndpoint = stockInfoEndpoint
+        self.roundTripCostPercent = roundTripCostPercent
+        self.buySafetyMarginPercent = buySafetyMarginPercent
+        self.marketOpenHour = marketOpenHour
+        self.marketOpenMinute = marketOpenMinute
+        self.autoLiquidateHour = autoLiquidateHour
+        self.autoLiquidateMinute = autoLiquidateMinute
+        self.marketCloseHour = marketCloseHour
+        self.marketCloseMinute = marketCloseMinute
+    }
+    
+    /// 구버전 JSON 백업 파일에서 NXT 프리마켓 필드가 누락된 경우에도 안전하게 디코딩하는 생성자
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        exchangeOption = try container.decode(TradingExchangeOption.self, forKey: .exchangeOption)
+        enableNXTPreMarket = try container.decodeIfPresent(Bool.self, forKey: .enableNXTPreMarket) ?? true
+        autoLiquidateNXTPreMarket = try container.decodeIfPresent(Bool.self, forKey: .autoLiquidateNXTPreMarket) ?? true
+        productionRestBaseURL = try container.decode(String.self, forKey: .productionRestBaseURL)
+        mockRestBaseURL = try container.decode(String.self, forKey: .mockRestBaseURL)
+        productionWebSocketURL = try container.decode(String.self, forKey: .productionWebSocketURL)
+        mockWebSocketURL = try container.decode(String.self, forKey: .mockWebSocketURL)
+        tokenEndpoint = try container.decode(String.self, forKey: .tokenEndpoint)
+        orderEndpoint = try container.decode(String.self, forKey: .orderEndpoint)
+        accountEndpoint = try container.decode(String.self, forKey: .accountEndpoint)
+        chartEndpoint = try container.decode(String.self, forKey: .chartEndpoint)
+        stockInfoEndpoint = try container.decode(String.self, forKey: .stockInfoEndpoint)
+        roundTripCostPercent = try container.decode(Double.self, forKey: .roundTripCostPercent)
+        buySafetyMarginPercent = try container.decode(Double.self, forKey: .buySafetyMarginPercent)
+        marketOpenHour = try container.decode(Int.self, forKey: .marketOpenHour)
+        marketOpenMinute = try container.decode(Int.self, forKey: .marketOpenMinute)
+        autoLiquidateHour = try container.decode(Int.self, forKey: .autoLiquidateHour)
+        autoLiquidateMinute = try container.decode(Int.self, forKey: .autoLiquidateMinute)
+        marketCloseHour = try container.decode(Int.self, forKey: .marketCloseHour)
+        marketCloseMinute = try container.decode(Int.self, forKey: .marketCloseMinute)
+    }
+    
+    static let `default`: SystemRuntimeSettings = {
+        let prodHost = "api" + ".kiwoom.com"
+        let mockHost = "mockapi" + ".kiwoom.com"
+        return SystemRuntimeSettings(
+            exchangeOption: .krx,
+            enableNXTPreMarket: true,
+            autoLiquidateNXTPreMarket: true,
+            productionRestBaseURL: "https://" + prodHost,
+            mockRestBaseURL: "https://" + mockHost,
+            productionWebSocketURL: "wss://" + prodHost + ":10000",
+            mockWebSocketURL: "wss://" + mockHost + ":10000",
+            tokenEndpoint: "/oauth2/token",
+            orderEndpoint: "/api/dostk/ordr",
+            accountEndpoint: "/api/dostk/acnt",
+            chartEndpoint: "/api/dostk/chart",
+            stockInfoEndpoint: "/api/dostk/stkinfo",
+            roundTripCostPercent: 0.20,
+            buySafetyMarginPercent: 0.05,
+            marketOpenHour: 9,
+            marketOpenMinute: 0,
+            autoLiquidateHour: 15,
+            autoLiquidateMinute: 15,
+            marketCloseHour: 15,
+            marketCloseMinute: 30
+        )
+    }()
+}
+
+/// 어느 스레드(Actor/MainActor)에서든 즉시 최신 설정을 조회하고 로컬에 저장하는 설정 저장소
+nonisolated enum SystemSettingsStore {
+    private static let storageKey = "com.kiwoomdaytrader.system.runtime.settings.v3"
+    
+    static var current: SystemRuntimeSettings {
+        guard let data = UserDefaults.standard.data(forKey: storageKey),
+              let decoded = try? JSONDecoder().decode(SystemRuntimeSettings.self, from: data) else {
+            return .default
+        }
+        return decoded
+    }
+    
+    static func save(_ settings: SystemRuntimeSettings) {
+        if let encoded = try? JSONEncoder().encode(settings) {
+            UserDefaults.standard.set(encoded, forKey: storageKey)
+        }
+    }
+    
+    static func resetToDefault() {
+        UserDefaults.standard.removeObject(forKey: storageKey)
+    }
+}
