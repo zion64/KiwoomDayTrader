@@ -1,18 +1,21 @@
 // ============================================================================
 // 파일명: KiwoomWebSocketClient.swift
-// 생성일시: 2026-12-26 01:36:00
-// 설명: 키움 실시간 WebSocket(0B 체결 · 0D 10단계 호가잔량) 스트림 수신 및 10호가 파싱 클라이언트 모듈
+// 설명: 키움 실시간 WebSocket(0B 체결 · 0D 10호가 · 00 주문체결통보 · 04 잔고통보) 수신 및 파싱 클라이언트 모듈
+// 변경이력:
+// 1. 2026-12-26 01:36, 키움 실시간 WebSocket(0B 체결 · 0D 10단계 호가잔량) 스트림 수신 및 10호가 파싱 구현
+// 2. 2026-12-27 09:58, 실시간 주문체결(00) 및 잔고(04) 통보 구독·파싱 및 executionNoticeStream() 추가
 // ============================================================================
 
 import Foundation
 
-/// 키움 REST WebSocket 실시간 시세·10호가 수신 클라이언트 액터
+/// 키움 REST WebSocket 실시간 시세·10호가·주문체결통보 수신 클라이언트 액터
 actor KiwoomWebSocketClient: MarketStreamProtocol {
     private let isMockTrading: Bool
     private let authManager: AuthManagingProtocol
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
     private var continuation: AsyncStream<MarketTickSnapshot>.Continuation?
+    private var noticeContinuation: AsyncStream<OrderExecutionNotice>.Continuation?
     private var isConnected: Bool = false
     
     private var lastPriceMap: [String: Int] = [:]
@@ -28,6 +31,14 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         self.authManager = authManager
     }
     
+    /// 실시간 주문체결(00) 및 잔고(04) 통보 스트림을 반환하는 메서드
+    func executionNoticeStream() async -> AsyncStream<OrderExecutionNotice> {
+        noticeContinuation?.finish()
+        let (stream, cont) = AsyncStream<OrderExecutionNotice>.makeStream()
+        self.noticeContinuation = cont
+        return stream
+    }
+    
     /// WebSocket 서버에 연결하고 로그인 패킷을 전송한 뒤 실시간 틱 스트림을 반환하는 메서드
     func connectAndStream() async -> AsyncStream<MarketTickSnapshot> {
         await disconnect()
@@ -40,7 +51,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             return stream
         }
         
-        let wsURLString = KiwoomConfig.webSocketURL(isMockTrading: isMockTrading) + "/api/dostk/websocket"
+        let wsURLString = KiwoomConfig.webSocketURL(isMockTrading: isMockTrading)
         guard let url = URL(string: wsURLString) else {
             cont.finish()
             return stream
@@ -67,7 +78,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         return stream
     }
     
-    /// 지정된 관심종목 바스켓의 실시간 체결(0B) 및 10단계 호가잔량(0D) 구독을 등록하는 메서드
+    /// 지정된 관심종목 바스켓의 실시간 체결(0B)·10호가(0D) 및 계좌 주문체결(00)·잔고(04) 구독을 등록하는 메서드
     func subscribe(symbols: [String]) async throws {
         guard let task = webSocketTask, isConnected, !symbols.isEmpty else { return }
         
@@ -82,6 +93,10 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 [
                     "item": formattedSymbols,
                     "type": ["0B", "0D"]
+                ],
+                [
+                    "item": [""],
+                    "type": ["00", "04"]
                 ]
             ]
         ]
@@ -97,8 +112,9 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         webSocketTask = nil
         continuation?.finish()
         continuation = nil
+        noticeContinuation?.finish()
+        noticeContinuation = nil
     }
-    
     private func sendJSON(_ object: [String: Any], on task: URLSessionWebSocketTask) async throws {
         let data = try JSONSerialization.data(withJSONObject: object)
         guard let text = String(data: data, encoding: .utf8) else { return }
@@ -149,16 +165,60 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 .replacingOccurrences(of: "_AL", with: "")
                 .replacingOccurrences(of: "A", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleanSymbol.isEmpty, let values = entry["values"] as? [String: Any] else { continue }
+            guard let values = entry["values"] as? [String: Any] else { continue }
             
-            if type == "0D" {
+            if type == "0D", !cleanSymbol.isEmpty {
                 parseOrderBookValues(symbol: cleanSymbol, values: values)
-            } else if type == "0B" {
+            } else if type == "0B", !cleanSymbol.isEmpty {
                 if let tick = parseTradeTickValues(symbol: cleanSymbol, values: values) {
                     continuation?.yield(tick)
                 }
+            } else if type == "00" || type == "04" {
+                if let notice = parseExecutionOrBalanceNotice(type: type, itemSymbol: cleanSymbol, values: values) {
+                    noticeContinuation?.yield(notice)
+                }
             }
         }
+    }
+    
+    /// 키움 실시간 주문체결(00) 및 잔고(04) 통보 패킷을 파싱하는 메서드
+    private func parseExecutionOrBalanceNotice(
+        type: String,
+        itemSymbol: String,
+        values: [String: Any]
+    ) -> OrderExecutionNotice? {
+        let rawCode = ((values["9001"] as? String) ?? itemSymbol)
+            .replacingOccurrences(of: "_NX", with: "")
+            .replacingOccurrences(of: "_AL", with: "")
+            .replacingOccurrences(of: "A", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawCode.isEmpty else { return nil }
+        
+        let stockName = (values["302"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let orderNo = (values["9203"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let sideFlag = (values["907"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let side: OrderRequest.Side? = (sideFlag == "1") ? .sell : ((sideFlag == "2") ? .buy : nil)
+        
+        let filledQty = abs(parseInt(values["911"]))
+        let filledPrice = abs(parseInt(values["910"]))
+        let holdingQty: Int? = values["930"] != nil ? abs(parseInt(values["930"])) : nil
+        let avgBuyPrice: Int? = values["931"] != nil ? abs(parseInt(values["931"])) : nil
+        let depositVal = abs(parseInt(values["951"] ?? values["950"]))
+        let availableDeposit: Int? = depositVal > 0 ? depositVal : nil
+        
+        return OrderExecutionNotice(
+            noticeType: type,
+            orderNumber: orderNo,
+            symbol: rawCode,
+            stockName: stockName,
+            side: side,
+            filledQuantity: filledQty,
+            filledPrice: filledPrice,
+            holdingQuantity: holdingQty,
+            averageBuyPrice: avgBuyPrice,
+            availableDeposit: availableDeposit,
+            timestamp: Date()
+        )
     }
     
     /// 실시간 호가잔량(0D) 패킷에서 매도 10호가~1호가 및 매수 1호가~10호가 실제 가격·잔량을 파싱하는 메서드
@@ -236,3 +296,4 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         return 0
     }
 }
+
