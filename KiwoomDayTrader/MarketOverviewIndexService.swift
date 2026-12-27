@@ -1,11 +1,12 @@
 // ============================================================================
 // 파일명: MarketOverviewIndexService.swift
-// 설명: WebSocket 실시간 업종지수(0J) 우선 반영 + 휴장일/해외 지수 REST 폴링 통합 시황 및 급락 경계 판정 모듈
+// 설명: WebSocket 실시간 업종지수(0J) 우선 반영 + 휴장일·장마감 후 1회 종가 조회 후 반복 REST 폴링 자동 스킵 모듈
 // 변경이력:
 // 1. 2026-12-26 15:52, 국내·미국 6대 핵심 지수 조회 및 코스피·코스닥 5단계 시장 국면(강세 상승장~급락 경계) 실시간 판별
 // 2. 2026-12-26 18:55, 종목 소속 시장(KOSPI/KOSDAQ)의 급락 경계 국면 여부를 판정하는 isMarketCrashGuardTriggered 메서드 추가
 // 3. 2026-12-27 10:20, 공유 KiwoomAuthManager(토큰 캐싱)·ApiRateLimiter(.backgroundQuery)·API 호출 URL 로깅 연동
 // 4. 2026-12-27 10:52, 키움 WebSocket 실시간 업종지수(0J: 코스피 001 · 코스닥 101 · 코스피200 201) 즉시 수신 메서드(applyRealtimeSectorTick) 추가
+// 5. 2026-12-27 11:08, 주말·공휴일 휴장일 및 장마감 후에는 최초 1회 종가 조회 후 30초 반복 REST 폴링 스킵 적용
 // ============================================================================
 
 import Foundation
@@ -82,6 +83,8 @@ final class MarketOverviewIndexService: ObservableObject {
     private var apiLogCallback: ApiLogCallback?
     private var previousPriceMap: [String: Double] = [:]
     private var lastWebSocketSectorTickTime: [String: Date] = [:]
+    private var fetchedDomesticClosedCacheDate: String?
+    private let seoulTimeZone = TimeZone(identifier: "Asia/Seoul")!
     
     init() {
         self.indices = [
@@ -188,13 +191,14 @@ final class MarketOverviewIndexService: ObservableObject {
         self.sharedAuthManager = authManager
         self.sharedRateLimiter = rateLimiter
         self.apiLogCallback = logCallback
+        self.fetchedDomesticClosedCacheDate = nil
     }
     
     func startAutoRefresh() {
         pollingTask?.cancel()
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refreshAllIndices()
+                await self?.refreshAllIndices(forceDomestic: false)
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
@@ -204,12 +208,15 @@ final class MarketOverviewIndexService: ObservableObject {
         pollingTask?.cancel()
         pollingTask = nil
     }
-    func refreshAllIndices() async {
+    func refreshAllIndices(forceDomestic: Bool = true) async {
         guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
         
         let now = Date()
+        let todayKST = currentKSTDateString(for: now)
+        let isDomesticClosedNow = isKoreanMarketClosedNow(now)
+        
         let domesticDefs: [(id: String, name: String, sectorCode: String, cnbcSym: String)] = [
             ("KOSPI", "코스피 (KOSPI)", "001", ".KS11"),
             ("KOSDAQ", "코스닥 (KOSDAQ)", "101", ".KQ11"),
@@ -224,10 +231,19 @@ final class MarketOverviewIndexService: ObservableObject {
         
         let creds = credentialsProvider?()
         var nextList: [MarketIndexQuote] = []
+        let skipClosedPolling = !forceDomestic && isDomesticClosedNow && (fetchedDomesticClosedCacheDate == todayKST)
+        var fetchedAnyDomestic = false
         
         for item in domesticDefs {
             if let lastWsTime = lastWebSocketSectorTickTime[item.id],
                now.timeIntervalSince(lastWsTime) < 15.0,
+               let current = indices.first(where: { $0.id == item.id }),
+               current.price > 0 {
+                nextList.append(current)
+                continue
+            }
+            
+            if skipClosedPolling,
                let current = indices.first(where: { $0.id == item.id }),
                current.price > 0 {
                 nextList.append(current)
@@ -245,6 +261,7 @@ final class MarketOverviewIndexService: ObservableObject {
                 credentials: creds
             ) {
                 nextList.append(kiwoomQuote)
+                fetchedAnyDomestic = true
             } else if let cnbcQuote = await fetchFromCNBC(
                 id: item.id,
                 name: item.name,
@@ -252,9 +269,16 @@ final class MarketOverviewIndexService: ObservableObject {
                 symbols: [item.cnbcSym]
             ) {
                 nextList.append(cnbcQuote)
+                fetchedAnyDomestic = true
             } else if let prev = indices.first(where: { $0.id == item.id }) {
                 nextList.append(prev)
             }
+        }
+        
+        if isDomesticClosedNow && fetchedAnyDomestic {
+            fetchedDomesticClosedCacheDate = todayKST
+        } else if !isDomesticClosedNow {
+            fetchedDomesticClosedCacheDate = nil
         }
         
         for item in usDefs {
@@ -286,6 +310,24 @@ final class MarketOverviewIndexService: ObservableObject {
         }
     }
     
+    /// 현재 KST 기준 주말·공휴일 휴장일이거나 장 운영 외 시간(07:55 이전 또는 15:35 이후)인지 판별하는 헬퍼 메서드
+    private func isKoreanMarketClosedNow(_ date: Date) -> Bool {
+        if KRXMarketHolidayCalendar.holidayDescription(for: date) != nil {
+            return true
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = seoulTimeZone
+        let comps = calendar.dateComponents([.hour, .minute], from: date)
+        let minutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        return minutes < (7 * 60 + 55) || minutes > (15 * 60 + 35)
+    }
+    
+    private func currentKSTDateString(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.timeZone = seoulTimeZone
+        return formatter.string(from: date)
+    }
     private func fetchDomesticIndexFromKiwoom(
         id: String,
         name: String,
@@ -381,11 +423,11 @@ final class MarketOverviewIndexService: ObservableObject {
             isMarketClosed: false
         )
     }
+    
     private func emitApiLogIfEnabled(symbol: String, message: String, isError: Bool) {
         guard SystemSettingsStore.current.enableApiCallLogging else { return }
         apiLogCallback?(symbol, message, isError)
     }
-    
     private func fetchFromCNBC(id: String, name: String, region: String, symbols: [String]) async -> MarketIndexQuote? {
         let hostName = "quote" + ".cnbc.com"
         for sym in symbols {
