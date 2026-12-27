@@ -1,22 +1,26 @@
+// [블럭 1/3]
 // ============================================================================
 // 파일명: SystemRuntimeSettings.swift
-// 설명: 대상 거래소, NXT 프리마켓, 키움 및 한국천문연구원(KASI) 특일 정보 API 엔드포인트·Keychain 인증키·조회 연도(solYear) 설정 모듈
+// 설명: 대상 거래소, NXT 프리마켓(08:00~08:50)·애프터마켓(15:40~20:00) 및 KRX·NXT(메이커/테이커) 차등 거래비용 설정 모듈
 // 변경이력:
 // 1. 2026-12-26 00:48, 대상 거래소(KRX/NXT/SOR), NXT 프리마켓(08:00~08:50) 허용 옵션 및 공식 API 엔드포인트 설정
 // 2. 2026-12-26 21:58, 시스템 설정 내 API 호출기록 로깅 토글(enableApiCallLogging) 옵션 추가
 // 3. 2026-12-27 12:25, 한국천문연구원 특일 정보 OpenAPI 엔드포인트 URL 및 인증키 설정 필드 추가
 // 4. 2026-12-27 12:52, 천문연구원 인증키를 macOS Keychain(KeychainCredentialStore)과 자동 동기화해 재빌드 후에도 영구 보존
 // 5. 2026-12-27 13:10, 천문연구원 특일 API 요청변수 solYear(kasiHolidayTargetYear, 디폴트 현재 연도) 설정 필드 추가
+// 6. 2026-12-27 15:30, NXT 애프터마켓(15:40~20:00) 허용·자동청산 옵션 및 KRX·NXT(메이커/테이커) 별도 왕복 거래비용률 필드 추가
 // ============================================================================
 
 import Foundation
 
 /// 앱 전역 시스템 런타임 환경설정 모델
 nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
-    // 0. 대상 거래소 구분 및 NXT 프리마켓 옵션
+    // 0. 대상 거래소 구분 및 NXT 프리마켓·애프터마켓 옵션
     var exchangeOption: TradingExchangeOption
     var enableNXTPreMarket: Bool
     var autoLiquidateNXTPreMarket: Bool
+    var enableNXTAfterMarket: Bool
+    var autoLiquidateNXTAfterMarket: Bool
     
     // 1. 서버 도메인 및 WebSocket 엔드포인트
     var productionRestBaseURL: String
@@ -37,8 +41,10 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
     var kasiHolidayApiKey: String
     var kasiHolidayTargetYear: Int
     
-    // 3. 거래비용 및 주문 안전 마진
+    // 3. 거래비용(KRX 단일 vs NXT 메이커·테이커 차등) 및 주문 안전 마진
     var roundTripCostPercent: Double
+    var nxtMakerRoundTripCostPercent: Double
+    var nxtTakerRoundTripCostPercent: Double
     var buySafetyMarginPercent: Double
     
     // 4. 장 운영 및 자동 일괄 청산 시각 (시/분)
@@ -48,11 +54,13 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
     var autoLiquidateMinute: Int
     var marketCloseHour: Int
     var marketCloseMinute: Int
-    
+    // [블럭 2/3]
     init(
         exchangeOption: TradingExchangeOption,
         enableNXTPreMarket: Bool = true,
         autoLiquidateNXTPreMarket: Bool = true,
+        enableNXTAfterMarket: Bool = false,
+        autoLiquidateNXTAfterMarket: Bool = true,
         productionRestBaseURL: String,
         mockRestBaseURL: String,
         productionWebSocketURL: String,
@@ -67,6 +75,8 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         kasiHolidayApiKey: String = "",
         kasiHolidayTargetYear: Int = Self.currentKSTYear(),
         roundTripCostPercent: Double,
+        nxtMakerRoundTripCostPercent: Double = 0.198,
+        nxtTakerRoundTripCostPercent: Double = 0.199,
         buySafetyMarginPercent: Double,
         marketOpenHour: Int,
         marketOpenMinute: Int,
@@ -78,6 +88,8 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         self.exchangeOption = exchangeOption
         self.enableNXTPreMarket = enableNXTPreMarket
         self.autoLiquidateNXTPreMarket = autoLiquidateNXTPreMarket
+        self.enableNXTAfterMarket = enableNXTAfterMarket
+        self.autoLiquidateNXTAfterMarket = autoLiquidateNXTAfterMarket
         self.productionRestBaseURL = productionRestBaseURL
         self.mockRestBaseURL = mockRestBaseURL
         self.productionWebSocketURL = productionWebSocketURL
@@ -92,6 +104,8 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         self.kasiHolidayApiKey = kasiHolidayApiKey
         self.kasiHolidayTargetYear = kasiHolidayTargetYear
         self.roundTripCostPercent = roundTripCostPercent
+        self.nxtMakerRoundTripCostPercent = nxtMakerRoundTripCostPercent
+        self.nxtTakerRoundTripCostPercent = nxtTakerRoundTripCostPercent
         self.buySafetyMarginPercent = buySafetyMarginPercent
         self.marketOpenHour = marketOpenHour
         self.marketOpenMinute = marketOpenMinute
@@ -100,6 +114,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         self.marketCloseHour = marketCloseHour
         self.marketCloseMinute = marketCloseMinute
     }
+    
     static func currentKSTYear() -> Int {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(identifier: "Asia/Seoul")!
@@ -117,6 +132,8 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         exchangeOption = try container.decode(TradingExchangeOption.self, forKey: .exchangeOption)
         enableNXTPreMarket = try container.decodeIfPresent(Bool.self, forKey: .enableNXTPreMarket) ?? true
         autoLiquidateNXTPreMarket = try container.decodeIfPresent(Bool.self, forKey: .autoLiquidateNXTPreMarket) ?? true
+        enableNXTAfterMarket = try container.decodeIfPresent(Bool.self, forKey: .enableNXTAfterMarket) ?? false
+        autoLiquidateNXTAfterMarket = try container.decodeIfPresent(Bool.self, forKey: .autoLiquidateNXTAfterMarket) ?? true
         productionRestBaseURL = try container.decode(String.self, forKey: .productionRestBaseURL)
         mockRestBaseURL = try container.decode(String.self, forKey: .mockRestBaseURL)
         productionWebSocketURL = try container.decode(String.self, forKey: .productionWebSocketURL)
@@ -131,6 +148,8 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         kasiHolidayApiKey = try container.decodeIfPresent(String.self, forKey: .kasiHolidayApiKey) ?? ""
         kasiHolidayTargetYear = try container.decodeIfPresent(Int.self, forKey: .kasiHolidayTargetYear) ?? Self.currentKSTYear()
         roundTripCostPercent = try container.decode(Double.self, forKey: .roundTripCostPercent)
+        nxtMakerRoundTripCostPercent = try container.decodeIfPresent(Double.self, forKey: .nxtMakerRoundTripCostPercent) ?? 0.198
+        nxtTakerRoundTripCostPercent = try container.decodeIfPresent(Double.self, forKey: .nxtTakerRoundTripCostPercent) ?? 0.199
         buySafetyMarginPercent = try container.decode(Double.self, forKey: .buySafetyMarginPercent)
         marketOpenHour = try container.decode(Int.self, forKey: .marketOpenHour)
         marketOpenMinute = try container.decode(Int.self, forKey: .marketOpenMinute)
@@ -139,7 +158,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         marketCloseHour = try container.decode(Int.self, forKey: .marketCloseHour)
         marketCloseMinute = try container.decode(Int.self, forKey: .marketCloseMinute)
     }
-    
+    // [블럭 3/3]
     static let `default`: SystemRuntimeSettings = {
         let prodHost = "api" + ".kiwoom.com"
         let mockHost = "mockapi" + ".kiwoom.com"
@@ -147,6 +166,8 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
             exchangeOption: .krx,
             enableNXTPreMarket: true,
             autoLiquidateNXTPreMarket: true,
+            enableNXTAfterMarket: false,
+            autoLiquidateNXTAfterMarket: true,
             productionRestBaseURL: "https://" + prodHost,
             mockRestBaseURL: "https://" + mockHost,
             productionWebSocketURL: "wss://" + prodHost + ":10000",
@@ -161,6 +182,8 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
             kasiHolidayApiKey: "",
             kasiHolidayTargetYear: currentKSTYear(),
             roundTripCostPercent: 0.20,
+            nxtMakerRoundTripCostPercent: 0.198,
+            nxtTakerRoundTripCostPercent: 0.199,
             buySafetyMarginPercent: 0.05,
             marketOpenHour: 9,
             marketOpenMinute: 0,

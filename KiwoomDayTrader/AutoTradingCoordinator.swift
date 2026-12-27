@@ -1,6 +1,7 @@
+// [블럭 1/8]
 // ============================================================================
 // 파일명: AutoTradingCoordinator.swift
-// 설명: 실시간 시세·주문체결(00/04)·업종지수(0J) 스트림, 자동매매 조율, 위험·스팩 차단, 급락장 방어, 수동 매수·매도 및 API URL 로깅 모듈
+// 설명: 실시간 시세·주문체결(00/04)·업종지수(0J) 스트림, 자동매매 조율, NXT 프리·애프터마켓 및 메이커·테이커 차등 거래비용 적용 모듈
 // 변경이력:
 // 1. 2026-12-26 12:43, 모든 원화 금액 로그 및 알림을 천 단위 콤마 형식으로 표준화
 // 2. 2026-12-26 18:45, 관리·거래정지·투자주의/경고/위험·환기·스팩(SPAC) 종목 신규 매수 원천 차단 가드 추가
@@ -10,6 +11,8 @@
 // 6. 2026-12-27 00:40, NXT 지원 여부 검증, 거래소 설정 및 API 호출 로깅 필터링을 상위 조율자로 통합
 // 7. 2026-12-27 09:58, WebSocket 주문체결(00)·잔고(04) 실시간 통보 연동으로 주문 직후 중복 잔고조회 REST API 호출 제거
 // 8. 2026-12-27 10:52, WebSocket 실시간 업종지수(0J) 스트림 구독 및 indexService.applyRealtimeSectorTick 즉시 전달 연결
+// 9. 2026-12-27 14:42, 긴급 정지(Kill Switch) 발동 시 구체적인 발동 원인(일일 손실한도 도달 vs 사용자 수동 클릭) 로깅 및 알림 표시 추가
+// 10. 2026-12-27 15:30, NXT 애프터마켓(15:40~20:00) 지정가 안전 가드 및 KRX·NXT(메이커/테이커) 차등 왕복 거래비용률 손익 계산 연동
 // ============================================================================
 
 import Foundation
@@ -103,6 +106,7 @@ final class AutoTradingCoordinator: ObservableObject {
             appendLog(level: .warning, symbol: symbol, message: "매수 일시 중지(뮤트) 설정 - 시세 관찰만 유지하고 신규 매수 차단")
         }
     }
+    // [블럭 2/8]
     func updateWatchlist(_ watchlist: [String]) async {
         let combinedSymbols = Array(Set(watchlist).union(accountSummary.holdings.map { $0.symbol }))
         await nameResolver.resolveSymbols(combinedSymbols)
@@ -223,7 +227,7 @@ final class AutoTradingCoordinator: ObservableObject {
             }
         }
     }
-    
+    // [블럭 3/8]
     func stopMarketStreaming() async {
         if isAutoTradingEnabled {
             await stopAutoTrading()
@@ -239,6 +243,7 @@ final class AutoTradingCoordinator: ObservableObject {
         await marketStream.disconnect()
         appendLog(level: .info, message: "실시간 시세 수신 종료 완료")
     }
+    
     func startAutoTrading(watchlist: [String]) async {
         let currentPnL = TradePerformanceSummary.calculate(from: executionRecords).totalRealizedPnL
         if dailyRiskGuard.isLossLimitBreached(cumulativeRealizedPnL: currentPnL) {
@@ -299,17 +304,21 @@ final class AutoTradingCoordinator: ObservableObject {
         }
     }
     
-    func triggerEmergencyStop() async {
+    /// 긴급 정지(Kill Switch)를 발동하고 구체적인 발동 원인을 로그와 알림에 명시적으로 기록하는 메서드
+    func triggerEmergencyStop(reason: String = "사용자 수동 KILL SWITCH 버튼 클릭") async {
         await stateActor.setKillSwitch(true)
         await stopTrading()
-        appendLog(level: .warning, message: "긴급 정지(Kill Switch) 발동 - 모든 자동매매 및 시세 스트림 중단됨")
+        appendLog(
+            level: .warning,
+            message: "🚨 긴급 정지(Kill Switch) 발동 [사유: \(reason)] - 모든 자동매매 및 시세 스트림 중단됨"
+        )
         TradeNotificationService.shared.notify(
             category: .emergencyOrRiskBreach,
             title: "🚨 긴급 정지(Kill Switch) 발동",
-            body: "모든 자동매매 및 신규 주문이 즉시 차단되었습니다."
+            body: "사유: \(reason) · 모든 자동매매 및 신규 주문이 차단되었습니다."
         )
     }
-    
+    // [블럭 4/8]
     func updateTradingConfiguration(
         newStrategy: TradingStrategyProtocol? = nil,
         angleTimeframe: CandleTimeframeOption? = nil,
@@ -335,6 +344,7 @@ final class AutoTradingCoordinator: ObservableObject {
             appendLog(level: .info, message: "미수 매매 설정 변경: \(preventMargin ? "미수 차단 (현금 100% 한도 내)" : "미수 허용 (계좌 증거금률 적용)")")
         }
     }
+    
     /// WebSocket 실시간 주문체결(00)·잔고(04) 통보 수신 시 REST API 호출 없이 즉시 계좌 잔고 및 보유종목을 동기화하는 메서드
     private func handleExecutionNotice(_ notice: OrderExecutionNotice) async {
         hasReceivedLiveExecutionNotice = true
@@ -390,13 +400,14 @@ final class AutoTradingCoordinator: ObservableObject {
             )
         }
     }
-    
+    // [블럭 5/8]
     /// 주문 체결 성공 직후 잔고조회 REST API(kt00004)를 중복 호출하지 않고 로컬 잔고·예수금을 즉시 낙관적 갱신하는 헬퍼 메서드
     private func syncAfterOrderExecution(
         symbol: String,
         side: OrderRequest.Side,
         quantity: Int,
-        filledPrice: Int
+        filledPrice: Int,
+        isMakerLimitOrder: Bool = true
     ) async {
         if minuteChartClient == nil || !hasReceivedLiveExecutionNotice {
             await refreshAccountSummary()
@@ -404,7 +415,7 @@ final class AutoTradingCoordinator: ObservableObject {
         }
         
         var updatedHoldings = accountSummary.holdings
-        let costRate = max(0.0, SystemSettingsStore.current.roundTripCostPercent / 100.0)
+        let costRate = resolveEffectiveCostRate(isMakerLimitOrder: isMakerLimitOrder)
         var nextDeposit = accountSummary.depositAmount
         
         if side == .buy {
@@ -463,7 +474,8 @@ final class AutoTradingCoordinator: ObservableObject {
         )
         await stateActor.syncHoldings(from: updatedHoldings)
     }
-    /// 거래소 옵션 및 NXT 프리마켓 사전 검증을 반영하여 안전한 OrderRequest를 조립하는 상위 계층 헬퍼 메서드
+    
+    /// 거래소 옵션 및 NXT 프리마켓·애프터마켓 사전 검증을 반영하여 안전한 OrderRequest를 조립하는 상위 계층 헬퍼 메서드
     private func buildSafeOrderRequest(
         symbol: String,
         side: OrderRequest.Side,
@@ -472,9 +484,9 @@ final class AutoTradingCoordinator: ObservableObject {
         price: Int
     ) async -> OrderRequest? {
         let sysSettings = SystemSettingsStore.current
-        let inNXTPreMarket = isCurrentlyNXTPreMarketWindow()
+        let inNXTExtendedSession = isCurrentlyNXTExtendedSessionWindow()
         
-        if side == .buy && (sysSettings.exchangeOption == .nxt || inNXTPreMarket) {
+        if side == .buy && (sysSettings.exchangeOption == .nxt || inNXTExtendedSession) {
             let nxtSupported = await LocalStockMasterDatabase.shared.isNXTEnabled(for: symbol)
             if !nxtSupported {
                 appendLog(
@@ -493,18 +505,32 @@ final class AutoTradingCoordinator: ObservableObject {
             quantity: quantity,
             price: price,
             exchangeOption: sysSettings.exchangeOption,
-            forceLimitOrder: inNXTPreMarket
+            forceLimitOrder: inNXTExtendedSession
         )
     }
     
-    private func isCurrentlyNXTPreMarketWindow() -> Bool {
+    private func isCurrentlyNXTExtendedSessionWindow() -> Bool {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = seoulTimeZone
         let comps = calendar.dateComponents([.hour, .minute], from: Date())
         let minutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
-        return minutes >= (8 * 60) && minutes < (8 * 60 + 50)
+        let isPreMarket = minutes >= (8 * 60) && minutes < (8 * 60 + 50)
+        let isAfterMarket = minutes >= (15 * 60 + 40) && minutes < (20 * 60)
+        return isPreMarket || isAfterMarket
     }
     
+    /// 현재 설정된 거래소(KRX/NXT/SOR)와 주문 방식(지정가 Maker vs 시장가 Taker)에 맞는 실제 왕복 거래비용률을 반환하는 헬퍼
+    private func resolveEffectiveCostRate(isMakerLimitOrder: Bool) -> Double {
+        let sys = SystemSettingsStore.current
+        return TradeCostCalculator.effectiveRoundTripCostRate(
+            exchange: sys.exchangeOption,
+            isMakerLimitOrder: isMakerLimitOrder,
+            krxPercent: sys.roundTripCostPercent,
+            nxtMakerPercent: sys.nxtMakerRoundTripCostPercent,
+            nxtTakerPercent: sys.nxtTakerRoundTripCostPercent
+        )
+    }
+    // [블럭 6/8]
     /// 개별 종목 카드에서 지정가 또는 시장가 수동 매수·매도 주문을 즉시 실행하는 메서드
     func placeManualOrder(
         symbol: String,
@@ -556,6 +582,7 @@ final class AutoTradingCoordinator: ObservableObject {
         }
         
         await stateActor.lockSymbol(symbol)
+        let isMakerLimit = (orderType == .limit || request.forceLimitOrder)
         let typeTag = orderType == .market ? "시장가" : "지정가"
         let reasonText = "수동 주문 (\(typeTag))"
         
@@ -597,6 +624,7 @@ final class AutoTradingCoordinator: ObservableObject {
                         quantity: quantity,
                         sellPrice: filledPrice,
                         avgBuyPrice: avgBuyPrice,
+                        isMakerLimitOrder: isMakerLimit,
                         reason: reasonText
                     )
                     let pnlText = CurrencyFormatter.formatSignedKRW(netPnL)
@@ -607,7 +635,13 @@ final class AutoTradingCoordinator: ObservableObject {
                         body: "\(typeTag) \(qtyText)주 @ \(priceText) · 세후손익 \(pnlText)"
                     )
                 }
-                await syncAfterOrderExecution(symbol: symbol, side: side, quantity: quantity, filledPrice: filledPrice)
+                await syncAfterOrderExecution(
+                    symbol: symbol,
+                    side: side,
+                    quantity: quantity,
+                    filledPrice: filledPrice,
+                    isMakerLimitOrder: isMakerLimit
+                )
                 if side == .sell {
                     await evaluateDailyLossLimitAfterTrade()
                 }
@@ -620,6 +654,7 @@ final class AutoTradingCoordinator: ObservableObject {
             appendLog(level: .error, symbol: symbol, message: "수동 주문 오류: \(error.localizedDescription)")
         }
     }
+    
     func liquidateAllPositions() async {
         appendLog(level: .warning, message: "보유 종목 일괄 시장가 청산 시작")
         let holdings = await stateActor.getAllHoldings()
@@ -651,9 +686,16 @@ final class AutoTradingCoordinator: ObservableObject {
                         quantity: quantity,
                         sellPrice: estSellPrice,
                         avgBuyPrice: avgBuyPrice,
+                        isMakerLimitOrder: false,
                         reason: "일괄 시장가 청산"
                     )
-                    await syncAfterOrderExecution(symbol: symbol, side: .sell, quantity: quantity, filledPrice: estSellPrice)
+                    await syncAfterOrderExecution(
+                        symbol: symbol,
+                        side: .sell,
+                        quantity: quantity,
+                        filledPrice: estSellPrice,
+                        isMakerLimitOrder: false
+                    )
                     appendLog(level: .trade, symbol: symbol, message: "일괄 청산 주문 완료 (\(CurrencyFormatter.formatDecimal(quantity))주)")
                 } else {
                     await stateActor.unlockSymbol(symbol)
@@ -665,7 +707,7 @@ final class AutoTradingCoordinator: ObservableObject {
             }
         }
     }
-    
+    // [블럭 7/8]
     private func handleIncomingTick(_ tick: MarketTickSnapshot) async {
         accountSummary.updateLivePrice(symbol: tick.symbol, newPrice: tick.currentPrice)
         
@@ -729,6 +771,7 @@ final class AutoTradingCoordinator: ObservableObject {
         )
         return true
     }
+    
     private func executeBuySignal(symbol: String, price: Int, reason: String) async {
         guard price > 0, isAutoTradingEnabled, !isDailyLossLimitTriggered, !mutedSymbols.contains(symbol) else { return }
         
@@ -796,7 +839,13 @@ final class AutoTradingCoordinator: ObservableObject {
                     title: "📈 매수 체결: \(stockTitle)",
                     body: "\(qtyText)주 @ \(priceText) (\(reason))"
                 )
-                await syncAfterOrderExecution(symbol: symbol, side: .buy, quantity: quantity, filledPrice: price)
+                await syncAfterOrderExecution(
+                    symbol: symbol,
+                    side: .buy,
+                    quantity: quantity,
+                    filledPrice: price,
+                    isMakerLimitOrder: true
+                )
             } else {
                 await stateActor.unlockSymbol(symbol)
                 appendLog(level: .error, symbol: symbol, message: "매수 주문 거부: \(result.message)")
@@ -806,7 +855,7 @@ final class AutoTradingCoordinator: ObservableObject {
             appendLog(level: .error, symbol: symbol, message: "매수 주문 오류: \(error.localizedDescription)")
         }
     }
-    
+    // [블럭 8/8]
     private func executeSellSignal(symbol: String, price: Int, reason: String) async {
         let holdings = await stateActor.getAllHoldings()
         guard let currentQty = holdings[symbol], currentQty > 0 else { return }
@@ -834,6 +883,7 @@ final class AutoTradingCoordinator: ObservableObject {
                     quantity: currentQty,
                     sellPrice: price,
                     avgBuyPrice: avgBuyPrice,
+                    isMakerLimitOrder: true,
                     reason: reason
                 )
                 let stockTitle = nameResolver.displayName(for: symbol)
@@ -846,7 +896,13 @@ final class AutoTradingCoordinator: ObservableObject {
                     title: netPnL >= 0 ? "💰 익절 매도 체결: \(stockTitle)" : "📉 손절/청산 체결: \(stockTitle)",
                     body: "\(qtyText)주 @ \(priceText) · 세후손익 \(pnlText)"
                 )
-                await syncAfterOrderExecution(symbol: symbol, side: .sell, quantity: currentQty, filledPrice: price)
+                await syncAfterOrderExecution(
+                    symbol: symbol,
+                    side: .sell,
+                    quantity: currentQty,
+                    filledPrice: price,
+                    isMakerLimitOrder: true
+                )
                 await evaluateDailyLossLimitAfterTrade()
             } else {
                 await stateActor.unlockSymbol(symbol)
@@ -875,7 +931,9 @@ final class AutoTradingCoordinator: ObservableObject {
                 body: "당일 누적 손실 \(cumText) 도달로 전량 청산 및 매매가 차단되었습니다."
             )
             await liquidateAllPositions()
-            await triggerEmergencyStop()
+            await triggerEmergencyStop(
+                reason: "일일 최대 손실 한도 초과 (누적 \(cumText) / 한도 -\(limitText))"
+            )
         }
     }
     
@@ -885,9 +943,10 @@ final class AutoTradingCoordinator: ObservableObject {
         quantity: Int,
         sellPrice: Int,
         avgBuyPrice: Int,
+        isMakerLimitOrder: Bool,
         reason: String
     ) -> Int {
-        let costRate = max(0.0, SystemSettingsStore.current.roundTripCostPercent / 100.0)
+        let costRate = resolveEffectiveCostRate(isMakerLimitOrder: isMakerLimitOrder)
         let grossBuy = avgBuyPrice * quantity
         let grossSell = sellPrice * quantity
         let estimatedCost = Int(Double(grossSell) * costRate)
