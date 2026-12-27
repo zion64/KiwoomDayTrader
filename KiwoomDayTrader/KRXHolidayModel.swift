@@ -10,6 +10,7 @@
 // 6. 2026-12-27 13:10, 사용자 지정 조회 연도(solYear: kasiHolidayTargetYear) 요청변수 연동 및 해당 연도 단위 안전 갱신 적용
 // 7. 2026-12-27 13:15, 매년 반복("MM-dd")으로 등록된 사용자 보호 휴장일과 겹치는 연도별 API 휴장일("yyyy-MM-dd") 중복 추가 방지 및 자동 정리
 // 8. 2026-12-27 13:30, 단축·지연 개장일(isSpecialTradingDay: true, 개장·청산·마감 시/분) 스키마 및 스레드 안전 조회 스냅샷 확장
+// 9. 2026-12-27 14:02, Swift 6 strict concurrency 준수를 위해 스냅샷 락과 캐시 변수를 nonisolated 파일 스코프로 분리
 // ============================================================================
 
 import Foundation
@@ -90,7 +91,6 @@ final class KRXHolidayRecord {
         self.updatedAt = updatedAt
     }
 }
-
 /// 어느 스레드(MarketScheduler / MainActor)에서든 즉시 조회 가능한 불변 스냅샷
 nonisolated struct KRXHolidayLookupSnapshot: Sendable {
     let annualFixedMap: [String: String]
@@ -105,6 +105,10 @@ nonisolated struct KRXHolidayLookupSnapshot: Sendable {
         specificSpecialScheduleMap: [:]
     )
 }
+
+private nonisolated let holidaySnapshotLock = NSLock()
+private nonisolated(unsafe) var holidayCachedSnapshot: KRXHolidayLookupSnapshot = .empty
+
 /// SwiftData ModelContainer 관리, 사용자 데이터 보호 및 천문연구원 OpenAPI 일 1회 동기화 전담 저장소 클래스
 @MainActor
 final class KRXHolidayStore: ObservableObject {
@@ -118,13 +122,10 @@ final class KRXHolidayStore: ObservableObject {
     private let seoulTimeZone = TimeZone(identifier: "Asia/Seoul")!
     private let lastSyncDateDefaultsKey = "com.kiwoomdaytrader.kasi.holiday.lastSyncDateKST"
     
-    private static let snapshotLock = NSLock()
-    nonisolated(unsafe) private static var cachedSnapshot: KRXHolidayLookupSnapshot = .empty
-    
     private init() {
         let schema = Schema([KRXHolidayRecord.self])
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
+        ?? FileManager.default.temporaryDirectory
         let dirURL = appSupport.appendingPathComponent("KiwoomDayTrader", isDirectory: true)
         try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
         let storeURL = dirURL.appendingPathComponent("KRXHolidaysV2.store")
@@ -142,9 +143,9 @@ final class KRXHolidayStore: ObservableObject {
     
     /// 백그라운드 스레드에서도 락 기반으로 안전하게 휴장일·단축개장 스냅샷을 조회하는 정적 메서드
     nonisolated static func currentLookupSnapshot() -> KRXHolidayLookupSnapshot {
-        snapshotLock.lock()
-        defer { snapshotLock.unlock() }
-        return cachedSnapshot
+        holidaySnapshotLock.lock()
+        defer { holidaySnapshotLock.unlock() }
+        return holidayCachedSnapshot
     }
     
     /// SwiftData 저장소에서 전체 일정을 불러와 UI 상태와 스레드 안전 캐시를 동기화하는 메서드
@@ -186,14 +187,14 @@ final class KRXHolidayStore: ObservableObject {
             }
         }
         
-        Self.snapshotLock.lock()
-        Self.cachedSnapshot = KRXHolidayLookupSnapshot(
+        holidaySnapshotLock.lock()
+        holidayCachedSnapshot = KRXHolidayLookupSnapshot(
             annualFixedMap: annualHolidays,
             specificDateMap: specificHolidays,
             annualSpecialScheduleMap: annualSpecials,
             specificSpecialScheduleMap: specificSpecials
         )
-        Self.snapshotLock.unlock()
+        holidaySnapshotLock.unlock()
     }
     /// 사용자가 직접 휴장일 또는 단축·지연 개장일을 등록·수정하는 메서드 (항상 source = "USER"로 보호됨)
     func upsertHoliday(
@@ -532,7 +533,6 @@ final class KRXHolidayStore: ObservableObject {
         return "\(digits.prefix(4))-\(digits.dropFirst(4).prefix(2))-\(digits.dropFirst(6).prefix(2))"
     }
 }
-
 /// 한국천문연구원 특일 정보 XML 응답 및 공공데이터포털 에러 코드 전용 파서 클래스
 private final class KasiHolidayXMLParser: NSObject, XMLParserDelegate {
     private var holidays: [String: String] = [:]

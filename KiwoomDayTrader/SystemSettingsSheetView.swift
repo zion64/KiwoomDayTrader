@@ -1,6 +1,6 @@
 // ============================================================================
 // 파일명: SystemSettingsSheetView.swift
-// 설명: 거래소(KRX/NXT/SOR), NXT 프리마켓 옵션, 서버 URL, 천문연구원 특일 API 엔드포인트·Keychain 인증키·조회 연도(solYear) 설정 시트 모듈
+// 설명: 5개 기능별 탭 분할 및 macOS 시트 NSWindow.styleMask(.resizable) 활성화로 자유 크기 조절을 지원하는 설정 시트 모듈
 // 변경이력:
 // 1. 2026-12-26 00:48, 거래소(KRX/NXT/SOR), NXT 프리마켓(08:00~08:50) 옵션, 서버 URL 및 전체 백업·복원 지원
 // 2. 2026-12-26 21:58, 'API 호출기록 로깅' 스위치 UI 추가 (조립된 전체 URL 및 요청·응답 시스템 로그 기록 제어)
@@ -8,11 +8,71 @@
 // 4. 2026-12-27 12:25, 한국천문연구원 특일 정보 OpenAPI 엔드포인트 URL 및 인증키 입력 UI 추가
 // 5. 2026-12-27 12:55, 천문연구원 인증키 변경 즉시 Keychain 영구 저장 연동(재빌드 및 취소 클릭 시에도 인증키 영구 보존)
 // 6. 2026-12-27 13:10, 천문연구원 특일 API 조회 대상 연도(solYear) 사용자 입력 필드 및 현재 연도 기본 세팅 추가
+// 7. 2026-12-27 13:45, 세로 나열형을 4개 그룹별 탭 UI로 분할 개편
+// 8. 2026-12-27 13:48, '장 운영 · 휴장일' 탭에서 거래비용(수수료·세금)을 별도의 '거래비용' 탭으로 분리 개편
+// 9. 2026-12-27 13:58, macOS .sheet NSWindow에 .resizable 스타일 마스크를 직접 부여하는 ResizableSheetWindowAccessor 적용
 // ============================================================================
 
 import SwiftUI
 import AppKit
 
+/// macOS 모달 시트(NSWindow)의 테두리 드래그 크기 조절(.resizable)을 활성화하는 AppKit 브릿지 뷰
+struct ResizableSheetWindowAccessor: NSViewRepresentable {
+    var minSize: NSSize = NSSize(width: 720, height: 580)
+    
+    func makeNSView(context: Context) -> NSView {
+        let view = WindowResizableHookView()
+        view.minSize = minSize
+        return view
+    }
+    
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let hook = nsView as? WindowResizableHookView {
+            hook.minSize = minSize
+            hook.applyResizableMask()
+        }
+    }
+    
+    private final class WindowResizableHookView: NSView {
+        var minSize: NSSize = NSSize(width: 720, height: 580)
+        
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            applyResizableMask()
+        }
+        
+        func applyResizableMask() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, let win = self.window else { return }
+                if !win.styleMask.contains(.resizable) {
+                    win.styleMask.insert(.resizable)
+                }
+                win.minSize = self.minSize
+            }
+        }
+    }
+}
+
+/// 시스템 환경설정 5대 그룹 탭 열거형
+private enum SystemSettingsTab: String, CaseIterable, Identifiable {
+    case exchange = "거래소 · NXT"
+    case kiwoomApi = "키움 API 서버"
+    case scheduleAndHoliday = "장 운영 · 휴장일"
+    case tradingCost = "거래비용"
+    case backupAndRestore = "백업 · 복원"
+    
+    var id: String { rawValue }
+    
+    var symbolIcon: String {
+        switch self {
+        case .exchange: return "building.columns"
+        case .kiwoomApi: return "network"
+        case .scheduleAndHoliday: return "calendar.badge.clock"
+        case .tradingCost: return "wonsign.circle"
+        case .backupAndRestore: return "externaldrive.badge.timemachine"
+        }
+    }
+}
 /// 시스템 런타임 환경설정 모달 시트 뷰 구조체
 struct SystemSettingsSheetView: View {
     @Environment(\.dismiss) private var dismiss
@@ -22,6 +82,7 @@ struct SystemSettingsSheetView: View {
     @ObservedObject var viewModel: TradingDashboardViewModel
     let onSettingsSaved: (() -> Void)?
     
+    @State private var selectedTab: SystemSettingsTab = .exchange
     @State private var settings: SystemRuntimeSettings = SystemSettingsStore.current
     @State private var statusMessage: String?
     @State private var isErrorMessage: Bool = false
@@ -40,9 +101,16 @@ struct SystemSettingsSheetView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("시스템 환경설정 (거래소 · NXT 프리마켓 · 서버 URL · 휴장일 API)")
-                    .scaledFont(size: 16, weight: .bold, scale: fontScale)
+                HStack(spacing: 8) {
+                    Image(systemName: "gearshape.2.fill")
+                        .scaledFont(size: 16, weight: .bold, scale: fontScale)
+                        .foregroundColor(.accentColor)
+                    Text("시스템 환경설정")
+                        .scaledFont(size: 16, weight: .bold, scale: fontScale)
+                }
+                
                 Spacer()
+                
                 Button("기본값 복원") {
                     SystemSettingsStore.resetToDefault()
                     settings = .default
@@ -53,19 +121,36 @@ struct SystemSettingsSheetView: View {
                 .buttonStyle(.bordered)
             }
             
+            Picker("설정 그룹 선택", selection: $selectedTab) {
+                ForEach(SystemSettingsTab.allCases) { tab in
+                    Label(tab.rawValue, systemImage: tab.symbolIcon)
+                        .tag(tab)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            
             Divider()
             
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    exchangeSection
-                    Divider()
-                    serverUrlSection
-                    Divider()
-                    endpointSection
-                    Divider()
-                    costAndScheduleSection
+                    switch selectedTab {
+                    case .exchange:
+                        exchangeSection
+                    case .kiwoomApi:
+                        serverUrlSection
+                        Divider()
+                        endpointSection
+                    case .scheduleAndHoliday:
+                        scheduleAndHolidaySection
+                    case .tradingCost:
+                        tradingCostSection
+                    case .backupAndRestore:
+                        backupAndRestoreSection
+                    }
                 }
                 .padding(.trailing, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             
             if let msg = statusMessage {
@@ -76,22 +161,10 @@ struct SystemSettingsSheetView: View {
             
             Divider()
             
-            HStack(spacing: 8) {
-                Button {
-                    handleExportJSON()
-                } label: {
-                    Label("전체 백업 내보내기 (API키·종목 포함)", systemImage: "square.and.arrow.up")
-                        .scaledFont(size: 12, weight: .medium, scale: fontScale)
-                }
-                .buttonStyle(.bordered)
-                
-                Button {
-                    handleImportJSON()
-                } label: {
-                    Label("백업 불러오기", systemImage: "square.and.arrow.down")
-                        .scaledFont(size: 12, weight: .medium, scale: fontScale)
-                }
-                .buttonStyle(.bordered)
+            HStack(spacing: 10) {
+                Text("창 테두리 또는 우측 하단 모서리를 드래그하여 크기를 조절할 수 있습니다.")
+                    .scaledFont(size: 10.5, scale: fontScale)
+                    .foregroundColor(.secondary)
                 
                 Spacer()
                 
@@ -112,7 +185,15 @@ struct SystemSettingsSheetView: View {
             }
         }
         .padding(22)
-        .frame(width: 680, height: 760)
+        .frame(
+            minWidth: 760,
+            idealWidth: 880,
+            maxWidth: .infinity,
+            minHeight: 620,
+            idealHeight: 740,
+            maxHeight: .infinity
+        )
+        .background(ResizableSheetWindowAccessor(minSize: NSSize(width: 760, height: 620)))
         .onAppear {
             self.settings = SystemSettingsStore.current
         }
@@ -122,9 +203,9 @@ struct SystemSettingsSheetView: View {
         }
     }
     private var exchangeSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("0. 대상 거래소 구분 및 NXT 프리마켓(08:00~08:50) 설정")
-                .scaledFont(size: 13, weight: .bold, scale: fontScale)
+        VStack(alignment: .leading, spacing: 12) {
+            Text("대상 거래소 구분 및 NXT 프리마켓(08:00~08:50) 운영 설정")
+                .scaledFont(size: 14, weight: .bold, scale: fontScale)
             
             Picker("거래소 선택", selection: $settings.exchangeOption) {
                 ForEach(TradingExchangeOption.allCases) { option in
@@ -135,17 +216,20 @@ struct SystemSettingsSheetView: View {
             .pickerStyle(.segmented)
             
             Text(exchangeDescription(settings.exchangeOption))
-                .scaledFont(size: 11, scale: fontScale)
+                .scaledFont(size: 11.5, scale: fontScale)
                 .foregroundColor(.secondary)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
             
             if settings.exchangeOption == .nxt {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
                     Toggle(isOn: $settings.enableNXTPreMarket) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("NXT 프리마켓 (08:00 ~ 08:50) 자동매매 허용")
-                                .scaledFont(size: 12, weight: .semibold, scale: fontScale)
+                                .scaledFont(size: 12.5, weight: .semibold, scale: fontScale)
                             Text("08:00~08:50 구간에는 시장가 대신 최우선 호가 기반 지정가(trde_tp: 0)로 자동 주문합니다.")
-                                .scaledFont(size: 10, scale: fontScale)
+                                .scaledFont(size: 10.5, scale: fontScale)
                                 .foregroundColor(.secondary)
                         }
                     }
@@ -155,16 +239,16 @@ struct SystemSettingsSheetView: View {
                         Toggle(isOn: $settings.autoLiquidateNXTPreMarket) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("프리마켓 종료 전(08:48) 보유 물량 자동 일괄 청산")
-                                    .scaledFont(size: 12, weight: .semibold, scale: fontScale)
+                                    .scaledFont(size: 12.5, weight: .semibold, scale: fontScale)
                                 Text("끄면 08:50 프리마켓 종료 후에도 보유 잔량을 유지한 채 09:00 정규장으로 이어갑니다.")
-                                    .scaledFont(size: 10, scale: fontScale)
+                                    .scaledFont(size: 10.5, scale: fontScale)
                                     .foregroundColor(.secondary)
                             }
                         }
                         .toggleStyle(.switch)
                     }
                 }
-                .padding(10)
+                .padding(12)
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
             }
         }
@@ -182,126 +266,228 @@ struct SystemSettingsSheetView: View {
     }
     
     private var serverUrlSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("1. 키움 API 서버 도메인 및 WebSocket URL")
-                .scaledFont(size: 13, weight: .bold, scale: fontScale)
+        VStack(alignment: .leading, spacing: 10) {
+            Text("키움 API 서버 도메인 및 WebSocket URL")
+                .scaledFont(size: 14, weight: .bold, scale: fontScale)
             
-            labeledTextField(title: "실전 REST Base URL", text: $settings.productionRestBaseURL)
-            labeledTextField(title: "모의 REST Base URL", text: $settings.mockRestBaseURL)
-            labeledTextField(title: "실전 WebSocket URL", text: $settings.productionWebSocketURL)
-            labeledTextField(title: "모의 WebSocket URL", text: $settings.mockWebSocketURL)
+            VStack(spacing: 8) {
+                labeledTextField(title: "실전 REST Base URL", text: $settings.productionRestBaseURL)
+                labeledTextField(title: "모의 REST Base URL", text: $settings.mockRestBaseURL)
+                labeledTextField(title: "실전 WebSocket URL", text: $settings.productionWebSocketURL)
+                labeledTextField(title: "모의 WebSocket URL", text: $settings.mockWebSocketURL)
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
         }
     }
     
     private var endpointSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("2. REST API 세부 엔드포인트 경로 및 호출 로깅")
-                .scaledFont(size: 13, weight: .bold, scale: fontScale)
+        VStack(alignment: .leading, spacing: 10) {
+            Text("REST API 세부 엔드포인트 경로 및 호출 로깅")
+                .scaledFont(size: 14, weight: .bold, scale: fontScale)
             
-            labeledTextField(title: "토큰 발급 (au10001)", text: $settings.tokenEndpoint)
-            labeledTextField(title: "주식 주문 (kt10000/1)", text: $settings.orderEndpoint)
-            labeledTextField(title: "계좌 잔고 (kt00004)", text: $settings.accountEndpoint)
-            labeledTextField(title: "분봉 차트 (ka10080)", text: $settings.chartEndpoint)
-            labeledTextField(title: "종목 정보 (ka10001/99)", text: $settings.stockInfoEndpoint)
+            VStack(spacing: 8) {
+                labeledTextField(title: "토큰 발급 (au10001)", text: $settings.tokenEndpoint)
+                labeledTextField(title: "주식 주문 (kt10000/1)", text: $settings.orderEndpoint)
+                labeledTextField(title: "계좌 잔고 (kt00004)", text: $settings.accountEndpoint)
+                labeledTextField(title: "분봉 차트 (ka10080)", text: $settings.chartEndpoint)
+                labeledTextField(title: "종목 정보 (ka10001/99)", text: $settings.stockInfoEndpoint)
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
             
             Toggle(isOn: $settings.enableApiCallLogging) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("API 호출기록 로깅")
-                        .scaledFont(size: 12, weight: .semibold, scale: fontScale)
+                        .scaledFont(size: 12.5, weight: .semibold, scale: fontScale)
                     Text("활성화 시 REST API 호출에 사용된 전체 URL(baseURL + endpoint)과 요청·응답 내역을 실시간 시스템 로그에 기록합니다.")
-                        .scaledFont(size: 10, scale: fontScale)
+                        .scaledFont(size: 10.5, scale: fontScale)
                         .foregroundColor(.secondary)
                 }
             }
             .toggleStyle(.switch)
-            .padding(10)
+            .padding(12)
             .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
         }
     }
-    private var costAndScheduleSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("3. 거래비용 · 장 운영 스케줄 및 한국천문연구원(KASI) 휴장일 API")
-                    .scaledFont(size: 13, weight: .bold, scale: fontScale)
-                Spacer()
-                Button {
-                    SystemSettingsStore.save(settings)
-                    showHolidayManagerSheet = true
-                } label: {
-                    Label("휴장일 관리 (SwiftData)", systemImage: "calendar.badge.plus")
-                        .scaledFont(size: 11, weight: .semibold, scale: fontScale)
+    private var scheduleAndHolidaySection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("한국천문연구원(KASI) 특일 정보 OpenAPI 및 휴장일 관리")
+                        .scaledFont(size: 14, weight: .bold, scale: fontScale)
+                    Spacer()
+                    Button {
+                        SystemSettingsStore.save(settings)
+                        showHolidayManagerSheet = true
+                    } label: {
+                        Label("휴장일 달력 관리 (SwiftData)", systemImage: "calendar.badge.plus")
+                            .scaledFont(size: 11.5, weight: .semibold, scale: fontScale)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .help("SwiftData 저장소에 KRX 공휴일·단축개장일을 달력에서 직접 등록·수정·삭제하고 천문연구원 API를 동기화합니다.")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("SwiftData 저장소에 KRX 공휴일·임시휴장일을 직접 등록·수정·삭제하고 천문연구원 API를 동기화합니다.")
+                
+                VStack(alignment: .leading, spacing: 8) {
+                    labeledTextField(title: "천문연구원 특일 Endpoint", text: $settings.kasiHolidayEndpointURL)
+                    labeledTextField(title: "천문연구원 인증키 (Keychain)", text: $settings.kasiHolidayApiKey)
+                        .onChange(of: settings.kasiHolidayApiKey) { _, newValue in
+                            KeychainCredentialStore().saveKasiHolidayApiKey(newValue)
+                        }
+                    
+                    HStack(spacing: 8) {
+                        Text("조회 대상 연도 (solYear)")
+                            .scaledFont(size: 12, scale: fontScale)
+                            .frame(width: 185, alignment: .leading)
+                        
+                        TextField("2026", value: $settings.kasiHolidayTargetYear, format: .number.grouping(.never))
+                            .scaledFont(size: 12, weight: .bold, design: .monospaced, scale: fontScale)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 90)
+                            .multilineTextAlignment(.trailing)
+                        
+                        Stepper("", value: $settings.kasiHolidayTargetYear, in: 2000...2100)
+                            .labelsHidden()
+                        
+                        Button("현재 연도") {
+                            settings.kasiHolidayTargetYear = SystemRuntimeSettings.currentKSTYear()
+                        }
+                        .scaledFont(size: 10.5, weight: .semibold, scale: fontScale)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        
+                        Spacer()
+                    }
+                    
+                    Text("• 인증키는 macOS Keychain에 암호화 영구 보관되어 앱을 재빌드해도 초기화되지 않습니다.")
+                        .scaledFont(size: 10.5, scale: fontScale)
+                        .foregroundColor(.secondary)
+                }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
             }
             
-            VStack(alignment: .leading, spacing: 6) {
-                labeledTextField(title: "천문연구원 특일 Endpoint", text: $settings.kasiHolidayEndpointURL)
-                labeledTextField(title: "천문연구원 인증키 (Keychain)", text: $settings.kasiHolidayApiKey)
-                    .onChange(of: settings.kasiHolidayApiKey) { _, newValue in
-                        KeychainCredentialStore().saveKasiHolidayApiKey(newValue)
-                    }
+            Divider()
+            
+            VStack(alignment: .leading, spacing: 10) {
+                Text("정규장 기본 운영 시각 (KST)")
+                    .scaledFont(size: 14, weight: .bold, scale: fontScale)
                 
-                HStack(spacing: 8) {
-                    Text("조회 대상 연도 (solYear)")
-                        .scaledFont(size: 12, scale: fontScale)
-                        .frame(width: 170, alignment: .leading)
-                    
-                    TextField("2026", value: $settings.kasiHolidayTargetYear, format: .number.grouping(.never))
-                        .scaledFont(size: 12, weight: .bold, design: .monospaced, scale: fontScale)
+                VStack(spacing: 10) {
+                    timePickerRow(title: "정규장 시작 시각 (KST)", hour: $settings.marketOpenHour, minute: $settings.marketOpenMinute)
+                    timePickerRow(title: "장 마감 전 자동 일괄 청산 시각", hour: $settings.autoLiquidateHour, minute: $settings.autoLiquidateMinute)
+                    timePickerRow(title: "정규장 종료 시각 (KST)", hour: $settings.marketCloseHour, minute: $settings.marketCloseMinute)
+                }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+                
+                Text("• 수능일(10:00~16:30)이나 연초 개장일(10:00~15:30) 등 특정 날짜만 운영 시각이 바뀌는 경우 [휴장일 달력 관리 (SwiftData)]에서 개별 설정할 수 있습니다.")
+                    .scaledFont(size: 10.5, scale: fontScale)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+    private var tradingCostSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("거래비용(수수료 · 증권거래세) 및 매수 안전 마진 설정")
+                .scaledFont(size: 14, weight: .bold, scale: fontScale)
+            
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("왕복 거래비용률 (매수·매도 수수료 + 증권거래세 합계, %)")
+                            .scaledFont(size: 12.5, weight: .semibold, scale: fontScale)
+                        Text("실현손익 계산 및 백테스트·모의투자 손익 산출 시 매도 금액에서 차감되는 총 비용률입니다.")
+                            .scaledFont(size: 10.5, scale: fontScale)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    TextField("0.20", value: $settings.roundTripCostPercent, format: .number)
+                        .scaledFont(size: 12.5, weight: .bold, design: .monospaced, scale: fontScale)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 90)
                         .multilineTextAlignment(.trailing)
-                    
-                    Stepper("", value: $settings.kasiHolidayTargetYear, in: 2000...2100)
-                        .labelsHidden()
-                    
-                    Button("현재 연도") {
-                        settings.kasiHolidayTargetYear = SystemRuntimeSettings.currentKSTYear()
-                    }
-                    .scaledFont(size: 10.5, weight: .semibold, scale: fontScale)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    
-                    Spacer()
+                    Text("%")
+                        .scaledFont(size: 12, scale: fontScale)
+                        .foregroundColor(.secondary)
                 }
                 
-                Text("• 인증키는 macOS Keychain에 암호화 영구 보관되어 앱을 재빌드해도 초기화되지 않습니다.")
-                    .scaledFont(size: 10, scale: fontScale)
-                    .foregroundColor(.secondary)
+                Divider()
+                
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("매수 주문가능금액 안전 마진 (%)")
+                            .scaledFont(size: 12.5, weight: .semibold, scale: fontScale)
+                        Text("미수 방지(현금 100%) 매수 수량 산출 시 수수료·호가 변동을 고려해 여유분으로 남겨두는 비율입니다.")
+                            .scaledFont(size: 10.5, scale: fontScale)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    TextField("0.05", value: $settings.buySafetyMarginPercent, format: .number)
+                        .scaledFont(size: 12.5, weight: .bold, design: .monospaced, scale: fontScale)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 90)
+                        .multilineTextAlignment(.trailing)
+                    Text("%")
+                        .scaledFont(size: 12, scale: fontScale)
+                        .foregroundColor(.secondary)
+                }
             }
-            .padding(10)
+            .padding(14)
             .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
-            
-            HStack {
-                Text("왕복 거래비용률 (수수료+세금, %):")
-                    .scaledFont(size: 12, scale: fontScale)
-                Spacer()
-                TextField("0.20", value: $settings.roundTripCostPercent, format: .number)
-                    .scaledFont(size: 12, design: .monospaced, scale: fontScale)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 90)
-                    .multilineTextAlignment(.trailing)
-            }
-            
-            timePickerRow(title: "정규장 시작 시각 (KST)", hour: $settings.marketOpenHour, minute: $settings.marketOpenMinute)
-            timePickerRow(title: "장 마감 전 자동 일괄 청산 시각", hour: $settings.autoLiquidateHour, minute: $settings.autoLiquidateMinute)
-            timePickerRow(title: "정규장 종료 시각 (KST)", hour: $settings.marketCloseHour, minute: $settings.marketCloseMinute)
         }
     }
     
+    private var backupAndRestoreSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("전체 환경설정 백업 내보내기 및 불러오기 (JSON)")
+                .scaledFont(size: 14, weight: .bold, scale: fontScale)
+            
+            VStack(alignment: .leading, spacing: 10) {
+                Text("백업 파일에 포함되는 항목:")
+                    .scaledFont(size: 12.5, weight: .semibold, scale: fontScale)
+                
+                Text("• 키움증권 API 인증키(App Key · Secret Key · 계좌번호) 및 투자 모드\n• 현재 등록된 관심종목 바스켓 및 저장된 전략 프리셋 전체\n• 거래소(KRX/NXT/SOR), 서버 URL, 천문연구원 특일 API 인증키 및 장 운영 시각")
+                    .scaledFont(size: 11.5, scale: fontScale)
+                    .foregroundColor(.secondary)
+                    .lineSpacing(4)
+                
+                HStack(spacing: 12) {
+                    Button {
+                        handleExportJSON()
+                    } label: {
+                        Label("전체 백업 내보내기 (JSON 저장)", systemImage: "square.and.arrow.up")
+                            .scaledFont(size: 12.5, weight: .semibold, scale: fontScale)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    
+                    Button {
+                        handleImportJSON()
+                    } label: {
+                        Label("백업 불러오기 (JSON 복원)", systemImage: "square.and.arrow.down")
+                            .scaledFont(size: 12.5, weight: .semibold, scale: fontScale)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.top, 4)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+        }
+    }
     private func handleExportJSON() {
         let creds = container.currentCredentials
         let dto: ApiCredentialsBackupDTO? = creds.isValid
-            ? ApiCredentialsBackupDTO(
-                appKey: creds.appKey,
-                appSecret: creds.appSecret,
-                accountNumber: creds.accountNumber,
-                accountProductCode: creds.accountProductCode,
-                isMockTrading: creds.isMockTrading
-            )
-            : nil
+        ? ApiCredentialsBackupDTO(
+            appKey: creds.appKey,
+            appSecret: creds.appSecret,
+            accountNumber: creds.accountNumber,
+            accountProductCode: creds.accountProductCode,
+            isMockTrading: creds.isMockTrading
+        )
+        : nil
         
         var exportSettings = settings
         exportSettings.kasiHolidayApiKey = KeychainCredentialStore().loadKasiHolidayApiKey()
@@ -368,7 +554,7 @@ struct SystemSettingsSheetView: View {
         HStack {
             Text(title)
                 .scaledFont(size: 12, scale: fontScale)
-                .frame(width: 170, alignment: .leading)
+                .frame(width: 185, alignment: .leading)
             TextField("", text: text)
                 .scaledFont(size: 12, design: .monospaced, scale: fontScale)
                 .textFieldStyle(.roundedBorder)

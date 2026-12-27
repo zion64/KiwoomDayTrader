@@ -8,10 +8,12 @@
 // 4. 2026-12-27 13:02, 좌측 월간 달력 그리드 뷰(날짜 클릭 선택 및 휴장일 사유 뱃지) + 우측 등록·수정·삭제 관리 패널 2단 레이아웃 구현
 // 5. 2026-12-27 13:10, 상단 툴바에 조회 연도(solYear) 직접 입력 및 스테퍼 컨트롤 추가(디폴트 현재 연도 자동 세팅)
 // 6. 2026-12-27 13:30, 수능일(10:00~16:30)·연초 개장일(10:00~15:30) 등 단축·지연 개장 시각 설정 및 달력 주황색 뱃지 시각화 추가
+// 7. 2026-12-27 13:58, macOS .sheet NSWindow에 .resizable 스타일 마스크를 부여하는 ResizableSheetWindowAccessor 적용
 // ============================================================================
 
 import SwiftUI
 import SwiftData
+import AppKit
 
 /// 달력 그리드 개별 날짜 셀 모델
 private struct HolidayCalendarCell: Identifiable {
@@ -89,7 +91,15 @@ struct KRXHolidayManagerSheetView: View {
             }
         }
         .padding(20)
-        .frame(width: 980, height: 670)
+        .frame(
+            minWidth: 920,
+            idealWidth: 980,
+            maxWidth: .infinity,
+            minHeight: 620,
+            idealHeight: 670,
+            maxHeight: .infinity
+        )
+        .background(ResizableSheetWindowAccessor(minSize: NSSize(width: 920, height: 620)))
         .onAppear {
             self.targetSyncYear = SystemSettingsStore.current.kasiHolidayTargetYear
             store.reloadAll()
