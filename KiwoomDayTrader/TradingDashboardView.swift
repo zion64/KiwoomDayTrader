@@ -1,3 +1,4 @@
+// [블럭 1/1]
 // ============================================================================
 // 파일명: TradingDashboardView.swift
 // 설명: MarketOverviewIndexService를 상위 공유 상태로 통합하여 상단 헤더·시황 탭·자동매매 급락장 방어 가드에 연동하는 모듈
@@ -5,6 +6,7 @@
 // 1. 2026-12-26 15:52, MarketOverviewIndexService를 상위 공유 상태로 통합하여 상단 헤더와 종합시황정보 탭 동기화
 // 2. 2026-12-26 18:55, AutoTradingCoordinator에 indexService를 바인딩해 코스피·코스닥 급락 경계 시 신규 매수 자동 방어 연동
 // 3. 2026-12-27 10:20, container.bindMarketIndexService(indexService) 연동을 통해 국내 지수 조회에 공유 토큰·유량제한·URL 로깅 적용
+// 4. 2026-12-27 18:24, '전량 청산' 클릭 시 확인 대화상자 없이 즉시 일괄 시장가 청산이 실행되도록 confirmationDialog 제거
 // ============================================================================
 
 import SwiftUI
@@ -147,16 +149,6 @@ struct TradingDashboardView: View {
                     }
                 }
             }
-        }
-        .confirmationDialog(
-            "보유 중인 모든 종목을 즉시 시장가로 일괄 청산하시겠습니까?",
-            isPresented: $viewModel.showLiquidateConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("전량 시장가 청산 실행", role: .destructive) {
-                viewModel.liquidateAllPositions()
-            }
-            Button("취소", role: .cancel) {}
         }
     }
     

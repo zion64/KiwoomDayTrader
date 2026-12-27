@@ -1,12 +1,15 @@
+// [블럭 1/1]
 // ============================================================================
 // 파일명: GroupedTradeJournalTableView.swift
-// 생성일시: 2026-12-25 16:02:00
-// 설명: 당일 체결 내역을 종목별로 그룹화하여 종목별 누적 실현손익·승패 요약 헤더와 함께 시간순(매수->매도)으로 표시하는 뷰 모듈
+// 설명: 당일 및 누적 체결 내역을 종목별로 그룹화하여 종목별 누적 실현손익·승패 요약 헤더와 함께 최신순(내림차순)으로 표시하는 뷰 모듈
+// 변경이력:
+// 1. 2026-12-25 16:02, 종목별 그룹화 시간순 체결 내역 테이블 뷰 초기 구현
+// 2. 2026-12-27 18:10, 종목별 체결 내역 정렬 순서를 최신순(체결시각 내림차순)으로 변경
 // ============================================================================
 
 import SwiftUI
 
-/// 종목별 그룹화 시간순 체결 내역 테이블 뷰 구조체
+/// 종목별 그룹화 최신순 체결 내역 테이블 뷰 구조체
 struct GroupedTradeJournalTableView: View {
     private struct SymbolTradeGroup: Identifiable {
         var id: String { symbol }
@@ -34,7 +37,7 @@ struct GroupedTradeJournalTableView: View {
         }
     }
     
-    /// 개별 종목 그룹 카드(헤더 요약 + 시간순 체결 행 목록)를 렌더링하는 헬퍼 메서드
+    /// 개별 종목 그룹 카드(헤더 요약 + 최신순 체결 행 목록)를 렌더링하는 헬퍼 메서드
     private func groupCardView(_ group: SymbolTradeGroup) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -78,14 +81,14 @@ struct GroupedTradeJournalTableView: View {
         )
     }
     
-    /// 체결 기록 배열을 종목별로 묶고 각 종목 내부를 체결시각 오름차순(매수->매도 순서)으로 정렬하는 내부 메서드
+    /// 체결 기록 배열을 종목별로 묶고 각 종목 내부를 체결시각 내림차순(최신순)으로 정렬하는 내부 메서드
     private func buildSymbolGroups() -> [SymbolTradeGroup] {
         let groupedDict = Dictionary(grouping: records) { $0.symbol }
         
         return groupedDict.map { symbol, items in
-            let chronological = items.sorted { $0.timestamp < $1.timestamp }
-            let stockName = chronological.last?.stockName ?? symbol
-            let sellItems = chronological.filter { $0.side == .sell && $0.realizedPnL != nil }
+            let reverseChronological = items.sorted { $0.timestamp > $1.timestamp }
+            let stockName = reverseChronological.first?.stockName ?? symbol
+            let sellItems = reverseChronological.filter { $0.side == .sell && $0.realizedPnL != nil }
             let pnls = sellItems.compactMap { $0.realizedPnL }
             let totalPnL = pnls.reduce(0, +)
             let winCount = pnls.filter { $0 > 0 }.count
@@ -93,7 +96,7 @@ struct GroupedTradeJournalTableView: View {
             return SymbolTradeGroup(
                 symbol: symbol,
                 stockName: stockName,
-                records: chronological,
+                records: reverseChronological,
                 totalPnL: totalPnL,
                 winCount: winCount,
                 closedCount: sellItems.count

@@ -1,7 +1,10 @@
+// [블럭 1/1]
 // ============================================================================
 // 파일명: TradeExecutionRecord.swift
-// 생성일시: 2026-12-25 15:46:00
-// 설명: 개별 매수·매도 체결 내역과 매도 시점의 실현손익, 수익률 및 진입·청산 사유를 캡슐화하는 도메인 모델 모듈
+// 설명: 개별 매수·매도 체결 내역, 실현손익, 수익률 및 캔들 차트 마커 매칭용 시세 타임스탬프(chartCandleTimestamp) 도메인 모델 모듈
+// 변경이력:
+// 1. 2026-12-25 15:46, 개별 매수·매도 체결 및 실현손익 기록 모델 초기 구현
+// 2. 2026-12-27 20:16, 시뮬레이션·실전 모두 정확한 캔들 봉 위에 체결 마커를 표시하기 위해 chartCandleTimestamp 필드 추가
 // ============================================================================
 
 import Foundation
@@ -10,6 +13,7 @@ import Foundation
 nonisolated struct TradeExecutionRecord: Identifiable, Sendable {
     let id: UUID
     let timestamp: Date
+    let chartCandleTimestamp: Date?
     let symbol: String
     let stockName: String
     let side: OrderRequest.Side
@@ -22,6 +26,7 @@ nonisolated struct TradeExecutionRecord: Identifiable, Sendable {
     
     init(
         timestamp: Date = Date(),
+        chartCandleTimestamp: Date? = nil,
         symbol: String,
         stockName: String,
         side: OrderRequest.Side,
@@ -34,6 +39,7 @@ nonisolated struct TradeExecutionRecord: Identifiable, Sendable {
     ) {
         self.id = UUID()
         self.timestamp = timestamp
+        self.chartCandleTimestamp = chartCandleTimestamp
         self.symbol = symbol
         self.stockName = stockName
         self.side = side

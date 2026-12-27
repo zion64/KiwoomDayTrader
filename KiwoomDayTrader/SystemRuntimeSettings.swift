@@ -1,7 +1,7 @@
 // [블럭 1/3]
 // ============================================================================
 // 파일명: SystemRuntimeSettings.swift
-// 설명: 대상 거래소, NXT 프리마켓(08:00~08:50)·애프터마켓(15:40~20:00) 및 KRX·NXT(메이커/테이커) 차등 거래비용 설정 모듈
+// 설명: 대상 거래소, NXT 프리마켓·애프터마켓, 차등 거래비용 및 SwiftData 영구 저장소 연동 시스템 환경설정 모듈
 // 변경이력:
 // 1. 2026-12-26 00:48, 대상 거래소(KRX/NXT/SOR), NXT 프리마켓(08:00~08:50) 허용 옵션 및 공식 API 엔드포인트 설정
 // 2. 2026-12-26 21:58, 시스템 설정 내 API 호출기록 로깅 토글(enableApiCallLogging) 옵션 추가
@@ -9,6 +9,7 @@
 // 4. 2026-12-27 12:52, 천문연구원 인증키를 macOS Keychain(KeychainCredentialStore)과 자동 동기화해 재빌드 후에도 영구 보존
 // 5. 2026-12-27 13:10, 천문연구원 특일 API 요청변수 solYear(kasiHolidayTargetYear, 디폴트 현재 연도) 설정 필드 추가
 // 6. 2026-12-27 15:30, NXT 애프터마켓(15:40~20:00) 허용·자동청산 옵션 및 KRX·NXT(메이커/테이커) 별도 왕복 거래비용률 필드 추가
+// 7. 2026-12-27 20:52, 클린 빌드·재빌드 후에도 시스템 환경설정이 보존되도록 SwiftData(AppPersistentSwiftDataStore) 영구 저장 및 스레드 안전 캐시 연동
 // ============================================================================
 
 import Foundation
@@ -195,44 +196,104 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
     }()
 }
 
-/// 어느 스레드(Actor/MainActor)에서든 즉시 최신 설정을 조회하고 Keychain 인증키와 동기화하는 설정 저장소
+private nonisolated let systemSettingsLock = NSLock()
+private nonisolated(unsafe) var cachedSystemSettings: SystemRuntimeSettings?
+
+/// 어느 스레드(Actor/MainActor)에서든 즉시 최신 설정을 조회하고 SwiftData 영구 저장소·Keychain과 동기화하는 설정 저장소
 nonisolated enum SystemSettingsStore {
-    private static let storageKey = "com.kiwoomdaytrader.system.runtime.settings.v3"
     private static let keychain = KeychainCredentialStore()
     
     static var current: SystemRuntimeSettings {
-        var resolved: SystemRuntimeSettings
-        if let data = UserDefaults.standard.data(forKey: storageKey),
-           let decoded = try? JSONDecoder().decode(SystemRuntimeSettings.self, from: data) {
-            resolved = decoded
+        systemSettingsLock.lock()
+        if let cached = cachedSystemSettings {
+            systemSettingsLock.unlock()
+            return cached
+        }
+        systemSettingsLock.unlock()
+        
+        var resolved: SystemRuntimeSettings?
+        if Thread.isMainThread {
+            resolved = MainActor.assumeIsolated {
+                loadFromSwiftData()
+            }
         } else {
-            resolved = .default
+            resolved = DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    loadFromSwiftData()
+                }
+            }
         }
         
-        if resolved.kasiHolidayTargetYear < 2000 || resolved.kasiHolidayTargetYear > 2100 {
-            resolved.kasiHolidayTargetYear = SystemRuntimeSettings.currentKSTYear()
+        var finalSettings = resolved ?? .default
+        if finalSettings.kasiHolidayTargetYear < 2000 || finalSettings.kasiHolidayTargetYear > 2100 {
+            finalSettings.kasiHolidayTargetYear = SystemRuntimeSettings.currentKSTYear()
         }
         
         let keychainKasiKey = keychain.loadKasiHolidayApiKey()
         if !keychainKasiKey.isEmpty {
-            resolved.kasiHolidayApiKey = keychainKasiKey
-        } else if !resolved.kasiHolidayApiKey.isEmpty {
-            keychain.saveKasiHolidayApiKey(resolved.kasiHolidayApiKey)
+            finalSettings.kasiHolidayApiKey = keychainKasiKey
+        } else if !finalSettings.kasiHolidayApiKey.isEmpty {
+            keychain.saveKasiHolidayApiKey(finalSettings.kasiHolidayApiKey)
         }
-        return resolved
+        
+        systemSettingsLock.lock()
+        cachedSystemSettings = finalSettings
+        systemSettingsLock.unlock()
+        return finalSettings
     }
     
     static func save(_ settings: SystemRuntimeSettings) {
         keychain.saveKasiHolidayApiKey(settings.kasiHolidayApiKey)
         var sanitized = settings
         sanitized.kasiHolidayApiKey = ""
+        
+        var updatedFull = settings
+        let keychainKasiKey = keychain.loadKasiHolidayApiKey()
+        if !keychainKasiKey.isEmpty {
+            updatedFull.kasiHolidayApiKey = keychainKasiKey
+        }
+        
+        systemSettingsLock.lock()
+        cachedSystemSettings = updatedFull
+        systemSettingsLock.unlock()
+        
         if let encoded = try? JSONEncoder().encode(sanitized) {
-            UserDefaults.standard.set(encoded, forKey: storageKey)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    AppPersistentSwiftDataStore.saveSystemSettingsData(encoded)
+                }
+            } else {
+                Task { @MainActor in
+                    AppPersistentSwiftDataStore.saveSystemSettingsData(encoded)
+                }
+            }
         }
     }
     
     static func resetToDefault() {
-        UserDefaults.standard.removeObject(forKey: storageKey)
         keychain.saveKasiHolidayApiKey("")
+        
+        systemSettingsLock.lock()
+        cachedSystemSettings = .default
+        systemSettingsLock.unlock()
+        
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                AppPersistentSwiftDataStore.deleteSystemSettingsData()
+            }
+        } else {
+            Task { @MainActor in
+                AppPersistentSwiftDataStore.deleteSystemSettingsData()
+            }
+        }
+    }
+    
+    @MainActor
+    private static func loadFromSwiftData() -> SystemRuntimeSettings {
+        if let swiftDataBytes = AppPersistentSwiftDataStore.loadSystemSettingsData(),
+           let decoded = try? JSONDecoder().decode(SystemRuntimeSettings.self, from: swiftDataBytes) {
+            return decoded
+        }
+        return .default
     }
 }

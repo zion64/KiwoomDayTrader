@@ -1,9 +1,11 @@
+// [블럭 1/4]
 // ============================================================================
 // 파일명: DashboardHeaderBarView.swift
-// 설명: 2단 시황 바 고정 너비 적용 및 상단 상태·매매·운용모드 배지 시인성을 강화한 헤더 모듈
+// 설명: 2단 시황 바 고정 너비 적용, 상단 상태·매매·운용모드 배지 시인성 강화 및 전량 청산 즉시 실행 헤더 모듈
 // 변경이력:
 // 1. 2026-12-26 16:48, 2단 시황 바의 개별 지수 항목 고정 너비를 218pt로 확장해 소수점 지수 잘림 방지
 // 2. 2026-12-26 18:00, 매매 상태(가동중/대기) 및 운용 모드(실전투자/모의투자/시뮬레이션) 배지 UI 시인성 개선
+// 3. 2026-12-27 18:24, '전량 청산' 버튼 클릭 시 확인 팝업 없이 즉시 일괄 시장가 청산을 실행하도록 변경
 // ============================================================================
 
 import SwiftUI
@@ -180,6 +182,7 @@ struct DashboardHeaderBarView: View {
         formatter.timeZone = TimeZone(identifier: "Asia/Seoul")
         return formatter.string(from: date)
     }
+    // [블럭 2/4]
     private func formatAllCurrencyInputs() {
         viewModel.maxBudgetText = CurrencyFormatter.formatNumericString(viewModel.maxBudgetText)
         viewModel.dailyLossLimitText = CurrencyFormatter.formatNumericString(viewModel.dailyLossLimitText)
@@ -297,6 +300,7 @@ struct DashboardHeaderBarView: View {
         )
         .fixedSize()
     }
+    // [블럭 3/4]
     private var statusBadgeGroup: some View {
         let exchange = SystemSettingsStore.current.exchangeOption
         let isStreaming = coordinator.isStreaming
@@ -433,7 +437,7 @@ struct DashboardHeaderBarView: View {
         guard !scores.isEmpty else { return nil }
         return scores.reduce(0, +) / scores.count
     }
-    
+    // [블럭 4/4]
     private var fontScaleControlGroup: some View {
         HStack(spacing: 4) {
             Button {
@@ -540,6 +544,7 @@ struct DashboardHeaderBarView: View {
             )
             .disabled(!container.currentCredentials.isValid && !container.isSimulationMode)
             .fixedSize()
+            
             Button {
                 viewModel.toggleAutoTrading()
             } label: {
@@ -554,8 +559,9 @@ struct DashboardHeaderBarView: View {
             .tint(coordinator.isAutoTradingEnabled ? .red : .green)
             .disabled(!container.currentCredentials.isValid && !container.isSimulationMode)
             .fixedSize()
+            
             Button {
-                viewModel.showLiquidateConfirm = true
+                viewModel.liquidateAllPositions()
             } label: {
                 Label("전량 청산", systemImage: "bolt.slash.fill")
                     .scaledFont(size: 11, weight: .medium, scale: fontScale)
@@ -565,6 +571,7 @@ struct DashboardHeaderBarView: View {
             .tint(.orange)
             .disabled(!container.currentCredentials.isValid && !container.isSimulationMode)
             .fixedSize()
+            
             Button {
                 viewModel.triggerEmergencyStop()
             } label: {
@@ -577,6 +584,7 @@ struct DashboardHeaderBarView: View {
             .fixedSize()
         }
     }
+    
     private var statusDotColor: Color {
         switch scheduler.currentStatus {
         case .activeTrading: return .green
@@ -585,6 +593,7 @@ struct DashboardHeaderBarView: View {
         }
     }
 }
+
 private extension Double {
     func roundedToTenth() -> Double {
         return (self * 10).rounded() / 10
