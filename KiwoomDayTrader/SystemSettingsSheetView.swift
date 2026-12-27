@@ -1,12 +1,14 @@
 // ============================================================================
 // 파일명: SystemSettingsSheetView.swift
-// 설명: 거래소(KRX/NXT/SOR), NXT 프리마켓 옵션, 서버 URL, API 호출기록 로깅 스위치 및 백업·복원 설정 시트 모듈
+// 설명: 거래소(KRX/NXT/SOR), NXT 프리마켓 옵션, 서버 URL, API 호출기록 로깅 스위치, 휴장일 JSON 열기 및 백업·복원 설정 시트 모듈
 // 변경이력:
 // 1. 2026-12-26 00:48, 거래소(KRX/NXT/SOR), NXT 프리마켓(08:00~08:50) 옵션, 서버 URL 및 전체 백업·복원 지원
 // 2. 2026-12-26 21:58, 'API 호출기록 로깅' 스위치 UI 추가 (조립된 전체 URL 및 요청·응답 시스템 로그 기록 제어)
+// 3. 2026-12-27 11:45, 장 운영 스케줄 섹션에 외부 휴장일 데이터(krx_holidays.json)를 Finder에서 바로 열어 편집하는 버튼 추가
 // ============================================================================
 
 import SwiftUI
+import AppKit
 
 /// 시스템 런타임 환경설정 모달 시트 뷰 구조체
 struct SystemSettingsSheetView: View {
@@ -105,7 +107,6 @@ struct SystemSettingsSheetView: View {
         .padding(22)
         .frame(width: 680, height: 700)
     }
-
     private var exchangeSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("0. 대상 거래소 구분 및 NXT 프리마켓(08:00~08:50) 설정")
@@ -165,6 +166,7 @@ struct SystemSettingsSheetView: View {
             return "스마트 최선집행(SOR): 계좌·시세는 KRX 기준을 사용하고, 매수·매도 주문은 유리한 시장으로 자동 배분합니다."
         }
     }
+    
     private var serverUrlSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("1. 키움 API 서버 도메인 및 WebSocket URL")
@@ -202,11 +204,22 @@ struct SystemSettingsSheetView: View {
             .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
         }
     }
-    
     private var costAndScheduleSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("3. 거래비용(수수료·세금) 및 장 운영 스케줄")
-                .scaledFont(size: 13, weight: .bold, scale: fontScale)
+            HStack {
+                Text("3. 거래비용(수수료·세금) 및 장 운영 스케줄")
+                    .scaledFont(size: 13, weight: .bold, scale: fontScale)
+                Spacer()
+                Button {
+                    revealHolidayJsonInFinder()
+                } label: {
+                    Label("휴장일 JSON 파일 열기", systemImage: "calendar.badge.clock")
+                        .scaledFont(size: 11, weight: .semibold, scale: fontScale)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("외부 휴장일 데이터 파일(krx_holidays.json)을 Finder에서 열어 편집합니다.")
+            }
             
             HStack {
                 Text("왕복 거래비용률 (수수료+세금, %):")
@@ -222,6 +235,17 @@ struct SystemSettingsSheetView: View {
             timePickerRow(title: "정규장 시작 시각 (KST)", hour: $settings.marketOpenHour, minute: $settings.marketOpenMinute)
             timePickerRow(title: "장 마감 전 자동 일괄 청산 시각", hour: $settings.autoLiquidateHour, minute: $settings.autoLiquidateMinute)
             timePickerRow(title: "정규장 종료 시각 (KST)", hour: $settings.marketCloseHour, minute: $settings.marketCloseMinute)
+        }
+    }
+    
+    /// krx_holidays.json 파일이 없으면 초기 템플릿을 생성한 뒤 Finder 창에서 해당 파일을 선택해 열어주는 헬퍼 메서드
+    private func revealHolidayJsonInFinder() {
+        _ = KRXMarketHolidayCalendar.holidayDescription(for: Date())
+        let fileURL = KRXMarketHolidayCalendar.externalHolidayFileURL()
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+        } else {
+            NSWorkspace.shared.open(fileURL.deletingLastPathComponent())
         }
     }
     
