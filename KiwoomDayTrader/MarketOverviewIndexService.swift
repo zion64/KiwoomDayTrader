@@ -1,9 +1,10 @@
 // ============================================================================
 // 파일명: MarketOverviewIndexService.swift
-// 설명: 국내·미국 6대 핵심 지수 조회, 코스피·코스닥 5단계 시장 국면 실시간 판별 및 급락 경계 매수 방어 판정 모듈
+// 설명: 국내·미국 6대 핵심 지수 조회, 코스피·코스닥 5단계 시장 국면 판별, 공유 토큰·우선순위 유량제어 및 호출 URL 로깅 모듈
 // 변경이력:
 // 1. 2026-12-26 15:52, 국내·미국 6대 핵심 지수 조회 및 코스피·코스닥 5단계 시장 국면(강세 상승장~급락 경계) 실시간 판별
 // 2. 2026-12-26 18:55, 종목 소속 시장(KOSPI/KOSDAQ)의 급락 경계 국면 여부를 판정하는 isMarketCrashGuardTriggered 메서드 추가
+// 3. 2026-12-27 10:20, 공유 KiwoomAuthManager(토큰 캐싱)·ApiRateLimiter(.backgroundQuery)·API 호출 URL 로깅 연동으로 토큰 중복 발급 제거
 // ============================================================================
 
 import Foundation
@@ -66,12 +67,17 @@ nonisolated struct MarketIndexQuote: Identifiable, Sendable, Equatable {
 /// 6대 국내·해외 주요 지수 조회 및 코스피·코스닥 시장 국면 실시간 판별 클래스
 @MainActor
 final class MarketOverviewIndexService: ObservableObject {
+    typealias ApiLogCallback = @MainActor (_ symbol: String, _ message: String, _ isError: Bool) -> Void
+    
     @Published private(set) var indices: [MarketIndexQuote] = []
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var isLoading: Bool = false
     
     private var pollingTask: Task<Void, Never>?
     private var credentialsProvider: (@MainActor () -> ApiCredentials)?
+    private var sharedAuthManager: AuthManagingProtocol?
+    private var sharedRateLimiter: RateLimitingProtocol?
+    private var apiLogCallback: ApiLogCallback?
     private var previousPriceMap: [String: Double] = [:]
     
     init() {
@@ -138,6 +144,17 @@ final class MarketOverviewIndexService: ObservableObject {
     
     func bindCredentialsProvider(_ provider: @escaping @MainActor () -> ApiCredentials) {
         self.credentialsProvider = provider
+    }
+    
+    /// 공유 토큰 관리자(KiwoomAuthManager), 우선순위 유량 제한기(ApiRateLimiter) 및 시스템 로그 콜백을 바인딩하는 메서드
+    func bindSharedKiwoomPipeline(
+        authManager: AuthManagingProtocol?,
+        rateLimiter: RateLimitingProtocol?,
+        logCallback: ApiLogCallback?
+    ) {
+        self.sharedAuthManager = authManager
+        self.sharedRateLimiter = rateLimiter
+        self.apiLogCallback = logCallback
     }
     
     func startAutoRefresh() {
@@ -230,29 +247,21 @@ final class MarketOverviewIndexService: ObservableObject {
         sectorCode: String,
         credentials: ApiCredentials?
     ) async -> MarketIndexQuote? {
-        guard let creds = credentials, creds.isValid else { return nil }
-        
-        let baseURL = KiwoomConfig.baseURL(isMockTrading: creds.isMockTrading)
-        guard let tokenUrl = URL(string: baseURL + KiwoomConfig.tokenEndpoint),
-              let sectUrl = URL(string: baseURL + "/api/dostk/sect") else {
+        guard let creds = credentials, creds.isValid,
+              let authManager = sharedAuthManager else {
             return nil
         }
         
-        var tokenReq = URLRequest(url: tokenUrl)
-        tokenReq.httpMethod = "POST"
-        tokenReq.timeoutInterval = 6.0
-        tokenReq.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
-        tokenReq.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "grant_type": "client_credentials",
-            "appkey": creds.appKey,
-            "secretkey": creds.appSecret
-        ])
+        let baseURL = KiwoomConfig.baseURL(isMockTrading: creds.isMockTrading)
+        guard let sectUrl = URL(string: baseURL + "/api/dostk/sect") else {
+            return nil
+        }
         
-        guard let (tData, tResp) = try? await URLSession.shared.data(for: tokenReq),
-              let tHttp = tResp as? HTTPURLResponse, tHttp.statusCode == 200,
-              let tJson = try? JSONSerialization.jsonObject(with: tData) as? [String: Any],
-              let token = (tJson["token"] as? String) ?? (tJson["access_token"] as? String),
-              !token.isEmpty else {
+        if let limiter = sharedRateLimiter {
+            try? await limiter.acquireSlot(priority: .backgroundQuery)
+        }
+        
+        guard let token = try? await authManager.getValidToken(), !token.isEmpty else {
             return nil
         }
         
@@ -271,18 +280,51 @@ final class MarketOverviewIndexService: ObservableObject {
             "inds_cd": sectorCode
         ])
         
+        emitApiLogIfEnabled(
+            symbol: id,
+            message: "[REST 호출] POST \(sectUrl.absoluteString) | api-id:ka20001 | 지수:\(id)(inds_cd:\(sectorCode))",
+            isError: false
+        )
+        
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let httpResp = resp as? HTTPURLResponse, httpResp.statusCode == 200,
+              let httpResp = resp as? HTTPURLResponse else {
+            emitApiLogIfEnabled(
+                symbol: id,
+                message: "[REST 응답] \(sectUrl.absoluteString) | api-id:ka20001 (\(id)) 네트워크 응답 오류",
+                isError: true
+            )
+            return nil
+        }
+        
+        guard httpResp.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            emitApiLogIfEnabled(
+                symbol: id,
+                message: "[REST 응답] \(sectUrl.absoluteString) | HTTP:\(httpResp.statusCode), api-id:ka20001 (\(id)) 실패",
+                isError: true
+            )
             return nil
         }
         
         let rawPrice = parseDouble(json["cur_prc"] ?? json["inds_cur_prc"])
         let price = abs(rawPrice)
-        guard price > 0 else { return nil }
+        guard price > 0 else {
+            emitApiLogIfEnabled(
+                symbol: id,
+                message: "[REST 응답] \(sectUrl.absoluteString) | HTTP:\(httpResp.statusCode), 지수값 미수신(\(id))",
+                isError: true
+            )
+            return nil
+        }
         
         let change = parseDouble(json["pred_pre"] ?? json["cmpr_pric"])
         let changePercent = parseDouble(json["flu_rt"] ?? json["prdy_ctrt"])
+        
+        emitApiLogIfEnabled(
+            symbol: id,
+            message: String(format: "[REST 응답] %@ | HTTP:%d, %@:%.2f (%+.2f%%)", sectUrl.absoluteString, httpResp.statusCode, id, price, changePercent),
+            isError: false
+        )
         
         return MarketIndexQuote(
             id: id,
@@ -293,6 +335,11 @@ final class MarketOverviewIndexService: ObservableObject {
             changePercent: changePercent,
             isMarketClosed: false
         )
+    }
+    
+    private func emitApiLogIfEnabled(symbol: String, message: String, isError: Bool) {
+        guard SystemSettingsStore.current.enableApiCallLogging else { return }
+        apiLogCallback?(symbol, message, isError)
     }
     
     private func fetchFromCNBC(id: String, name: String, region: String, symbols: [String]) async -> MarketIndexQuote? {
@@ -441,7 +488,6 @@ final class MarketOverviewIndexService: ObservableObject {
         guard dataLines.count >= 2 else { return nil }
         let lastCols = dataLines[dataLines.count - 1].components(separatedBy: ",")
         let prevCols = dataLines[dataLines.count - 2].components(separatedBy: ",")
-        
         if lastCols.count >= 5, prevCols.count >= 5,
            let lastBarClose = Double(lastCols[4]),
            let prevBarClose = Double(prevCols[4]),
@@ -453,7 +499,6 @@ final class MarketOverviewIndexService: ObservableObject {
         }
         return nil
     }
-    
     private func parseDouble(_ raw: Any?) -> Double {
         if let d = raw as? Double { return d }
         if let i = raw as? Int { return Double(i) }

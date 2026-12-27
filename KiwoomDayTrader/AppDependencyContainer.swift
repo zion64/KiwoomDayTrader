@@ -7,6 +7,7 @@
 // 3. 2026-12-26 21:58, KiwoomOrderClient의 REST API 호출 URL 로깅 콜백을 AutoTradingCoordinator 시스템 로그에 연결
 // 4. 2026-12-26 23:05, 분봉차트를 제외한 모든 키움 REST API 클라이언트(토큰·계좌·주문·종목조회·전종목목록)의 URL 로깅 콜백 연결
 // 5. 2026-12-27 00:02, 시뮬레이션 모드 중에도 API 키가 유효하면 DB 갱신(ka10099) 및 종목조회(ka10001) REST 호출·URL 로깅 허용 및 약한 참조 적용
+// 6. 2026-12-27 10:20, MarketOverviewIndexService에 공유 KiwoomAuthManager·ApiRateLimiter(.backgroundQuery)·URL 로깅 연결 메서드 추가
 // ============================================================================
 
 import Foundation
@@ -20,6 +21,7 @@ final class AppDependencyContainer: ObservableObject {
     @Published private(set) var simulationInitialDeposit: Int = 50_000_000
     @Published private(set) var stateActor: TradingStateActor
     @Published private(set) var authManager: AuthManagingProtocol
+    @Published private(set) var rateLimiter: RateLimitingProtocol
     @Published private(set) var marketStream: MarketStreamProtocol
     @Published private(set) var orderExecutor: OrderExecutingProtocol
     @Published private(set) var accountClient: AccountQueryingProtocol
@@ -55,6 +57,7 @@ final class AppDependencyContainer: ObservableObject {
         )
         self.stateActor = built.stateActor
         self.authManager = built.authManager
+        self.rateLimiter = built.rateLimiter
         self.marketStream = built.marketStream
         self.orderExecutor = built.orderExecutor
         self.accountClient = built.accountClient
@@ -63,6 +66,21 @@ final class AppDependencyContainer: ObservableObject {
         self.scheduler = built.scheduler
         self.coordinator = built.coordinator
         self.activeSimulationEnvironment = built.simulationEnvironment
+    }
+    
+    /// 시황 지수 서비스(MarketOverviewIndexService)에 현재 파이프라인의 공유 토큰·유량제한·URL 로깅 콜백을 바인딩하는 메서드
+    func bindMarketIndexService(_ indexService: MarketOverviewIndexService) {
+        let activeCoordinator = self.coordinator
+        indexService.bindCredentialsProvider { [weak self] in
+            self?.currentCredentials ?? .empty
+        }
+        indexService.bindSharedKiwoomPipeline(
+            authManager: self.authManager,
+            rateLimiter: self.rateLimiter,
+            logCallback: { [weak activeCoordinator] symbol, message, isError in
+                activeCoordinator?.recordApiCallLog(symbol: symbol, message: message, isError: isError)
+            }
+        )
     }
     
     /// 휴장일 백테스트/리플레이용 가상 시뮬레이션 모드를 켜거나 끄고 즉시 가상 잔고(예수금의 20% 한도)를 세팅하는 메서드
@@ -118,6 +136,7 @@ final class AppDependencyContainer: ObservableObject {
         )
         self.stateActor = built.stateActor
         self.authManager = built.authManager
+        self.rateLimiter = built.rateLimiter
         self.marketStream = built.marketStream
         self.orderExecutor = built.orderExecutor
         self.accountClient = built.accountClient
@@ -137,6 +156,7 @@ final class AppDependencyContainer: ObservableObject {
     ) -> (
         stateActor: TradingStateActor,
         authManager: AuthManagingProtocol,
+        rateLimiter: RateLimitingProtocol,
         marketStream: MarketStreamProtocol,
         orderExecutor: OrderExecutingProtocol,
         accountClient: AccountQueryingProtocol,
@@ -301,6 +321,7 @@ final class AppDependencyContainer: ObservableObject {
         return (
             sharedStateActor,
             kiwoomAuth,
+            rateLimiter,
             resolvedStream,
             resolvedOrderExecutor,
             resolvedAccountClient,

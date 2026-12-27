@@ -4,6 +4,7 @@
 // 변경이력:
 // 1. 2026-12-26 15:52, MarketOverviewIndexService를 상위 공유 상태로 통합하여 상단 헤더와 종합시황정보 탭 동기화
 // 2. 2026-12-26 18:55, AutoTradingCoordinator에 indexService를 바인딩해 코스피·코스닥 급락 경계 시 신규 매수 자동 방어 연동
+// 3. 2026-12-27 10:20, container.bindMarketIndexService(indexService) 연동을 통해 국내 지수 조회에 공유 토큰·유량제한·URL 로깅 적용
 // ============================================================================
 
 import SwiftUI
@@ -103,9 +104,7 @@ struct TradingDashboardView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
-            indexService.bindCredentialsProvider { [weak container] in
-                container?.currentCredentials ?? .empty
-            }
+            container.bindMarketIndexService(indexService)
             container.coordinator.bindIndexService(indexService)
             indexService.startAutoRefresh()
         }
@@ -116,12 +115,14 @@ struct TradingDashboardView: View {
             }
         }
         .task {
+            container.bindMarketIndexService(indexService)
             container.coordinator.bindIndexService(indexService)
             if container.currentCredentials.isValid || container.isSimulationMode {
                 await container.coordinator.startMarketStreaming(watchlist: viewModel.watchlist)
             }
         }
         .onChange(of: container.currentCredentials) { _, newCreds in
+            container.bindMarketIndexService(indexService)
             if newCreds.isValid && !container.isSimulationMode {
                 Task {
                     await container.coordinator.startMarketStreaming(watchlist: viewModel.watchlist)
@@ -129,6 +130,7 @@ struct TradingDashboardView: View {
             }
         }
         .onChange(of: container.isSimulationMode) { _, _ in
+            container.bindMarketIndexService(indexService)
             container.coordinator.bindIndexService(indexService)
         }
         .sheet(isPresented: $showApiSettingsSheet) {
@@ -137,6 +139,7 @@ struct TradingDashboardView: View {
         .sheet(isPresented: $showSystemSettingsSheet) {
             SystemSettingsSheetView(container: container, viewModel: viewModel) {
                 activeExchangeTag = SystemSettingsStore.current.exchangeOption.rawValue
+                container.bindMarketIndexService(indexService)
                 if container.currentCredentials.isValid && !container.isSimulationMode {
                     Task {
                         await container.coordinator.refreshAccountSummary()
