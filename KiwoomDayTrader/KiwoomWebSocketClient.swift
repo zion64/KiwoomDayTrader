@@ -1,14 +1,15 @@
 // ============================================================================
 // 파일명: KiwoomWebSocketClient.swift
-// 설명: 키움 실시간 WebSocket(0B 체결 · 0D 10호가 · 00 주문체결통보 · 04 잔고통보) 수신 및 파싱 클라이언트 모듈
+// 설명: 키움 실시간 WebSocket(0B 체결 · 0D 10호가 · 00 주문체결 · 04 잔고 · 0J 업종지수) 수신 및 파싱 클라이언트 모듈
 // 변경이력:
 // 1. 2026-12-26 01:36, 키움 실시간 WebSocket(0B 체결 · 0D 10단계 호가잔량) 스트림 수신 및 10호가 파싱 구현
 // 2. 2026-12-27 09:58, 실시간 주문체결(00) 및 잔고(04) 통보 구독·파싱 및 executionNoticeStream() 추가
+// 3. 2026-12-27 10:52, 코스피(001)·코스닥(101)·코스피200(201) 실시간 업종지수(0J) 구독·파싱 및 sectorIndexStream() 추가
 // ============================================================================
 
 import Foundation
 
-/// 키움 REST WebSocket 실시간 시세·10호가·주문체결통보 수신 클라이언트 액터
+/// 키움 REST WebSocket 실시간 시세·10호가·주문체결통보·업종지수 수신 클라이언트 액터
 actor KiwoomWebSocketClient: MarketStreamProtocol {
     private let isMockTrading: Bool
     private let authManager: AuthManagingProtocol
@@ -16,6 +17,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
     private var receiveLoopTask: Task<Void, Never>?
     private var continuation: AsyncStream<MarketTickSnapshot>.Continuation?
     private var noticeContinuation: AsyncStream<OrderExecutionNotice>.Continuation?
+    private var sectorContinuation: AsyncStream<SectorIndexTick>.Continuation?
     private var isConnected: Bool = false
     
     private var lastPriceMap: [String: Int] = [:]
@@ -36,6 +38,14 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         noticeContinuation?.finish()
         let (stream, cont) = AsyncStream<OrderExecutionNotice>.makeStream()
         self.noticeContinuation = cont
+        return stream
+    }
+    
+    /// 실시간 업종지수(0J: 코스피 001 · 코스닥 101 · 코스피200 201) 스트림을 반환하는 메서드
+    func sectorIndexStream() async -> AsyncStream<SectorIndexTick> {
+        sectorContinuation?.finish()
+        let (stream, cont) = AsyncStream<SectorIndexTick>.makeStream()
+        self.sectorContinuation = cont
         return stream
     }
     
@@ -77,8 +87,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         
         return stream
     }
-    
-    /// 지정된 관심종목 바스켓의 실시간 체결(0B)·10호가(0D) 및 계좌 주문체결(00)·잔고(04) 구독을 등록하는 메서드
+    /// 관심종목 체결(0B)·10호가(0D), 업종지수(0J: 001·101·201) 및 계좌 주문체결(00)·잔고(04) 구독을 등록하는 메서드
     func subscribe(symbols: [String]) async throws {
         guard let task = webSocketTask, isConnected, !symbols.isEmpty else { return }
         
@@ -93,6 +102,10 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 [
                     "item": formattedSymbols,
                     "type": ["0B", "0D"]
+                ],
+                [
+                    "item": ["001", "101", "201"],
+                    "type": ["0J"]
                 ],
                 [
                     "item": [""],
@@ -114,7 +127,10 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         continuation = nil
         noticeContinuation?.finish()
         noticeContinuation = nil
+        sectorContinuation?.finish()
+        sectorContinuation = nil
     }
+    
     private func sendJSON(_ object: [String: Any], on task: URLSessionWebSocketTask) async throws {
         let data = try JSONSerialization.data(withJSONObject: object)
         guard let text = String(data: data, encoding: .utf8) else { return }
@@ -173,12 +189,33 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 if let tick = parseTradeTickValues(symbol: cleanSymbol, values: values) {
                     continuation?.yield(tick)
                 }
+            } else if type == "0J", !cleanSymbol.isEmpty {
+                if let sectorTick = parseSectorIndexTick(sectorCode: cleanSymbol, values: values) {
+                    sectorContinuation?.yield(sectorTick)
+                }
             } else if type == "00" || type == "04" {
                 if let notice = parseExecutionOrBalanceNotice(type: type, itemSymbol: cleanSymbol, values: values) {
                     noticeContinuation?.yield(notice)
                 }
             }
         }
+    }
+    /// 키움 실시간 업종지수(0J) 패킷에서 현재지수(10), 전일대비(11), 등락률(12)을 파싱하는 메서드
+    private func parseSectorIndexTick(sectorCode: String, values: [String: Any]) -> SectorIndexTick? {
+        let rawPrice = parseDouble(values["10"])
+        let price = abs(rawPrice)
+        guard price > 0 else { return nil }
+        
+        let change = parseDouble(values["11"])
+        let changePercent = parseDouble(values["12"])
+        
+        return SectorIndexTick(
+            sectorCode: sectorCode,
+            price: price,
+            change: change,
+            changePercent: changePercent,
+            timestamp: Date()
+        )
     }
     
     /// 키움 실시간 주문체결(00) 및 잔고(04) 통보 패킷을 파싱하는 메서드
@@ -295,5 +332,14 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         }
         return 0
     }
+    
+    private func parseDouble(_ raw: Any?) -> Double {
+        if let doubleVal = raw as? Double { return doubleVal }
+        if let intVal = raw as? Int { return Double(intVal) }
+        if let strVal = raw as? String {
+            let cleaned = strVal.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
+            return Double(cleaned) ?? 0.0
+        }
+        return 0.0
+    }
 }
-

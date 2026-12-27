@@ -1,10 +1,11 @@
 // ============================================================================
 // 파일명: MarketOverviewIndexService.swift
-// 설명: 국내·미국 6대 핵심 지수 조회, 코스피·코스닥 5단계 시장 국면 판별, 공유 토큰·우선순위 유량제어 및 호출 URL 로깅 모듈
+// 설명: WebSocket 실시간 업종지수(0J) 우선 반영 + 휴장일/해외 지수 REST 폴링 통합 시황 및 급락 경계 판정 모듈
 // 변경이력:
 // 1. 2026-12-26 15:52, 국내·미국 6대 핵심 지수 조회 및 코스피·코스닥 5단계 시장 국면(강세 상승장~급락 경계) 실시간 판별
 // 2. 2026-12-26 18:55, 종목 소속 시장(KOSPI/KOSDAQ)의 급락 경계 국면 여부를 판정하는 isMarketCrashGuardTriggered 메서드 추가
-// 3. 2026-12-27 10:20, 공유 KiwoomAuthManager(토큰 캐싱)·ApiRateLimiter(.backgroundQuery)·API 호출 URL 로깅 연동으로 토큰 중복 발급 제거
+// 3. 2026-12-27 10:20, 공유 KiwoomAuthManager(토큰 캐싱)·ApiRateLimiter(.backgroundQuery)·API 호출 URL 로깅 연동
+// 4. 2026-12-27 10:52, 키움 WebSocket 실시간 업종지수(0J: 코스피 001 · 코스닥 101 · 코스피200 201) 즉시 수신 메서드(applyRealtimeSectorTick) 추가
 // ============================================================================
 
 import Foundation
@@ -72,6 +73,7 @@ final class MarketOverviewIndexService: ObservableObject {
     @Published private(set) var indices: [MarketIndexQuote] = []
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var isLoading: Bool = false
+    @Published private(set) var isRealtimeWebSocketActive: Bool = false
     
     private var pollingTask: Task<Void, Never>?
     private var credentialsProvider: (@MainActor () -> ApiCredentials)?
@@ -79,6 +81,7 @@ final class MarketOverviewIndexService: ObservableObject {
     private var sharedRateLimiter: RateLimitingProtocol?
     private var apiLogCallback: ApiLogCallback?
     private var previousPriceMap: [String: Double] = [:]
+    private var lastWebSocketSectorTickTime: [String: Date] = [:]
     
     init() {
         self.indices = [
@@ -90,6 +93,36 @@ final class MarketOverviewIndexService: ObservableObject {
             MarketIndexQuote(id: "SOX", name: "필라델피아 반도체", regionLabel: "US Semi", price: 0, change: 0, changePercent: 0, isMarketClosed: true)
         ]
     }
+    /// WebSocket 실시간 업종지수(0J: 001 코스피 · 101 코스닥 · 201 코스피200) 수신 시 REST 호출 없이 즉시 지수를 갱신하는 메서드
+    func applyRealtimeSectorTick(_ tick: SectorIndexTick) {
+        let targetId: String
+        switch tick.sectorCode {
+        case "001": targetId = "KOSPI"
+        case "101": targetId = "KOSDAQ"
+        case "201": targetId = "KPI200"
+        default: return
+        }
+        
+        guard let idx = indices.firstIndex(where: { $0.id == targetId }), tick.price > 0 else { return }
+        let existing = indices[idx]
+        if existing.price > 0 {
+            previousPriceMap[targetId] = existing.price
+        }
+        
+        indices[idx] = MarketIndexQuote(
+            id: existing.id,
+            name: existing.name,
+            regionLabel: "KRX·실시간",
+            price: tick.price,
+            change: tick.change,
+            changePercent: tick.changePercent,
+            isMarketClosed: false
+        )
+        lastWebSocketSectorTickTime[targetId] = tick.timestamp
+        self.lastUpdated = tick.timestamp
+        self.isRealtimeWebSocketActive = true
+    }
+    
     /// 코스피("KOSPI") 또는 코스닥("KOSDAQ")의 현재 시장 국면과 등락률을 종합 판별해 반환하는 메서드
     func evaluateMarketRegime(marketId: String, basketAverageSentiment: Int? = nil) -> (phase: MarketRegimePhase, changePercent: Double, isReady: Bool) {
         guard let quote = indices.first(where: { $0.id == marketId }), quote.price > 0 else {
@@ -171,16 +204,12 @@ final class MarketOverviewIndexService: ObservableObject {
         pollingTask?.cancel()
         pollingTask = nil
     }
-    
     func refreshAllIndices() async {
         guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
         
-        for existing in indices where existing.price > 0 {
-            previousPriceMap[existing.id] = existing.price
-        }
-        
+        let now = Date()
         let domesticDefs: [(id: String, name: String, sectorCode: String, cnbcSym: String)] = [
             ("KOSPI", "코스피 (KOSPI)", "001", ".KS11"),
             ("KOSDAQ", "코스닥 (KOSDAQ)", "101", ".KQ11"),
@@ -197,6 +226,18 @@ final class MarketOverviewIndexService: ObservableObject {
         var nextList: [MarketIndexQuote] = []
         
         for item in domesticDefs {
+            if let lastWsTime = lastWebSocketSectorTickTime[item.id],
+               now.timeIntervalSince(lastWsTime) < 15.0,
+               let current = indices.first(where: { $0.id == item.id }),
+               current.price > 0 {
+                nextList.append(current)
+                continue
+            }
+            
+            if let prev = indices.first(where: { $0.id == item.id }), prev.price > 0 {
+                previousPriceMap[item.id] = prev.price
+            }
+            
             if let kiwoomQuote = await fetchDomesticIndexFromKiwoom(
                 id: item.id,
                 name: item.name,
@@ -217,6 +258,9 @@ final class MarketOverviewIndexService: ObservableObject {
         }
         
         for item in usDefs {
+            if let prev = indices.first(where: { $0.id == item.id }), prev.price > 0 {
+                previousPriceMap[item.id] = prev.price
+            }
             if let cnbcQuote = await fetchFromCNBC(
                 id: item.id,
                 name: item.name,
@@ -241,6 +285,7 @@ final class MarketOverviewIndexService: ObservableObject {
             self.lastUpdated = Date()
         }
     }
+    
     private func fetchDomesticIndexFromKiwoom(
         id: String,
         name: String,
@@ -336,7 +381,6 @@ final class MarketOverviewIndexService: ObservableObject {
             isMarketClosed: false
         )
     }
-    
     private func emitApiLogIfEnabled(symbol: String, message: String, isError: Bool) {
         guard SystemSettingsStore.current.enableApiCallLogging else { return }
         apiLogCallback?(symbol, message, isError)
@@ -488,6 +532,7 @@ final class MarketOverviewIndexService: ObservableObject {
         guard dataLines.count >= 2 else { return nil }
         let lastCols = dataLines[dataLines.count - 1].components(separatedBy: ",")
         let prevCols = dataLines[dataLines.count - 2].components(separatedBy: ",")
+        
         if lastCols.count >= 5, prevCols.count >= 5,
            let lastBarClose = Double(lastCols[4]),
            let prevBarClose = Double(prevCols[4]),
@@ -499,6 +544,7 @@ final class MarketOverviewIndexService: ObservableObject {
         }
         return nil
     }
+    
     private func parseDouble(_ raw: Any?) -> Double {
         if let d = raw as? Double { return d }
         if let i = raw as? Int { return Double(i) }

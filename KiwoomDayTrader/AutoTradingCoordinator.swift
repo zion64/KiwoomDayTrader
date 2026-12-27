@@ -1,6 +1,6 @@
 // ============================================================================
 // 파일명: AutoTradingCoordinator.swift
-// 설명: 실시간 시세·주문체결통보(00/04) 스트림, 자동매매 조율, 위험·스팩 차단, 급락장 방어, 수동 매수·매도 및 API URL 로깅 모듈
+// 설명: 실시간 시세·주문체결(00/04)·업종지수(0J) 스트림, 자동매매 조율, 위험·스팩 차단, 급락장 방어, 수동 매수·매도 및 API URL 로깅 모듈
 // 변경이력:
 // 1. 2026-12-26 12:43, 모든 원화 금액 로그 및 알림을 천 단위 콤마 형식으로 표준화
 // 2. 2026-12-26 18:45, 관리·거래정지·투자주의/경고/위험·환기·스팩(SPAC) 종목 신규 매수 원천 차단 가드 추가
@@ -9,6 +9,7 @@
 // 5. 2026-12-26 21:58, 키움 REST API 호출 URL 및 요청·응답 내역을 실시간 시스템 로그에 기록하는 recordApiCallLog 추가
 // 6. 2026-12-27 00:40, NXT 지원 여부 검증, 거래소 설정 및 API 호출 로깅 필터링을 상위 조율자로 통합
 // 7. 2026-12-27 09:58, WebSocket 주문체결(00)·잔고(04) 실시간 통보 연동으로 주문 직후 중복 잔고조회 REST API 호출 제거
+// 8. 2026-12-27 10:52, WebSocket 실시간 업종지수(0J) 스트림 구독 및 indexService.applyRealtimeSectorTick 즉시 전달 연결
 // ============================================================================
 
 import Foundation
@@ -49,6 +50,7 @@ final class AutoTradingCoordinator: ObservableObject {
     private weak var indexService: MarketOverviewIndexService?
     private var streamTask: Task<Void, Never>?
     private var noticeTask: Task<Void, Never>?
+    private var sectorTask: Task<Void, Never>?
     private var hasReceivedLiveExecutionNotice: Bool = false
     private var maxBudgetPerSymbol: Int
     private var loggedRestrictedSymbols: Set<String> = []
@@ -189,9 +191,10 @@ final class AutoTradingCoordinator: ObservableObject {
         await strategyEngine.updateWatchlist(combinedSymbols)
         await warmupHistoricalCandles(for: combinedSymbols)
         
-        appendLog(level: .info, message: "실시간 시세 및 주문체결통보(00/04) 수신 시작 (\(combinedSymbols.count)개 종목)")
+        appendLog(level: .info, message: "실시간 시세·업종지수(0J)·체결통보(00/04) 수신 시작 (\(combinedSymbols.count)개 종목)")
         
         let noticeStream = await marketStream.executionNoticeStream()
+        let sectorStream = await marketStream.sectorIndexStream()
         let tickStream = await marketStream.connectAndStream()
         do {
             try await marketStream.subscribe(symbols: combinedSymbols)
@@ -203,6 +206,13 @@ final class AutoTradingCoordinator: ObservableObject {
             for await notice in noticeStream {
                 guard let self = self, !Task.isCancelled else { break }
                 await self.handleExecutionNotice(notice)
+            }
+        }
+        
+        sectorTask = Task { [weak self] in
+            for await sectorTick in sectorStream {
+                guard let self = self, !Task.isCancelled else { break }
+                self.indexService?.applyRealtimeSectorTick(sectorTick)
             }
         }
         
@@ -223,6 +233,8 @@ final class AutoTradingCoordinator: ObservableObject {
         streamTask = nil
         noticeTask?.cancel()
         noticeTask = nil
+        sectorTask?.cancel()
+        sectorTask = nil
         hasReceivedLiveExecutionNotice = false
         await marketStream.disconnect()
         appendLog(level: .info, message: "실시간 시세 수신 종료 완료")
@@ -337,8 +349,8 @@ final class AutoTradingCoordinator: ObservableObject {
             if exactQty > 0 {
                 let existing = updatedHoldings.first { $0.symbol == notice.symbol }
                 let resolvedAvg = (notice.averageBuyPrice ?? 0) > 0
-                    ? notice.averageBuyPrice!
-                    : (existing?.averageBuyPrice ?? (notice.filledPrice > 0 ? notice.filledPrice : currentPrice))
+                ? notice.averageBuyPrice!
+                : (existing?.averageBuyPrice ?? (notice.filledPrice > 0 ? notice.filledPrice : currentPrice))
                 let resolvedCur = currentPrice > 0 ? currentPrice : resolvedAvg
                 let pos = HoldingPosition(
                     symbol: notice.symbol,

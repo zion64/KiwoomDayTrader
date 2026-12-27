@@ -1,9 +1,10 @@
 // ============================================================================
 // 파일명: SimulatedWebSocketClient.swift
-// 설명: 실시간 시세 수신 중 바스켓에 새로 추가된 종목도 즉시 준비하여 틱·10호가 및 체결 통보 스트림을 제공하는 모듈
+// 설명: 실시간 시세 수신 중 바스켓에 새로 추가된 종목도 즉시 준비하여 틱·10호가·체결통보·업종지수 스트림을 제공하는 모듈
 // 변경이력:
 // 1. 2026-12-26 17:45, 바스켓 동적 추가 대응 및 가상 틱·10호가 스트림 구현
 // 2. 2026-12-27 09:58, MarketStreamProtocol의 executionNoticeStream() 규약 준수 구현 추가
+// 3. 2026-12-27 10:52, MarketStreamProtocol의 sectorIndexStream() 규약 준수 구현 추가
 // ============================================================================
 
 import Foundation
@@ -14,6 +15,7 @@ actor SimulatedWebSocketClient: MarketStreamProtocol {
     private let tickIntervalNanoseconds: UInt64
     private var streamContinuation: AsyncStream<MarketTickSnapshot>.Continuation?
     private var noticeContinuation: AsyncStream<OrderExecutionNotice>.Continuation?
+    private var sectorContinuation: AsyncStream<SectorIndexTick>.Continuation?
     private var generatorTask: Task<Void, Never>?
     private var subscribedSymbols: [String] = []
     private var isStreaming: Bool = false
@@ -31,6 +33,14 @@ actor SimulatedWebSocketClient: MarketStreamProtocol {
         noticeContinuation?.finish()
         let (stream, cont) = AsyncStream<OrderExecutionNotice>.makeStream()
         self.noticeContinuation = cont
+        return stream
+    }
+    
+    /// 시뮬레이션 환경용 업종지수 스트림을 반환하는 메서드
+    func sectorIndexStream() async -> AsyncStream<SectorIndexTick> {
+        sectorContinuation?.finish()
+        let (stream, cont) = AsyncStream<SectorIndexTick>.makeStream()
+        self.sectorContinuation = cont
         return stream
     }
     
@@ -67,6 +77,8 @@ actor SimulatedWebSocketClient: MarketStreamProtocol {
         streamContinuation = nil
         noticeContinuation?.finish()
         noticeContinuation = nil
+        sectorContinuation?.finish()
+        sectorContinuation = nil
     }
     
     /// 최신 바스켓 종목 스냅샷을 매 주기마다 읽어 가상 틱을 생성·방출하는 내부 루프 메서드
@@ -82,4 +94,3 @@ actor SimulatedWebSocketClient: MarketStreamProtocol {
         }
     }
 }
-
