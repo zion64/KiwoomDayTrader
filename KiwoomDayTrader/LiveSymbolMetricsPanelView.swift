@@ -1,9 +1,10 @@
 // ============================================================================
 // 파일명: LiveSymbolMetricsPanelView.swift
-// 설명: 바스켓 종목별 실시간 지표·10호가 호가창 및 10호가 클릭 연동 원클릭 수동 매수·매도 패널 모듈
+// 설명: 바스켓 종목별 실시간 지표·10호가 호가창, 10호가 클릭 수동매매 및 로컬 DB 기준가 0초 즉시 카드 렌더링 모듈
 // 변경이력:
 // 1. 2026-12-26 15:12, 현재 보유 중인 종목의 카드 테두리를 굵은 강조 테두리(2.8pt)와 보유 수량 배지로 구별
 // 2. 2026-12-26 19:42, 10호가 클릭 가격 연동 및 지정가·시장가 수동 매수·매도 원클릭 주문 패널(SymbolManualOrderBar) 추가
+// 3. 2026-12-27 10:32, 서버 시세 수신 전에도 로컬 DB 전일종가·보유단가 기반 초기 스냅샷을 0초 만에 동시 렌더링해 순차 출렁임 제거
 // ============================================================================
 
 import SwiftUI
@@ -67,13 +68,12 @@ struct LiveSymbolMetricsPanelView: View {
                 .foregroundColor(.accentColor)
         }
     }
-    
     private func symbolMetricCard(symbol: String) -> some View {
-        let metrics = coordinator.liveMetricsMap[symbol]
+        let holding = coordinator.accountSummary.holdings.first { $0.symbol == symbol && $0.quantity > 0 }
+        let basePrice = resolveBasePrice(for: symbol)
+        let metrics = resolveEffectiveMetrics(for: symbol, basePrice: basePrice, holding: holding)
         let stockName = nameResolver.displayName(for: symbol)
         let isMuted = coordinator.mutedSymbols.contains(symbol)
-        let basePrice = resolveBasePrice(for: symbol)
-        let holding = coordinator.accountSummary.holdings.first { $0.symbol == symbol && $0.quantity > 0 }
         let isHeld = holding != nil
         
         let borderColor: Color = isHeld
@@ -133,6 +133,40 @@ struct LiveSymbolMetricsPanelView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 8)
                 .stroke(borderColor, lineWidth: borderWidth)
+        )
+    }
+    
+    /// 실시간 지표 수신 전에도 로컬 DB 전일종가 또는 보유종목 단가로 즉시 초기 카드 스냅샷을 구성하는 헬퍼 메서드
+    private func resolveEffectiveMetrics(
+        for symbol: String,
+        basePrice: Int,
+        holding: HoldingPosition?
+    ) -> SymbolLiveMetrics? {
+        if let live = coordinator.liveMetricsMap[symbol] {
+            return live
+        }
+        let fallbackPrice = holding?.currentPrice ?? basePrice
+        guard fallbackPrice > 0 else { return nil }
+        return SymbolLiveMetrics(
+            symbol: symbol,
+            lastUpdated: Date(),
+            currentPrice: fallbackPrice,
+            vwapPrice: fallbackPrice,
+            vwapDeviationPercent: 0.0,
+            angleMA3: 0.0,
+            angleMA5: 0.0,
+            angleMA20: 0.0,
+            bidAskRatio: 0.0,
+            buyPressure: 0.0,
+            defenseRatio: 1.0,
+            cancellationRate: 0.0,
+            sentimentScore: 50,
+            sentimentRegime: .neutral,
+            totalAskVolume: 0,
+            totalBidVolume: 0,
+            askLevels: [],
+            bidLevels: [],
+            recentTrades: []
         )
     }
     private func cardTitleRow(symbol: String, stockName: String, isMuted: Bool, heldQuantity: Int?) -> some View {
@@ -356,7 +390,6 @@ struct LiveSymbolMetricsPanelView: View {
         return formatter.string(from: NSNumber(value: amount)) ?? "\(amount)"
     }
 }
-
 /// 개별 종목 카드 하단 수동 매수·매도(지정가/시장가 전환, 호가 클릭 가격 연동, 빠른 수량 비율 계산) 패널 뷰
 private struct SymbolManualOrderBar: View {
     let symbol: String
@@ -503,6 +536,7 @@ private struct SymbolManualOrderBar: View {
                 .tint(.red)
                 .controlSize(.small)
                 .disabled(isSubmitting || resolvedQuantity <= 0 || resolvedOrderPrice <= 0)
+                
                 Button {
                     submitManualOrder(side: .sell)
                 } label: {
@@ -530,12 +564,14 @@ private struct SymbolManualOrderBar: View {
             }
         }
     }
+    
     private func quickPresetButton(title: String, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
             .scaledFont(size: 9.5, weight: .medium, scale: fontScale)
             .buttonStyle(.bordered)
             .controlSize(.mini)
     }
+    
     private func applyBuyRatioQuantity(_ ratio: Double) {
         let unitPrice = max(1, resolvedOrderPrice)
         let deposit = coordinator.accountSummary.depositAmount
@@ -545,6 +581,7 @@ private struct SymbolManualOrderBar: View {
         let qty = max(1, targetAmount / unitPrice)
         quantityText = CurrencyFormatter.formatDecimal(qty)
     }
+    
     private func submitManualOrder(side: OrderRequest.Side) {
         let qty = resolvedQuantity
         let price = resolvedOrderPrice
