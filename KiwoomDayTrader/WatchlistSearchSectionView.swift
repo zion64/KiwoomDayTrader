@@ -1,7 +1,11 @@
+// [블럭 1/2]
 // ============================================================================
 // 파일명: WatchlistSearchSectionView.swift
-// 생성일시: 2026-12-26 01:12:00
-// 설명: 종목 검색 결과 및 감시 바스켓에 코스피·코스닥 시가총액 순위, NXT 지원/미지원 배지 및 위험종목 경고를 표시하는 뷰 모듈
+// 설명: 종목 검색 결과 및 감시 바스켓(정확히 5개 높이 제한 후 세로 스크롤)에 시가총액 순위·NXT 배지·위험경고를 표시하는 모듈
+// 변경이력:
+// 1. 2026-12-26 01:12, 종목 검색 결과 및 감시 바스켓에 코스피·코스닥 시가총액 순위, NXT 지원/미지원 배지 및 위험종목 경고 표시 구현
+// 2. 2026-12-27 16:18, 감시 종목 바스켓 목록을 최대 5개 높이로 제한하고 5개 초과 시 내부 세로 스크롤 지원 추가
+// 3. 2026-12-27 16:38, 각 행의 높이를 42pt로 고정해 6번째 항목이 걸쳐 보이지 않고 정확히 5개까지만 노출되도록 높이 정밀 조정
 // ============================================================================
 
 import SwiftUI
@@ -25,6 +29,11 @@ struct WatchlistSearchSectionView: View {
                 Text("감시 종목 바스켓")
                     .scaledFont(size: 13, weight: .bold, scale: fontScale)
                     .lineLimit(1)
+                
+                Text("(\(viewModel.watchlist.count))")
+                    .scaledFont(size: 11.5, weight: .bold, design: .monospaced, scale: fontScale)
+                    .foregroundColor(.accentColor)
+                    .fixedSize()
                 
                 Spacer(minLength: 4)
                 
@@ -157,19 +166,46 @@ struct WatchlistSearchSectionView: View {
                 .background(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.3)))
             }
             
-            VStack(spacing: 6) {
+            watchlistItemsContainer
+        }
+    }
+    // [블럭 2/2]
+        /// 감시 종목 바스켓 목록 컨테이너 (정확히 5개 행 높이만 노출하고 5개 초과 시 세로 스크롤 제공)
+        @ViewBuilder
+        private var watchlistItemsContainer: some View {
+            let maxVisibleItems = 5
+            let fixedRowHeight: CGFloat = 42 * fontScale
+            let rowSpacing: CGFloat = 6
+            let exactViewportHeight: CGFloat = (fixedRowHeight * CGFloat(maxVisibleItems)) + (rowSpacing * CGFloat(maxVisibleItems - 1))
+            
+            if viewModel.watchlist.count > maxVisibleItems {
+                ScrollView(.vertical, showsIndicators: true) {
+                    watchlistRowsStack(rowHeight: fixedRowHeight, spacing: rowSpacing)
+                        .padding(.trailing, 4)
+                }
+                .frame(height: exactViewportHeight)
+            } else {
+                watchlistRowsStack(rowHeight: fixedRowHeight, spacing: rowSpacing)
+            }
+        }
+        
+        private func watchlistRowsStack(rowHeight: CGFloat, spacing: CGFloat) -> some View {
+            let isNXTMode = SystemSettingsStore.current.exchangeOption == .nxt
+            
+            return LazyVStack(spacing: spacing) {
                 ForEach(viewModel.watchlist, id: \.self) { symbol in
                     let meta = nameResolver.metadata(for: symbol)
-                    let isNXTMode = SystemSettingsStore.current.exchangeOption == .nxt
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 4) {
                                 Text(nameResolver.displayName(for: symbol))
                                     .scaledFont(size: 13, weight: .semibold, scale: fontScale)
+                                    .lineLimit(1)
                                 if let m = meta, m.marketCapRank > 0 {
                                     Text("\(m.marketType) \(m.marketCapRank)위")
                                         .scaledFont(size: 10, design: .monospaced, scale: fontScale)
                                         .foregroundColor(.secondary)
+                                        .lineLimit(1)
                                 }
                                 if let m = meta, !m.nxtEnable.isEmpty {
                                     if m.nxtEnable.uppercased() == "Y" {
@@ -210,11 +246,10 @@ struct WatchlistSearchSectionView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    .padding(.vertical, 5)
                     .padding(.horizontal, 10)
+                    .frame(height: rowHeight)
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
                 }
             }
         }
     }
-}
