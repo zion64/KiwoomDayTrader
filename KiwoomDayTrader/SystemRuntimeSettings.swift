@@ -1,9 +1,12 @@
 // ============================================================================
 // 파일명: SystemRuntimeSettings.swift
-// 설명: 대상 거래소(KRX/NXT/SOR), NXT 프리마켓, 공식 API 엔드포인트, API 호출기록 로깅 스위치 및 장 운영 시각 설정 모듈
+// 설명: 대상 거래소, NXT 프리마켓, 키움 및 한국천문연구원(KASI) 특일 정보 API 엔드포인트·Keychain 인증키·조회 연도(solYear) 설정 모듈
 // 변경이력:
 // 1. 2026-12-26 00:48, 대상 거래소(KRX/NXT/SOR), NXT 프리마켓(08:00~08:50) 허용 옵션 및 공식 API 엔드포인트 설정
 // 2. 2026-12-26 21:58, 시스템 설정 내 API 호출기록 로깅 토글(enableApiCallLogging) 옵션 추가
+// 3. 2026-12-27 12:25, 한국천문연구원 특일 정보 OpenAPI 엔드포인트 URL 및 인증키 설정 필드 추가
+// 4. 2026-12-27 12:52, 천문연구원 인증키를 macOS Keychain(KeychainCredentialStore)과 자동 동기화해 재빌드 후에도 영구 보존
+// 5. 2026-12-27 13:10, 천문연구원 특일 API 요청변수 solYear(kasiHolidayTargetYear, 디폴트 현재 연도) 설정 필드 추가
 // ============================================================================
 
 import Foundation
@@ -28,6 +31,11 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
     var chartEndpoint: String
     var stockInfoEndpoint: String
     var enableApiCallLogging: Bool
+    
+    // 2-1. 한국천문연구원(KASI) 특일 정보 OpenAPI 엔드포인트, 인증키 및 조회 연도(solYear)
+    var kasiHolidayEndpointURL: String
+    var kasiHolidayApiKey: String
+    var kasiHolidayTargetYear: Int
     
     // 3. 거래비용 및 주문 안전 마진
     var roundTripCostPercent: Double
@@ -55,6 +63,9 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         chartEndpoint: String,
         stockInfoEndpoint: String,
         enableApiCallLogging: Bool = true,
+        kasiHolidayEndpointURL: String = Self.defaultKasiEndpointURL,
+        kasiHolidayApiKey: String = "",
+        kasiHolidayTargetYear: Int = Self.currentKSTYear(),
         roundTripCostPercent: Double,
         buySafetyMarginPercent: Double,
         marketOpenHour: Int,
@@ -77,6 +88,9 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         self.chartEndpoint = chartEndpoint
         self.stockInfoEndpoint = stockInfoEndpoint
         self.enableApiCallLogging = enableApiCallLogging
+        self.kasiHolidayEndpointURL = kasiHolidayEndpointURL
+        self.kasiHolidayApiKey = kasiHolidayApiKey
+        self.kasiHolidayTargetYear = kasiHolidayTargetYear
         self.roundTripCostPercent = roundTripCostPercent
         self.buySafetyMarginPercent = buySafetyMarginPercent
         self.marketOpenHour = marketOpenHour
@@ -86,6 +100,16 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         self.marketCloseHour = marketCloseHour
         self.marketCloseMinute = marketCloseMinute
     }
+    static func currentKSTYear() -> Int {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Seoul")!
+        return cal.component(.year, from: Date())
+    }
+    
+    static let defaultKasiEndpointURL: String = {
+        let host = "apis" + ".data.go.kr"
+        return "https://" + host + "/B090041/openapi/service/SpcdeInfoService/getRestDeInfo"
+    }()
     
     /// 구버전 JSON 백업 파일에서 신규 필드가 누락된 경우에도 안전하게 디코딩하는 생성자
     init(from decoder: Decoder) throws {
@@ -103,6 +127,9 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         chartEndpoint = try container.decode(String.self, forKey: .chartEndpoint)
         stockInfoEndpoint = try container.decode(String.self, forKey: .stockInfoEndpoint)
         enableApiCallLogging = try container.decodeIfPresent(Bool.self, forKey: .enableApiCallLogging) ?? true
+        kasiHolidayEndpointURL = try container.decodeIfPresent(String.self, forKey: .kasiHolidayEndpointURL) ?? Self.defaultKasiEndpointURL
+        kasiHolidayApiKey = try container.decodeIfPresent(String.self, forKey: .kasiHolidayApiKey) ?? ""
+        kasiHolidayTargetYear = try container.decodeIfPresent(Int.self, forKey: .kasiHolidayTargetYear) ?? Self.currentKSTYear()
         roundTripCostPercent = try container.decode(Double.self, forKey: .roundTripCostPercent)
         buySafetyMarginPercent = try container.decode(Double.self, forKey: .buySafetyMarginPercent)
         marketOpenHour = try container.decode(Int.self, forKey: .marketOpenHour)
@@ -130,6 +157,9 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
             chartEndpoint: "/api/dostk/chart",
             stockInfoEndpoint: "/api/dostk/stkinfo",
             enableApiCallLogging: true,
+            kasiHolidayEndpointURL: defaultKasiEndpointURL,
+            kasiHolidayApiKey: "",
+            kasiHolidayTargetYear: currentKSTYear(),
             roundTripCostPercent: 0.20,
             buySafetyMarginPercent: 0.05,
             marketOpenHour: 9,
@@ -142,25 +172,44 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
     }()
 }
 
-/// 어느 스레드(Actor/MainActor)에서든 즉시 최신 설정을 조회하고 로컬에 저장하는 설정 저장소
+/// 어느 스레드(Actor/MainActor)에서든 즉시 최신 설정을 조회하고 Keychain 인증키와 동기화하는 설정 저장소
 nonisolated enum SystemSettingsStore {
     private static let storageKey = "com.kiwoomdaytrader.system.runtime.settings.v3"
+    private static let keychain = KeychainCredentialStore()
     
     static var current: SystemRuntimeSettings {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let decoded = try? JSONDecoder().decode(SystemRuntimeSettings.self, from: data) else {
-            return .default
+        var resolved: SystemRuntimeSettings
+        if let data = UserDefaults.standard.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode(SystemRuntimeSettings.self, from: data) {
+            resolved = decoded
+        } else {
+            resolved = .default
         }
-        return decoded
+        
+        if resolved.kasiHolidayTargetYear < 2000 || resolved.kasiHolidayTargetYear > 2100 {
+            resolved.kasiHolidayTargetYear = SystemRuntimeSettings.currentKSTYear()
+        }
+        
+        let keychainKasiKey = keychain.loadKasiHolidayApiKey()
+        if !keychainKasiKey.isEmpty {
+            resolved.kasiHolidayApiKey = keychainKasiKey
+        } else if !resolved.kasiHolidayApiKey.isEmpty {
+            keychain.saveKasiHolidayApiKey(resolved.kasiHolidayApiKey)
+        }
+        return resolved
     }
     
     static func save(_ settings: SystemRuntimeSettings) {
-        if let encoded = try? JSONEncoder().encode(settings) {
+        keychain.saveKasiHolidayApiKey(settings.kasiHolidayApiKey)
+        var sanitized = settings
+        sanitized.kasiHolidayApiKey = ""
+        if let encoded = try? JSONEncoder().encode(sanitized) {
             UserDefaults.standard.set(encoded, forKey: storageKey)
         }
     }
     
     static func resetToDefault() {
         UserDefaults.standard.removeObject(forKey: storageKey)
+        keychain.saveKasiHolidayApiKey("")
     }
 }

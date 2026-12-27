@@ -1,10 +1,13 @@
 // ============================================================================
 // 파일명: SystemSettingsSheetView.swift
-// 설명: 거래소(KRX/NXT/SOR), NXT 프리마켓 옵션, 서버 URL, API 호출기록 로깅 스위치, 휴장일 JSON 열기 및 백업·복원 설정 시트 모듈
+// 설명: 거래소(KRX/NXT/SOR), NXT 프리마켓 옵션, 서버 URL, 천문연구원 특일 API 엔드포인트·Keychain 인증키·조회 연도(solYear) 설정 시트 모듈
 // 변경이력:
 // 1. 2026-12-26 00:48, 거래소(KRX/NXT/SOR), NXT 프리마켓(08:00~08:50) 옵션, 서버 URL 및 전체 백업·복원 지원
 // 2. 2026-12-26 21:58, 'API 호출기록 로깅' 스위치 UI 추가 (조립된 전체 URL 및 요청·응답 시스템 로그 기록 제어)
-// 3. 2026-12-27 11:45, 장 운영 스케줄 섹션에 외부 휴장일 데이터(krx_holidays.json)를 Finder에서 바로 열어 편집하는 버튼 추가
+// 3. 2026-12-27 12:05, SwiftData 기반 KRXHolidayManagerSheetView 연동으로 앱 내에서 휴장일 직접 등록·수정·삭제 지원
+// 4. 2026-12-27 12:25, 한국천문연구원 특일 정보 OpenAPI 엔드포인트 URL 및 인증키 입력 UI 추가
+// 5. 2026-12-27 12:55, 천문연구원 인증키 변경 즉시 Keychain 영구 저장 연동(재빌드 및 취소 클릭 시에도 인증키 영구 보존)
+// 6. 2026-12-27 13:10, 천문연구원 특일 API 조회 대상 연도(solYear) 사용자 입력 필드 및 현재 연도 기본 세팅 추가
 // ============================================================================
 
 import SwiftUI
@@ -22,6 +25,7 @@ struct SystemSettingsSheetView: View {
     @State private var settings: SystemRuntimeSettings = SystemSettingsStore.current
     @State private var statusMessage: String?
     @State private var isErrorMessage: Bool = false
+    @State private var showHolidayManagerSheet: Bool = false
     
     init(
         container: AppDependencyContainer,
@@ -36,7 +40,7 @@ struct SystemSettingsSheetView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("시스템 환경설정 (거래소 · NXT 프리마켓 · 서버 URL · 장 운영 시각)")
+                Text("시스템 환경설정 (거래소 · NXT 프리마켓 · 서버 URL · 휴장일 API)")
                     .scaledFont(size: 16, weight: .bold, scale: fontScale)
                 Spacer()
                 Button("기본값 복원") {
@@ -98,6 +102,9 @@ struct SystemSettingsSheetView: View {
                 
                 Button("설정 저장 및 즉시 적용") {
                     SystemSettingsStore.save(settings)
+                    Task {
+                        await KRXHolidayStore.shared.syncFromKasiOpenApiIfNeeded(force: false)
+                    }
                     onSettingsSaved?()
                     dismiss()
                 }
@@ -105,7 +112,14 @@ struct SystemSettingsSheetView: View {
             }
         }
         .padding(22)
-        .frame(width: 680, height: 700)
+        .frame(width: 680, height: 760)
+        .onAppear {
+            self.settings = SystemSettingsStore.current
+        }
+        .sheet(isPresented: $showHolidayManagerSheet) {
+            KRXHolidayManagerSheetView()
+                .environment(\.appFontScale, fontScale)
+        }
     }
     private var exchangeSection: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -207,19 +221,58 @@ struct SystemSettingsSheetView: View {
     private var costAndScheduleSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("3. 거래비용(수수료·세금) 및 장 운영 스케줄")
+                Text("3. 거래비용 · 장 운영 스케줄 및 한국천문연구원(KASI) 휴장일 API")
                     .scaledFont(size: 13, weight: .bold, scale: fontScale)
                 Spacer()
                 Button {
-                    revealHolidayJsonInFinder()
+                    SystemSettingsStore.save(settings)
+                    showHolidayManagerSheet = true
                 } label: {
-                    Label("휴장일 JSON 파일 열기", systemImage: "calendar.badge.clock")
+                    Label("휴장일 관리 (SwiftData)", systemImage: "calendar.badge.plus")
                         .scaledFont(size: 11, weight: .semibold, scale: fontScale)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("외부 휴장일 데이터 파일(krx_holidays.json)을 Finder에서 열어 편집합니다.")
+                .help("SwiftData 저장소에 KRX 공휴일·임시휴장일을 직접 등록·수정·삭제하고 천문연구원 API를 동기화합니다.")
             }
+            
+            VStack(alignment: .leading, spacing: 6) {
+                labeledTextField(title: "천문연구원 특일 Endpoint", text: $settings.kasiHolidayEndpointURL)
+                labeledTextField(title: "천문연구원 인증키 (Keychain)", text: $settings.kasiHolidayApiKey)
+                    .onChange(of: settings.kasiHolidayApiKey) { _, newValue in
+                        KeychainCredentialStore().saveKasiHolidayApiKey(newValue)
+                    }
+                
+                HStack(spacing: 8) {
+                    Text("조회 대상 연도 (solYear)")
+                        .scaledFont(size: 12, scale: fontScale)
+                        .frame(width: 170, alignment: .leading)
+                    
+                    TextField("2026", value: $settings.kasiHolidayTargetYear, format: .number.grouping(.never))
+                        .scaledFont(size: 12, weight: .bold, design: .monospaced, scale: fontScale)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 90)
+                        .multilineTextAlignment(.trailing)
+                    
+                    Stepper("", value: $settings.kasiHolidayTargetYear, in: 2000...2100)
+                        .labelsHidden()
+                    
+                    Button("현재 연도") {
+                        settings.kasiHolidayTargetYear = SystemRuntimeSettings.currentKSTYear()
+                    }
+                    .scaledFont(size: 10.5, weight: .semibold, scale: fontScale)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    
+                    Spacer()
+                }
+                
+                Text("• 인증키는 macOS Keychain에 암호화 영구 보관되어 앱을 재빌드해도 초기화되지 않습니다.")
+                    .scaledFont(size: 10, scale: fontScale)
+                    .foregroundColor(.secondary)
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
             
             HStack {
                 Text("왕복 거래비용률 (수수료+세금, %):")
@@ -238,17 +291,6 @@ struct SystemSettingsSheetView: View {
         }
     }
     
-    /// krx_holidays.json 파일이 없으면 초기 템플릿을 생성한 뒤 Finder 창에서 해당 파일을 선택해 열어주는 헬퍼 메서드
-    private func revealHolidayJsonInFinder() {
-        _ = KRXMarketHolidayCalendar.holidayDescription(for: Date())
-        let fileURL = KRXMarketHolidayCalendar.externalHolidayFileURL()
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            NSWorkspace.shared.activateFileViewerSelecting([fileURL])
-        } else {
-            NSWorkspace.shared.open(fileURL.deletingLastPathComponent())
-        }
-    }
-    
     private func handleExportJSON() {
         let creds = container.currentCredentials
         let dto: ApiCredentialsBackupDTO? = creds.isValid
@@ -261,10 +303,13 @@ struct SystemSettingsSheetView: View {
             )
             : nil
         
+        var exportSettings = settings
+        exportSettings.kasiHolidayApiKey = KeychainCredentialStore().loadKasiHolidayApiKey()
+        
         let result = AppConfigurationBackupService.exportBackupToFile(
             credentialsDTO: dto,
             watchlist: viewModel.watchlist,
-            currentSettings: settings,
+            currentSettings: exportSettings,
             presets: viewModel.savedPresets
         )
         switch result {

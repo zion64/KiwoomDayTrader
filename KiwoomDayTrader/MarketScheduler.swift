@@ -1,7 +1,9 @@
 // ============================================================================
 // 파일명: MarketScheduler.swift
-// 생성일시: 2026-12-26 00:50:00
-// 설명: KRX 휴장일 판별, 08:00~08:50 NXT 프리마켓 가동·청산 스케줄 및 09:00~15:30 정규장 상태를 관리하는 스케줄러 모듈
+// 설명: KRX 휴장일, 단축·지연 개장일(수능일·연초 개장일), 08:00~08:50 NXT 프리마켓 및 정규장 운영 스케줄 관리 모듈
+// 변경이력:
+// 1. 2026-12-26 00:50, KRX 휴장일 판별, 08:00~08:50 NXT 프리마켓 가동·청산 스케줄 및 09:00~15:30 정규장 상태 관리 구현
+// 2. 2026-12-27 13:30, 당일 단축·지연 개장 시각(customTradingSchedule)이 등록되어 있으면 개장·일괄청산·마감 시각을 자동 적용
 // ============================================================================
 
 import Foundation
@@ -18,11 +20,12 @@ enum MarketSessionStatus: String, Sendable {
     case holidayClosed = "휴장일 (주말·공휴일)"
 }
 
-/// KST 기준 장 운영 시각과 KRX 휴장일 및 NXT 프리마켓 세션을 제어하는 스케줄러 클래스
+/// KST 기준 장 운영 시각과 KRX 휴장일·단축개장일 및 NXT 프리마켓 세션을 제어하는 스케줄러 클래스
 @MainActor
 final class MarketScheduler: ObservableObject {
     @Published private(set) var currentStatus: MarketSessionStatus = .preMarketWait
     @Published private(set) var holidayReason: String?
+    @Published private(set) var specialScheduleNotice: String?
     
     /// 현재 자동매매 진입이 허용되는 거래 시간대(NXT 프리마켓 또는 정규장)인지 반환하는 계산 프로퍼티
     var isMarketOpen: Bool {
@@ -66,6 +69,7 @@ final class MarketScheduler: ObservableObject {
     func evaluateImmediateStatus() {
         if isSimulationOverride {
             self.holidayReason = nil
+            self.specialScheduleNotice = nil
             self.currentStatus = .activeTrading
             return
         }
@@ -73,18 +77,24 @@ final class MarketScheduler: ObservableObject {
         let now = Date()
         if let reason = KRXMarketHolidayCalendar.holidayDescription(for: now) {
             self.holidayReason = reason
+            self.specialScheduleNotice = nil
             self.currentStatus = .holidayClosed
             return
         }
         
         self.holidayReason = nil
-        let status = computeSessionStatus(for: now)
-        self.currentStatus = status
+        if let custom = KRXMarketHolidayCalendar.customTradingSchedule(for: now) {
+            self.specialScheduleNotice = "\(custom.reason) (\(custom.formattedTimeRange))"
+        } else {
+            self.specialScheduleNotice = nil
+        }
+        self.currentStatus = computeSessionStatus(for: now)
     }
     
     private func evaluateScheduleTick() async {
         if isSimulationOverride {
             self.holidayReason = nil
+            self.specialScheduleNotice = nil
             self.currentStatus = .activeTrading
             return
         }
@@ -92,11 +102,18 @@ final class MarketScheduler: ObservableObject {
         let now = Date()
         if let reason = KRXMarketHolidayCalendar.holidayDescription(for: now) {
             self.holidayReason = reason
+            self.specialScheduleNotice = nil
             self.currentStatus = .holidayClosed
             return
         }
         
         self.holidayReason = nil
+        if let custom = KRXMarketHolidayCalendar.customTradingSchedule(for: now) {
+            self.specialScheduleNotice = "\(custom.reason) (\(custom.formattedTimeRange))"
+        } else {
+            self.specialScheduleNotice = nil
+        }
+        
         let nextStatus = computeSessionStatus(for: now)
         self.currentStatus = nextStatus
         
@@ -124,7 +141,7 @@ final class MarketScheduler: ObservableObject {
         }
     }
     
-    /// 현재 KST 시각과 시스템 설정(NXT 프리마켓 허용 여부, 장 운영 시각)을 바탕으로 세션 상태를 계산하는 헬퍼 메서드
+    /// 현재 KST 시각과 당일 단축·지연 개장 시각(우선 적용) 또는 시스템 설정 시각을 바탕으로 세션 상태를 계산하는 헬퍼 메서드
     private func computeSessionStatus(for date: Date) -> MarketSessionStatus {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = seoulTimeZone
@@ -132,9 +149,14 @@ final class MarketScheduler: ObservableObject {
         let minutesFromMidnight = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
         
         let sys = SystemSettingsStore.current
-        let openMinutes = sys.marketOpenHour * 60 + sys.marketOpenMinute
-        let liquidateMinutes = sys.autoLiquidateHour * 60 + sys.autoLiquidateMinute
-        let closeMinutes = sys.marketCloseHour * 60 + sys.marketCloseMinute
+        let customSchedule = KRXMarketHolidayCalendar.customTradingSchedule(for: date)
+        
+        let openMinutes = customSchedule.map { $0.openHour * 60 + $0.openMinute }
+            ?? (sys.marketOpenHour * 60 + sys.marketOpenMinute)
+        let liquidateMinutes = customSchedule.map { $0.liquidateHour * 60 + $0.liquidateMinute }
+            ?? (sys.autoLiquidateHour * 60 + sys.autoLiquidateMinute)
+        let closeMinutes = customSchedule.map { $0.closeHour * 60 + $0.closeMinute }
+            ?? (sys.marketCloseHour * 60 + sys.marketCloseMinute)
         
         // 08:00 (480분) ~ 08:50 (530분) NXT 프리마켓 구간 판별
         let nxtPreOpenMinutes = 8 * 60

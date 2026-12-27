@@ -1,7 +1,9 @@
 // ============================================================================
 // 파일명: KeychainCredentialStore.swift
-// 생성일시: 2026-12-25 14:31:00
-// 설명: macOS Security 프레임워크(Keychain)를 사용하여 API 키와 계좌번호를 암호화하여 저장·조회·삭제하는 구현체 모듈
+// 설명: macOS Security 프레임워크(Keychain)를 사용하여 키움 API 키·계좌번호 및 천문연구원(KASI) 특일 인증키를 암호화 저장하는 모듈
+// 변경이력:
+// 1. 2026-12-25 14:31, macOS Keychain 기반 키움 API 인증 정보 저장·조회·삭제 구현
+// 2. 2026-12-27 12:52, Xcode 재빌드 후에도 영구 보존되도록 한국천문연구원(KASI) 특일 인증키 Keychain 저장·조회·삭제 메서드 추가
 // ============================================================================
 
 import Foundation
@@ -11,6 +13,7 @@ import Security
 struct KeychainCredentialStore: CredentialStoringProtocol, Sendable {
     private let serviceIdentifier: String
     private let accountIdentifier: String
+    private let kasiAccountIdentifier: String = "kasi_holiday_openapi_service_key"
     
     nonisolated init(
         serviceIdentifier: String = "com.kiwoom.daytrader.credentials",
@@ -82,5 +85,45 @@ struct KeychainCredentialStore: CredentialStoringProtocol, Sendable {
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
         }
+    }
+    
+    /// 한국천문연구원(KASI) 특일 정보 OpenAPI 인증키를 macOS Keychain에 영구 저장하는 메서드
+    nonisolated func saveKasiHolidayApiKey(_ apiKey: String) {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceIdentifier,
+            kSecAttrAccount as String: kasiAccountIdentifier
+        ]
+        SecItemDelete(query as CFDictionary)
+        
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
+        let attributes: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceIdentifier,
+            kSecAttrAccount as String: kasiAccountIdentifier,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked
+        ]
+        SecItemAdd(attributes as CFDictionary, nil)
+    }
+    
+    /// macOS Keychain에 저장된 한국천문연구원(KASI) 특일 정보 OpenAPI 인증키를 조회하는 메서드
+    nonisolated func loadKasiHolidayApiKey() -> String {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceIdentifier,
+            kSecAttrAccount as String: kasiAccountIdentifier,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess,
+              let data = item as? Data,
+              let key = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return key
     }
 }

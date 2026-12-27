@@ -1,7 +1,9 @@
 // ============================================================================
 // 파일명: KiwoomDayTraderApp.swift
-// 생성일시: 2026-12-26 00:42:00
-// 설명: 앱 진입점, 전역 글꼴 배율 단축키(Cmd +, Cmd -, Cmd 0) 및 메뉴바 [도움말 > 사용자 가이드(Cmd ?)] 연동 모듈
+// 설명: 앱 진입점, 전역 글꼴 배율 단축키, 메뉴바 사용자 가이드 및 앱 최초 실행 시 하루 1회 천문연구원 휴장일 자동 동기화 모듈
+// 변경이력:
+// 1. 2026-12-26 00:42, 앱 진입점, 전역 글꼴 배율 단축키 및 메뉴바 사용자 가이드 연동
+// 2. 2026-12-27 12:25, 앱 최초 실행 시 하루 1회 한국천문연구원(KASI) 특일 정보 OpenAPI 자동 동기화 연결
 // ============================================================================
 
 import SwiftUI
@@ -22,6 +24,9 @@ struct KiwoomDayTraderApp: App {
             )
             .environment(\.appFontScale, appFontScale)
             .frame(minWidth: 1240, minHeight: 800)
+            .task {
+                await KRXHolidayStore.shared.syncFromKasiOpenApiIfNeeded(force: false)
+            }
             .sheet(isPresented: $showUserGuideSheet) {
                 UserGuideSheetView()
                     .environment(\.appFontScale, appFontScale)
