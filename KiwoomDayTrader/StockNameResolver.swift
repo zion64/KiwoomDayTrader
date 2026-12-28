@@ -1,10 +1,12 @@
+// [블럭 1/2]
 // ============================================================================
 // 파일명: StockNameResolver.swift
-// 설명: 전체 메타데이터·시가총액·시장 내 시가총액 순위 기반 전 종목 검색, 로컬 DB 동기화 및 위험·스팩 차단 조회 리졸버 모듈
+// 설명: 전체 메타데이터·시가총액·시장 내 시가총액 순위 기반 전 종목 검색, 로컬 DB 비동기 지연 적재 및 위험·스팩 차단 조회 리졸버 모듈
 // 변경이력:
 // 1. 2026-12-25 23:42, 전체 메타데이터·시가총액·시장 내 시가총액 순위 기반 전 종목 검색 및 로컬 DB 동기화
 // 2. 2026-12-26 18:45, 자동매매 신규 진입 차단 대상(관리·투자위험·스팩) 판별 메서드(autoTradeBlockReason) 추가
 // 3. 2026-12-27 00:02, 시뮬레이션 모드 중에도 API 키와 listClient가 연결되어 있으면 DB 갱신(ka10099) REST 호출 허용
+// 4. 2026-12-29 01:28, 앱 부팅 시 수초간 UI 프리징 방지를 위해 첫 화면 렌더링 이후 지연 적재(0.35초) 및 일괄 딕셔너리 대입(단일 objectWillChange) 최적화 적용
 // ============================================================================
 
 import Foundation
@@ -14,7 +16,7 @@ import AppKit
 /// 종목코드 <-> 한글 종목명 양방향 조회, 전 종목 메타데이터 DB 동기화 및 검색 관리 클래스
 @MainActor
 final class StockNameResolver: ObservableObject {
-    @Published private(set) var symbolToItemMap: [String: StockSearchItem] = [:]
+    @Published private(set) var symbolToItemMap: [String: StockSearchItem] = .init()
     @Published private(set) var lastMasterSyncDate: String?
     @Published private(set) var isSyncingCatalog: Bool = false
     
@@ -27,6 +29,7 @@ final class StockNameResolver: ObservableObject {
     private let stockListClient: KiwoomStockListClient?
     private let isSimulationMode: Bool
     private let localDB = LocalStockMasterDatabase.shared
+    private var hasLoadedLocalCatalog: Bool = false
     
     init(
         stockInfoClient: StockInfoQueryingProtocol? = nil,
@@ -37,12 +40,17 @@ final class StockNameResolver: ObservableObject {
         self.stockListClient = stockListClient
         self.isSimulationMode = isSimulationMode
         
+        var initialMap: [String: StockSearchItem] = .init()
+        initialMap.reserveCapacity(Self.extendedDefaultStocks.count)
         for (code, name) in Self.extendedDefaultStocks {
-            symbolToItemMap[code] = StockSearchItem(symbol: code, name: name, marketType: "KRX")
+            initialMap[code] = StockSearchItem(symbol: code, name: name, marketType: "KRX")
         }
+        self.symbolToItemMap = initialMap
         
-        Task {
-            await loadFromLocalDatabase()
+        Task { [weak self] in
+            // 앱 첫 화면 프레임이 즉시 렌더링되도록 0.35초 양보 후 전 종목 마스터 적재
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            await self?.loadFromLocalDatabase(forceReload: false)
         }
     }
     
@@ -56,7 +64,7 @@ final class StockNameResolver: ObservableObject {
         return symbolToItemMap[symbol]?.autoTradeBlockReason
     }
     
-    /// 로컬 전 종목 DB 파일(stock_master_db.json)이 저장된 위치를 Finder 창에서 바로 열어 보여주는 메서드
+    /// 로컬 전 종목 DB 파일 위치를 Finder 창에서 바로 열어 보여주는 메서드
     func revealDatabaseInFinder() {
         Task {
             let fileURL = await localDB.databaseFileURL()
@@ -68,16 +76,20 @@ final class StockNameResolver: ObservableObject {
         }
     }
     
-    /// 로컬 DB 파일에서 기존에 저장된 전 종목 마스터를 메모리 사전에 즉시 적재하는 메서드
-    func loadFromLocalDatabase() async {
+    /// 로컬 DB 파일에서 기존에 저장된 전 종목 마스터를 메모리 사전에 일괄 적재하는 메서드
+    func loadFromLocalDatabase(forceReload: Bool = true) async {
+        if !forceReload && hasLoadedLocalCatalog {
+            return
+        }
         guard let record = await localDB.loadRecord() else { return }
         applyItemsToMemory(record.items)
         self.lastMasterSyncDate = record.syncDateKST
+        self.hasLoadedLocalCatalog = true
     }
     
     /// 당일(KST) 최초 실행 또는 수동 강제 갱신(force: true) 시 키움 서버(ka10099)에서 전 종목 메타데이터를 받아 로컬 DB에 저장하는 메서드
     func syncFullMarketCatalog(force: Bool = false) async {
-        await loadFromLocalDatabase()
+        await loadFromLocalDatabase(forceReload: false)
         
         guard let listClient = stockListClient, !isSyncingCatalog else { return }
         
@@ -95,38 +107,48 @@ final class StockNameResolver: ObservableObject {
         applyItemsToMemory(fetchedItems)
         try? await localDB.saveMasterItems(fetchedItems)
         self.lastMasterSyncDate = await localDB.todayKSTDateString()
+        self.hasLoadedLocalCatalog = true
     }
-    
-    /// 이미 확보된 종목코드-종목명 사전을 메모리 맵에 병합하는 메서드
+    // [블럭 2/2]
+    /// 이미 확보된 종목코드-종목명 사전을 메모리 맵에 일괄 병합하는 메서드
     func registerKnownNames(_ mapping: [String: String]) {
+        var nextMap = symbolToItemMap
+        var didChange = false
         for (symbol, name) in mapping {
             let cleanSymbol = symbol.replacingOccurrences(of: "A", with: "").trimmingCharacters(in: .whitespaces)
             let cleanName = name.trimmingCharacters(in: .whitespaces)
             guard !cleanSymbol.isEmpty, !cleanName.isEmpty else { continue }
             
-            if let existing = symbolToItemMap[cleanSymbol] {
-                symbolToItemMap[cleanSymbol] = StockSearchItem(
-                    symbol: cleanSymbol,
-                    name: cleanName,
-                    marketType: existing.marketType,
-                    marketCode: existing.marketCode,
-                    marketName: existing.marketName,
-                    lastPrice: existing.lastPrice,
-                    listCount: existing.listCount,
-                    marketCap: existing.marketCap,
-                    marketCapRank: existing.marketCapRank,
-                    upName: existing.upName,
-                    upSizeName: existing.upSizeName,
-                    companyClassName: existing.companyClassName,
-                    regDay: existing.regDay,
-                    state: existing.state,
-                    orderWarning: existing.orderWarning,
-                    auditInfo: existing.auditInfo,
-                    nxtEnable: existing.nxtEnable
-                )
+            if let existing = nextMap[cleanSymbol] {
+                if existing.name != cleanName {
+                    nextMap[cleanSymbol] = StockSearchItem(
+                        symbol: cleanSymbol,
+                        name: cleanName,
+                        marketType: existing.marketType,
+                        marketCode: existing.marketCode,
+                        marketName: existing.marketName,
+                        lastPrice: existing.lastPrice,
+                        listCount: existing.listCount,
+                        marketCap: existing.marketCap,
+                        marketCapRank: existing.marketCapRank,
+                        upName: existing.upName,
+                        upSizeName: existing.upSizeName,
+                        companyClassName: existing.companyClassName,
+                        regDay: existing.regDay,
+                        state: existing.state,
+                        orderWarning: existing.orderWarning,
+                        auditInfo: existing.auditInfo,
+                        nxtEnable: existing.nxtEnable
+                    )
+                    didChange = true
+                }
             } else {
-                symbolToItemMap[cleanSymbol] = StockSearchItem(symbol: cleanSymbol, name: cleanName, marketType: "KRX")
+                nextMap[cleanSymbol] = StockSearchItem(symbol: cleanSymbol, name: cleanName, marketType: "KRX")
+                didChange = true
             }
+        }
+        if didChange {
+            symbolToItemMap = nextMap
         }
     }
     
@@ -138,15 +160,15 @@ final class StockNameResolver: ObservableObject {
     /// "삼성전자 (005930)" 형식으로 표시할 통합 타이틀을 반환하는 메서드
     func formattedTitle(for symbol: String) -> String {
         if let item = symbolToItemMap[symbol], item.name != symbol {
-            return "\(item.name) (\(symbol))"
+            return item.name + " (" + symbol + ")"
         }
         return symbol
     }
     
     /// 검색어(종목명 부분 일치 또는 종목코드 앞자리 일치)로 후보 종목 리스트를 시가총액 순위·일치도 순으로 반환하는 메서드
-    func searchStocks(query: String, excluding: Set<String> = []) -> [StockSearchItem] {
+    func searchStocks(query: String, excluding: Set<String> = .init()) -> [StockSearchItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+        guard !trimmed.isEmpty else { return .init() }
         let normalizedQuery = trimmed.replacingOccurrences(of: " ", with: "").lowercased()
         
         let matches = symbolToItemMap.values.filter { item in
@@ -184,12 +206,16 @@ final class StockNameResolver: ObservableObject {
         }
     }
     
+    /// 2,800여 건의 전 종목 메타데이터를 로컬 딕셔너리에 먼저 조립한 뒤 단 1회만 @Published 프로퍼티에 대입하여 UI 갱신 폭주를 차단하는 헬퍼
     private func applyItemsToMemory(_ items: [StockSearchItem]) {
+        var nextMap = symbolToItemMap
+        nextMap.reserveCapacity(max(nextMap.count, items.count))
         for item in items {
             let cleanSymbol = item.symbol.replacingOccurrences(of: "A", with: "").trimmingCharacters(in: .whitespaces)
             guard !cleanSymbol.isEmpty, !item.name.isEmpty else { continue }
-            symbolToItemMap[cleanSymbol] = item
+            nextMap[cleanSymbol] = item
         }
+        symbolToItemMap = nextMap
     }
     
     private static let extendedDefaultStocks: [String: String] = [
