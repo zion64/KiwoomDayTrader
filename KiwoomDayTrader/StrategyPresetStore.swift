@@ -1,7 +1,7 @@
-// [블럭 1/3]
+// [블럭 1/6]
 // ============================================================================
 // 파일명: StrategyPresetStore.swift
-// 설명: SwiftData(@Model) 영구 저장소(StrategyPresetsV1.store)로 전략 프리셋·감시 바스켓·시스템 설정·전 종목 마스터 및 FK 관계를 관리하는 모듈
+// 설명: SwiftData(@Model) 정규화 ERD(StrategyPresetEntity 1:N WatchlistGroupEntity 1:N WatchlistItemEntity N:1 StockMasterEntity) 영구 저장소 모듈
 // 변경이력:
 // 1. 2026-12-25 20:24, 전략 프리셋 저장·조회 초기 구현
 // 2. 2026-12-27 20:48, SwiftData(@Model) 기반 전략 프리셋 영구 저장 전환
@@ -9,12 +9,42 @@
 // 4. 2026-12-27 20:59, 순수 SwiftData 단일 입출력으로 정비
 // 5. 2026-12-27 22:34, 코스피·코스닥 전 종목 마스터(StockMasterEntity) 및 동기화 메타(StockMasterSyncMetaEntity)까지 통합 SwiftData 스키마에 편입
 // 6. 2026-12-27 22:42, WatchlistItemEntity와 StockMasterEntity 사이에 @Relationship 양방향 외래키(FK) 연결 추가
+// 7. 2026-12-28 22:55, 30건 로드맵 1단계: 바스켓 그룹화(WatchlistGroupEntity · SECTOR/CUSTOM 구분 · 고정 바스켓 보호) 및 전담 전략 프리셋 1:1 ERD 정규화 구현
+// 8. 2026-12-28 23:45, 고정 바스켓 포함 모든 바스켓 그룹의 이름 및 섹터명 변경 지원(updateBasketGroup) 보강
 // ============================================================================
 
 import Foundation
 import SwiftData
 
-/// SwiftData 영구 저장소에 저장되는 전략 프리셋 엔티티 모델
+/// 감시 바스켓 분류 구분 (업종/섹터 바스켓 vs 사용자 정의 바스켓)
+nonisolated enum WatchlistBasketType: String, Codable, Sendable, CaseIterable, Identifiable {
+    case sector = "SECTOR"
+    case custom = "CUSTOM"
+    
+    var id: String { rawValue }
+    
+    var displayTitle: String {
+        switch self {
+        case .sector: return "업종·섹터 바스켓"
+        case .custom: return "사용자 정의 바스켓"
+        }
+    }
+}
+
+/// UI 및 ViewModel 전달용 바스켓 그룹 경량 DTO 구조체
+nonisolated struct WatchlistBasketGroup: Identifiable, Codable, Sendable, Equatable {
+    let id: String
+    var name: String
+    var basketType: WatchlistBasketType
+    var sectorName: String?
+    var isSystemProtected: Bool
+    var isActive: Bool
+    var sortOrder: Int
+    var assignedPresetID: UUID?
+    var symbols: [String]
+}
+
+/// SwiftData 영구 저장소에 저장되는 전략 프리셋 엔티티 모델 (1 : N 바스켓 그룹 연결)
 @Model
 final class StrategyPresetEntity {
     @Attribute(.unique) var presetIDString: String
@@ -22,6 +52,9 @@ final class StrategyPresetEntity {
     var name: String
     var payloadJSON: Data
     var updatedAt: Date
+    
+    @Relationship(deleteRule: .nullify, inverse: \WatchlistGroupEntity.strategyPreset)
+    var basketGroups: [WatchlistGroupEntity]?
     
     init(
         presetIDString: String,
@@ -38,27 +71,82 @@ final class StrategyPresetEntity {
     }
 }
 
-/// SwiftData 영구 저장소에 저장되는 감시 종목 바스켓 엔티티 모델 (StockMasterEntity와 외래키 관계 연결)
+/// SwiftData 영구 저장소에 저장되는 감시 바스켓 그룹 엔티티 모델 (전담 전략 프리셋 1:1 연결 및 소속 종목 1:N 관리)
 @Model
-final class WatchlistItemEntity {
-    @Attribute(.unique) var symbol: String
+final class WatchlistGroupEntity {
+    @Attribute(.unique) var groupID: String
+    var name: String
+    var basketTypeRaw: String
+    var sectorName: String?
+    var isSystemProtected: Bool
+    var isActive: Bool
     var sortOrder: Int
-    var addedAt: Date
-    var stockMaster: StockMasterEntity?
+    var createdAt: Date
+    var updatedAt: Date
+    
+    var strategyPreset: StrategyPresetEntity?
+    
+    @Relationship(deleteRule: .cascade, inverse: \WatchlistItemEntity.group)
+    var items: [WatchlistItemEntity]?
+    
+    var basketType: WatchlistBasketType {
+        get { WatchlistBasketType(rawValue: basketTypeRaw) ?? .custom }
+        set { basketTypeRaw = newValue.rawValue }
+    }
     
     init(
-        symbol: String,
-        sortOrder: Int,
-        addedAt: Date = Date(),
-        stockMaster: StockMasterEntity? = nil
+        groupID: String = UUID().uuidString,
+        name: String,
+        basketType: WatchlistBasketType = .custom,
+        sectorName: String? = nil,
+        isSystemProtected: Bool = false,
+        isActive: Bool = false,
+        sortOrder: Int = 0,
+        strategyPreset: StrategyPresetEntity? = nil,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
     ) {
-        self.symbol = symbol
+        self.groupID = groupID
+        self.name = name
+        self.basketTypeRaw = basketType.rawValue
+        self.sectorName = sectorName
+        self.isSystemProtected = isSystemProtected
+        self.isActive = isActive
         self.sortOrder = sortOrder
-        self.addedAt = addedAt
-        self.stockMaster = stockMaster
+        self.strategyPreset = strategyPreset
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
     }
 }
 
+/// SwiftData 영구 저장소에 저장되는 감시 종목 바스켓 개별 엔티티 모델 (WatchlistGroupEntity 및 StockMasterEntity와 외래키 관계 연결)
+@Model
+final class WatchlistItemEntity {
+    @Attribute(.unique) var groupSymbolKey: String
+    var symbol: String
+    var sortOrder: Int
+    var addedAt: Date
+    
+    var group: WatchlistGroupEntity?
+    var stockMaster: StockMasterEntity?
+    
+    init(
+        groupID: String,
+        symbol: String,
+        sortOrder: Int,
+        addedAt: Date = Date(),
+        group: WatchlistGroupEntity? = nil,
+        stockMaster: StockMasterEntity? = nil
+    ) {
+        self.groupSymbolKey = "\(groupID)_\(symbol)"
+        self.symbol = symbol
+        self.sortOrder = sortOrder
+        self.addedAt = addedAt
+        self.group = group
+        self.stockMaster = stockMaster
+    }
+}
+// [블럭 2/6]
 /// SwiftData 영구 저장소에 저장되는 시스템 런타임 환경설정 엔티티 모델
 @Model
 final class SystemSettingsEntity {
@@ -95,7 +183,7 @@ final class StockMasterEntity {
     var nxtEnable: String
     
     @Relationship(deleteRule: .nullify, inverse: \WatchlistItemEntity.stockMaster)
-    var watchlistItem: WatchlistItemEntity?
+    var watchlistItems: [WatchlistItemEntity]?
     
     init(from item: StockSearchItem) {
         self.symbol = item.symbol
@@ -155,26 +243,31 @@ final class StockMasterSyncMetaEntity {
         self.updatedAt = updatedAt
     }
 }
-// [블럭 2/3]
-/// 전략 프리셋 · 감시 종목 바스켓 · 시스템 환경설정 · 전 종목 마스터를 통합 관리하는 SwiftData 영구 저장소
+// [블럭 3/6]
+/// 전략 프리셋 · 감시 바스켓 그룹 · 시스템 환경설정 · 전 종목 마스터를 통합 관리하는 SwiftData 영구 저장소
 @MainActor
 enum AppPersistentSwiftDataStore {
-    /// 앱 전역에서 공유하는 통합 SwiftData ModelContainer
+    static let primaryDefaultGroupID = "SYSTEM_DEFAULT_LEADERS_BASKET"
+    static let afterMarketDefaultGroupID = "SYSTEM_AFTER_MARKET_BASKET"
+    static let inverseHedgeDefaultGroupID = "SYSTEM_INVERSE_HEDGE_BASKET"
+    
+    /// 앱 전역에서 공유하는 통합 SwiftData ModelContainer (정규화된 V2 스키마)
     static let sharedContainer: ModelContainer = {
         let schema = Schema([
             StrategyPresetEntity.self,
+            WatchlistGroupEntity.self,
             WatchlistItemEntity.self,
             SystemSettingsEntity.self,
             StockMasterEntity.self,
             StockMasterSyncMetaEntity.self
         ])
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
+        ?? FileManager.default.temporaryDirectory
         let dirURL = appSupport.appendingPathComponent("KiwoomDayTrader", isDirectory: true)
         try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-        let storeURL = dirURL.appendingPathComponent("StrategyPresetsV1.store")
+        let storeURL = dirURL.appendingPathComponent("StrategyPresetsV2.store")
         
-        let config = ModelConfiguration("StrategyPresetsV1", schema: schema, url: storeURL)
+        let config = ModelConfiguration("StrategyPresetsV2", schema: schema, url: storeURL)
         do {
             return try ModelContainer(for: schema, configurations: [config])
         } catch {
@@ -186,10 +279,10 @@ enum AppPersistentSwiftDataStore {
     /// SwiftData 스토어 파일 경로를 반환하는 헬퍼 프로퍼티
     static var storeFileURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
+        ?? FileManager.default.temporaryDirectory
         return appSupport
             .appendingPathComponent("KiwoomDayTrader", isDirectory: true)
-            .appendingPathComponent("StrategyPresetsV1.store")
+            .appendingPathComponent("StrategyPresetsV2.store")
     }
     
     // MARK: - 전 종목 마스터 (StockMaster) SwiftData 입출력
@@ -202,7 +295,7 @@ enum AppPersistentSwiftDataStore {
         guard let entities = try? context.fetch(itemDescriptor), !entities.isEmpty else {
             return nil
         }
-        let metaList = (try? context.fetch(metaDescriptor)) ?? []
+        let metaList = (try? context.fetch(metaDescriptor)) ?? .init()
         let syncDate = metaList.first(where: { $0.metaKey == "default" })?.syncDateKST ?? ""
         let items = entities.map { $0.toStockSearchItem() }
         return (syncDate, items)
@@ -212,14 +305,14 @@ enum AppPersistentSwiftDataStore {
         let context = sharedContainer.mainContext
         
         let existingDescriptor = FetchDescriptor<StockMasterEntity>()
-        let existingEntities = (try? context.fetch(existingDescriptor)) ?? []
+        let existingEntities = (try? context.fetch(existingDescriptor)) ?? .init()
         
         let incomingSymbols = Set(items.map { $0.symbol })
         for entity in existingEntities where !incomingSymbols.contains(entity.symbol) {
             context.delete(entity)
         }
         
-        var existingBySymbol: [String: StockMasterEntity] = [:]
+        var existingBySymbol: [String: StockMasterEntity] = .init()
         for entity in existingEntities where incomingSymbols.contains(entity.symbol) {
             existingBySymbol[entity.symbol] = entity
         }
@@ -258,7 +351,7 @@ enum AppPersistentSwiftDataStore {
         }
         
         let metaDescriptor = FetchDescriptor<StockMasterSyncMetaEntity>()
-        let metaEntities = (try? context.fetch(metaDescriptor)) ?? []
+        let metaEntities = (try? context.fetch(metaDescriptor)) ?? .init()
         if let meta = metaEntities.first(where: { $0.metaKey == "default" }) {
             meta.syncDateKST = syncDateKST
             meta.totalCount = items.count
@@ -269,205 +362,493 @@ enum AppPersistentSwiftDataStore {
         
         try context.save()
     }
+    // [블럭 4/6]
+    // MARK: - 감시 바스켓 그룹화 & 전담 전략 프리셋 1:1 ERD 입출력
     
-    // MARK: - 감시 종목 바스켓 (Watchlist) SwiftData 입출력 (StockMasterEntity FK 자동 연결)
+    /// 시스템 고정 바스켓 3종과 구버전 V1 데이터 이관을 보장하는 초기화 헬퍼
+    private static func ensureNormalizedBasketGroupsInitialized(in context: ModelContext) -> [WatchlistGroupEntity] {
+        _ = loadPresets()
+        let groupDescriptor = FetchDescriptor<WatchlistGroupEntity>(
+            sortBy: [SortDescriptor(\.sortOrder, order: .forward)]
+        )
+        let existingGroups = (try? context.fetch(groupDescriptor)) ?? .init()
+        if !existingGroups.isEmpty {
+            return existingGroups
+        }
+        
+        let presetEntities = (try? context.fetch(FetchDescriptor<StrategyPresetEntity>())) ?? .init()
+        let defaultPresetEntity = presetEntities.first(where: { $0.presetIDString == "00000000-0000-0000-0000-000000000001" }) ?? presetEntities.first
+        let inversePresetEntity = presetEntities.first(where: { $0.presetIDString == StrategyPreset.inverseHedgePresetID.uuidString }) ?? defaultPresetEntity
+        
+        let legacySymbols = migrateLegacyV1WatchlistIfAvailable() ?? ["005930", "000660", "035420"]
+        let masterMap = fetchStockMasterMap(in: context)
+        
+        let leadersGroup = WatchlistGroupEntity(
+            groupID: primaryDefaultGroupID,
+            name: "오늘의 주도주 바스켓",
+            basketType: .custom,
+            sectorName: nil,
+            isSystemProtected: true,
+            isActive: true,
+            sortOrder: 0,
+            strategyPreset: defaultPresetEntity
+        )
+        context.insert(leadersGroup)
+        
+        for (idx, sym) in legacySymbols.enumerated() {
+            let item = WatchlistItemEntity(
+                groupID: leadersGroup.groupID,
+                symbol: sym,
+                sortOrder: idx,
+                group: leadersGroup,
+                stockMaster: masterMap[sym]
+            )
+            context.insert(item)
+        }
+        
+        let afterMarketGroup = WatchlistGroupEntity(
+            groupID: afterMarketDefaultGroupID,
+            name: "애프터마켓 고확률 바스켓",
+            basketType: .custom,
+            sectorName: nil,
+            isSystemProtected: true,
+            isActive: false,
+            sortOrder: 1,
+            strategyPreset: defaultPresetEntity
+        )
+        context.insert(afterMarketGroup)
+        let afterMarketItem = WatchlistItemEntity(
+            groupID: afterMarketGroup.groupID,
+            symbol: "133690",
+            sortOrder: 0,
+            group: afterMarketGroup,
+            stockMaster: masterMap["133690"]
+        )
+        context.insert(afterMarketItem)
+        
+        let inverseGroup = WatchlistGroupEntity(
+            groupID: inverseHedgeDefaultGroupID,
+            name: "지수 헤지 · 인버스 바스켓",
+            basketType: .custom,
+            sectorName: "지수·인버스",
+            isSystemProtected: true,
+            isActive: false,
+            sortOrder: 2,
+            strategyPreset: inversePresetEntity
+        )
+        context.insert(inverseGroup)
+        let inverseItem = WatchlistItemEntity(
+            groupID: inverseGroup.groupID,
+            symbol: "114800",
+            sortOrder: 0,
+            group: inverseGroup,
+            stockMaster: masterMap["114800"]
+        )
+        context.insert(inverseItem)
+        
+        try? context.save()
+        return (try? context.fetch(groupDescriptor)) ?? [leadersGroup, afterMarketGroup, inverseGroup]
+    }
+    
+    /// 구버전 StrategyPresetsV1.store가 디스크에 남아 있는 경우 기존 감시종목 리스트를 안전하게 읽어오는 마이그레이션 헬퍼
+    private static func migrateLegacyV1WatchlistIfAvailable() -> [String]? {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        ?? FileManager.default.temporaryDirectory
+        let legacyURL = appSupport
+            .appendingPathComponent("KiwoomDayTrader", isDirectory: true)
+            .appendingPathComponent("StrategyPresetsV1.store")
+        guard FileManager.default.fileExists(atPath: legacyURL.path) else { return nil }
+        
+        let legacySchema = Schema([
+            StrategyPresetEntity.self,
+            WatchlistItemEntity.self,
+            SystemSettingsEntity.self,
+            StockMasterEntity.self,
+            StockMasterSyncMetaEntity.self
+        ])
+        let legacyConfig = ModelConfiguration("StrategyPresetsV1", schema: legacySchema, url: legacyURL)
+        guard let legacyContainer = try? ModelContainer(for: legacySchema, configurations: [legacyConfig]) else {
+            return nil
+        }
+        let descriptor = FetchDescriptor<WatchlistItemEntity>(
+            sortBy: [SortDescriptor(\.sortOrder, order: .forward)]
+        )
+        guard let items = try? legacyContainer.mainContext.fetch(descriptor), !items.isEmpty else {
+            return nil
+        }
+        return items.map { $0.symbol }
+    }
+    // [블럭 5/6]
+    /// 전체 바스켓 그룹 목록과 각 바스켓의 전담 전략 프리셋 ID · 소속 종목 리스트를 조회하는 메서드
+    static func loadBasketGroups() -> [WatchlistBasketGroup] {
+        let context = sharedContainer.mainContext
+        let groups = ensureNormalizedBasketGroupsInitialized(in: context)
+        let masterMap = fetchStockMasterMap(in: context)
+        var needsSave = false
+        
+        let result: [WatchlistBasketGroup] = groups.map { group in
+            let sortedItems = (group.items ?? .init()).sorted { $0.sortOrder < $1.sortOrder }
+            for item in sortedItems where item.stockMaster == nil {
+                if let master = masterMap[item.symbol] {
+                    item.stockMaster = master
+                    needsSave = true
+                }
+            }
+            let assignedUUID = group.strategyPreset.flatMap { UUID(uuidString: $0.presetIDString) }
+            return WatchlistBasketGroup(
+                id: group.groupID,
+                name: group.name,
+                basketType: group.basketType,
+                sectorName: group.sectorName,
+                isSystemProtected: group.isSystemProtected,
+                isActive: group.isActive,
+                sortOrder: group.sortOrder,
+                assignedPresetID: assignedUUID,
+                symbols: sortedItems.map { $0.symbol }
+            )
+        }
+        
+        if needsSave {
+            try? context.save()
+        }
+        return result
+    }
+    
+    /// 새 사용자 정의 바스켓 또는 업종·섹터 바스켓 그룹을 생성하고 전담 전략 프리셋과 1:1 연결하는 메서드
+    @discardableResult
+    static func createBasketGroup(
+        name: String,
+        basketType: WatchlistBasketType,
+        sectorName: String? = nil,
+        assignedPresetID: UUID?,
+        initialSymbols: [String] = .init(),
+        activateImmediately: Bool = true
+    ) -> WatchlistBasketGroup {
+        let context = sharedContainer.mainContext
+        let existingGroups = ensureNormalizedBasketGroupsInitialized(in: context)
+        let nextOrder = (existingGroups.map { $0.sortOrder }.max() ?? -1) + 1
+        
+        if activateImmediately {
+            for g in existingGroups {
+                g.isActive = false
+            }
+        }
+        
+        let presetEntities = (try? context.fetch(FetchDescriptor<StrategyPresetEntity>())) ?? .init()
+        let targetPresetEntity = assignedPresetID.flatMap { pid in
+            presetEntities.first(where: { $0.presetIDString == pid.uuidString })
+        } ?? presetEntities.first
+        
+        let newGroup = WatchlistGroupEntity(
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            basketType: basketType,
+            sectorName: sectorName?.trimmingCharacters(in: .whitespacesAndNewlines),
+            isSystemProtected: false,
+            isActive: activateImmediately,
+            sortOrder: nextOrder,
+            strategyPreset: targetPresetEntity
+        )
+        context.insert(newGroup)
+        
+        let masterMap = fetchStockMasterMap(in: context)
+        let uniqueSymbols = Array(NSOrderedSet(array: initialSymbols)).compactMap { $0 as? String }
+        for (idx, sym) in uniqueSymbols.enumerated() {
+            let item = WatchlistItemEntity(
+                groupID: newGroup.groupID,
+                symbol: sym,
+                sortOrder: idx,
+                group: newGroup,
+                stockMaster: masterMap[sym]
+            )
+            context.insert(item)
+        }
+        
+        try? context.save()
+        return WatchlistBasketGroup(
+            id: newGroup.groupID,
+            name: newGroup.name,
+            basketType: newGroup.basketType,
+            sectorName: newGroup.sectorName,
+            isSystemProtected: newGroup.isSystemProtected,
+            isActive: newGroup.isActive,
+            sortOrder: newGroup.sortOrder,
+            assignedPresetID: targetPresetEntity.flatMap { UUID(uuidString: $0.presetIDString) },
+            symbols: uniqueSymbols
+        )
+    }
+    
+    /// 특정 바스켓 그룹을 현재 활성 바스켓으로 전환하는 메서드
+    static func setActiveBasketGroup(groupID: String) {
+        let context = sharedContainer.mainContext
+        let groups = ensureNormalizedBasketGroupsInitialized(in: context)
+        guard groups.contains(where: { $0.groupID == groupID }) else { return }
+        for g in groups {
+            g.isActive = (g.groupID == groupID)
+            if g.isActive {
+                g.updatedAt = Date()
+            }
+        }
+        try? context.save()
+    }
+    
+    /// 특정 바스켓 그룹의 전담 전략 프리셋(1:1) 및 이름·섹터 속성을 업데이트하는 메서드 (고정 바스켓 이름 변경 포함)
+    static func updateBasketGroup(
+        groupID: String,
+        name: String? = nil,
+        basketType: WatchlistBasketType? = nil,
+        sectorName: String? = nil,
+        assignedPresetID: UUID?
+    ) {
+        let context = sharedContainer.mainContext
+        let groups = ensureNormalizedBasketGroupsInitialized(in: context)
+        guard let target = groups.first(where: { $0.groupID == groupID }) else { return }
+        
+        if let newName = name, !newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            target.name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let newType = basketType, !target.isSystemProtected {
+            target.basketType = newType
+        }
+        if let newSector = sectorName {
+            let trimmedSector = newSector.trimmingCharacters(in: .whitespacesAndNewlines)
+            target.sectorName = trimmedSector.isEmpty ? nil : trimmedSector
+        }
+        
+        let presetEntities = (try? context.fetch(FetchDescriptor<StrategyPresetEntity>())) ?? .init()
+        if let pid = assignedPresetID {
+            target.strategyPreset = presetEntities.first(where: { $0.presetIDString == pid.uuidString })
+        } else {
+            target.strategyPreset = nil
+        }
+        target.updatedAt = Date()
+        try? context.save()
+    }
+    
+    /// 특정 바스켓 그룹의 소속 종목 리스트를 통째로 저장·교체하는 메서드 (0개 종목 비우기 포함)
+    static func saveSymbols(_ symbols: [String], inGroup groupID: String) {
+        let context = sharedContainer.mainContext
+        let groups = ensureNormalizedBasketGroupsInitialized(in: context)
+        guard let targetGroup = groups.first(where: { $0.groupID == groupID }) else { return }
+        
+        let masterMap = fetchStockMasterMap(in: context)
+        let currentItems = targetGroup.items ?? .init()
+        let incomingSet = Set(symbols)
+        
+        for item in currentItems where !incomingSet.contains(item.symbol) {
+            context.delete(item)
+        }
+        
+        var existingBySymbol: [String: WatchlistItemEntity] = .init()
+        for item in currentItems where incomingSet.contains(item.symbol) {
+            existingBySymbol[item.symbol] = item
+        }
+        
+        for (idx, sym) in symbols.enumerated() {
+            if let existing = existingBySymbol[sym] {
+                existing.sortOrder = idx
+                if existing.stockMaster == nil {
+                    existing.stockMaster = masterMap[sym]
+                }
+            } else {
+                let inserted = WatchlistItemEntity(
+                    groupID: groupID,
+                    symbol: sym,
+                    sortOrder: idx,
+                    group: targetGroup,
+                    stockMaster: masterMap[sym]
+                )
+                context.insert(inserted)
+            }
+        }
+        
+        targetGroup.updatedAt = Date()
+        try? context.save()
+    }
+    
+    /// 고정 바스켓을 포함한 특정 바스켓의 소속 종목을 모두 비우는(0개 초기화) 메서드
+    static func clearAllSymbols(inGroup groupID: String) {
+        saveSymbols(.init(), inGroup: groupID)
+    }
+    
+    /// 사용자 정의·섹터 바스켓 그룹을 삭제하는 메서드 (isSystemProtected 고정 바스켓은 삭제 보호)
+    @discardableResult
+    static func deleteBasketGroup(groupID: String) -> Bool {
+        let context = sharedContainer.mainContext
+        let groups = ensureNormalizedBasketGroupsInitialized(in: context)
+        guard let target = groups.first(where: { $0.groupID == groupID }),
+              !target.isSystemProtected else {
+            return false
+        }
+        
+        let wasActive = target.isActive
+        context.delete(target)
+        
+        if wasActive, let fallback = groups.first(where: { $0.groupID != groupID }) {
+            fallback.isActive = true
+        }
+        try? context.save()
+        return true
+    }
+    // [블럭 6/6]
+    // MARK: - 기존 단일 바스켓 호출부 하위 호환 래퍼 (활성 바스켓 자동 연동)
     
     static func loadWatchlist() -> [String] {
+        let groups = loadBasketGroups()
+        if let active = groups.first(where: { $0.isActive }) {
+            return active.symbols
+        }
+        if let first = groups.first {
+            setActiveBasketGroup(groupID: first.id)
+            return first.symbols
+        }
+        return ["005930", "000660", "035420"]
+    }
+    
+    static func saveWatchlist(_ symbols: [String]) {
+        let groups = loadBasketGroups()
+        if let active = groups.first(where: { $0.isActive }) {
+            saveSymbols(symbols, inGroup: active.id)
+        } else if let first = groups.first {
+            saveSymbols(symbols, inGroup: first.id)
+        }
+    }
+    
+    private static func fetchStockMasterMap(in context: ModelContext) -> [String: StockMasterEntity] {
+        let masterDescriptor = FetchDescriptor<StockMasterEntity>()
+        let masters = (try? context.fetch(masterDescriptor)) ?? .init()
+        var map: [String: StockMasterEntity] = .init()
+        for m in masters {
+            map[m.symbol] = m
+        }
+        return map
+    }
+    
+    // MARK: - 시스템 런타임 설정 (SystemRuntimeSettings) SwiftData 입출력
+    
+    static func loadSystemSettingsData() -> Data? {
         let context = sharedContainer.mainContext
-        let descriptor = FetchDescriptor<WatchlistItemEntity>(
+        let descriptor = FetchDescriptor<SystemSettingsEntity>()
+        guard let entities = try? context.fetch(descriptor),
+              let record = entities.first(where: { $0.profileKey == "default" }) else {
+            return nil
+        }
+        return record.payloadJSON
+    }
+    
+    static func saveSystemSettingsData(_ data: Data) {
+        let context = sharedContainer.mainContext
+        let descriptor = FetchDescriptor<SystemSettingsEntity>()
+        let entities = (try? context.fetch(descriptor)) ?? .init()
+        
+        if let existing = entities.first(where: { $0.profileKey == "default" }) {
+            existing.payloadJSON = data
+            existing.updatedAt = Date()
+        } else {
+            context.insert(SystemSettingsEntity(profileKey: "default", payloadJSON: data))
+        }
+        
+        try? context.save()
+    }
+    
+    static func deleteSystemSettingsData() {
+        let context = sharedContainer.mainContext
+        let descriptor = FetchDescriptor<SystemSettingsEntity>()
+        let entities = (try? context.fetch(descriptor)) ?? .init()
+        for entity in entities {
+            context.delete(entity)
+        }
+        try? context.save()
+    }
+    
+    // MARK: - 전략 프리셋 (StrategyPreset) SwiftData 입출력
+    
+    static func loadPresets() -> [StrategyPreset] {
+        let context = sharedContainer.mainContext
+        let descriptor = FetchDescriptor<StrategyPresetEntity>(
             sortBy: [SortDescriptor(\.sortOrder, order: .forward)]
         )
         
         if let entities = try? context.fetch(descriptor), !entities.isEmpty {
-            let unlinked = entities.filter { $0.stockMaster == nil }
-            if !unlinked.isEmpty {
-                let masterMap = fetchStockMasterMap(in: context)
-                for item in unlinked {
-                    item.stockMaster = masterMap[item.symbol]
-                }
-                try? context.save()
+            let decoder = JSONDecoder()
+            let decodedPresets = entities.compactMap { entity -> StrategyPreset? in
+                try? decoder.decode(StrategyPreset.self, from: entity.payloadJSON)
             }
-            return entities.map { $0.symbol }
+            if !decodedPresets.isEmpty {
+                let merged = mergeWithDefaultPresets(decodedPresets)
+                if merged.count != decodedPresets.count {
+                    savePresets(merged)
+                }
+                return merged
+            }
         }
         
-        let defaultWatchlist = ["005930", "000660", "035420"]
-        saveWatchlist(defaultWatchlist)
-        return defaultWatchlist
+        let defaults = StrategyPreset.defaultPresets
+        savePresets(defaults)
+        return defaults
     }
     
-    static func saveWatchlist(_ symbols: [String]) {
+    static func savePresets(_ presets: [StrategyPreset]) {
         let context = sharedContainer.mainContext
-        let descriptor = FetchDescriptor<WatchlistItemEntity>()
-        let existingEntities = (try? context.fetch(descriptor)) ?? []
-        let masterMap = fetchStockMasterMap(in: context)
+        let descriptor = FetchDescriptor<StrategyPresetEntity>()
+        let existingEntities = (try? context.fetch(descriptor)) ?? .init()
         
-        let incomingSet = Set(symbols)
-        for entity in existingEntities where !incomingSet.contains(entity.symbol) {
+        let incomingIDs = Set(presets.map { $0.id.uuidString })
+        for entity in existingEntities where !incomingIDs.contains(entity.presetIDString) {
             context.delete(entity)
         }
         
-        var existingBySymbol: [String: WatchlistItemEntity] = [:]
-        for entity in existingEntities where incomingSet.contains(entity.symbol) {
-            existingBySymbol[entity.symbol] = entity
+        var existingByID: [String: StrategyPresetEntity] = .init()
+        for entity in existingEntities where incomingIDs.contains(entity.presetIDString) {
+            existingByID[entity.presetIDString] = entity
         }
         
-        for (index, symbol) in symbols.enumerated() {
-            let linkedMaster = masterMap[symbol]
-            if let target = existingBySymbol[symbol] {
+        let encoder = JSONEncoder()
+        for (index, preset) in presets.enumerated() {
+            guard let jsonData = try? encoder.encode(preset) else { continue }
+            let idStr = preset.id.uuidString
+            if let target = existingByID[idStr] {
                 target.sortOrder = index
-                if target.stockMaster == nil {
-                    target.stockMaster = linkedMaster
-                }
+                target.name = preset.name
+                target.payloadJSON = jsonData
+                target.updatedAt = Date()
             } else {
-                context.insert(
-                    WatchlistItemEntity(
-                        symbol: symbol,
-                        sortOrder: index,
-                        stockMaster: linkedMaster
-                    )
+                let newEntity = StrategyPresetEntity(
+                    presetIDString: idStr,
+                    sortOrder: index,
+                    name: preset.name,
+                    payloadJSON: jsonData
                 )
+                context.insert(newEntity)
             }
         }
         
         try? context.save()
     }
     
-    private static func fetchStockMasterMap(in context: ModelContext) -> [String: StockMasterEntity] {
-        let masterDescriptor = FetchDescriptor<StockMasterEntity>()
-        let masters = (try? context.fetch(masterDescriptor)) ?? []
-        var map: [String: StockMasterEntity] = [:]
-        for m in masters {
-            map[m.symbol] = m
+    private static func mergeWithDefaultPresets(_ loaded: [StrategyPreset]) -> [StrategyPreset] {
+        var result: [StrategyPreset] = .init()
+        let loadedMap = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, $0) })
+        
+        for def in StrategyPreset.defaultPresets {
+            result.append(loadedMap[def.id] ?? def)
         }
-        return map
+        
+        let defaultIDs = Set(StrategyPreset.defaultPresets.map { $0.id })
+        for item in loaded where !defaultIDs.contains(item.id) {
+            result.append(item)
+        }
+        return result
     }
-    // [블럭 3/3]
-        // MARK: - 시스템 런타임 설정 (SystemRuntimeSettings) SwiftData 입출력
-        
-        static func loadSystemSettingsData() -> Data? {
-            let context = sharedContainer.mainContext
-            let descriptor = FetchDescriptor<SystemSettingsEntity>()
-            guard let entities = try? context.fetch(descriptor),
-                  let record = entities.first(where: { $0.profileKey == "default" }) else {
-                return nil
-            }
-            return record.payloadJSON
-        }
-        
-        static func saveSystemSettingsData(_ data: Data) {
-            let context = sharedContainer.mainContext
-            let descriptor = FetchDescriptor<SystemSettingsEntity>()
-            let entities = (try? context.fetch(descriptor)) ?? []
-            
-            if let existing = entities.first(where: { $0.profileKey == "default" }) {
-                existing.payloadJSON = data
-                existing.updatedAt = Date()
-            } else {
-                context.insert(SystemSettingsEntity(profileKey: "default", payloadJSON: data))
-            }
-            
-            try? context.save()
-        }
-        
-        static func deleteSystemSettingsData() {
-            let context = sharedContainer.mainContext
-            let descriptor = FetchDescriptor<SystemSettingsEntity>()
-            let entities = (try? context.fetch(descriptor)) ?? []
-            for entity in entities {
-                context.delete(entity)
-            }
-            try? context.save()
-        }
-        
-        // MARK: - 전략 프리셋 (StrategyPreset) SwiftData 입출력
-        
-        static func loadPresets() -> [StrategyPreset] {
-            let context = sharedContainer.mainContext
-            let descriptor = FetchDescriptor<StrategyPresetEntity>(
-                sortBy: [SortDescriptor(\.sortOrder, order: .forward)]
-            )
-            
-            if let entities = try? context.fetch(descriptor), !entities.isEmpty {
-                let decoder = JSONDecoder()
-                let decodedPresets = entities.compactMap { entity -> StrategyPreset? in
-                    try? decoder.decode(StrategyPreset.self, from: entity.payloadJSON)
-                }
-                if !decodedPresets.isEmpty {
-                    let merged = mergeWithDefaultPresets(decodedPresets)
-                    if merged.count != decodedPresets.count {
-                        savePresets(merged)
-                    }
-                    return merged
-                }
-            }
-            
-            let defaults = StrategyPreset.defaultPresets
-            savePresets(defaults)
-            return defaults
-        }
-        
-        static func savePresets(_ presets: [StrategyPreset]) {
-            let context = sharedContainer.mainContext
-            let descriptor = FetchDescriptor<StrategyPresetEntity>()
-            let existingEntities = (try? context.fetch(descriptor)) ?? []
-            
-            let incomingIDs = Set(presets.map { $0.id.uuidString })
-            for entity in existingEntities where !incomingIDs.contains(entity.presetIDString) {
-                context.delete(entity)
-            }
-            
-            var existingByID: [String: StrategyPresetEntity] = [:]
-            for entity in existingEntities where incomingIDs.contains(entity.presetIDString) {
-                existingByID[entity.presetIDString] = entity
-            }
-            
-            let encoder = JSONEncoder()
-            for (index, preset) in presets.enumerated() {
-                guard let jsonData = try? encoder.encode(preset) else { continue }
-                let idStr = preset.id.uuidString
-                if let target = existingByID[idStr] {
-                    target.sortOrder = index
-                    target.name = preset.name
-                    target.payloadJSON = jsonData
-                    target.updatedAt = Date()
-                } else {
-                    let newEntity = StrategyPresetEntity(
-                        presetIDString: idStr,
-                        sortOrder: index,
-                        name: preset.name,
-                        payloadJSON: jsonData
-                    )
-                    context.insert(newEntity)
-                }
-            }
-            
-            try? context.save()
-        }
-        
-        private static func mergeWithDefaultPresets(_ loaded: [StrategyPreset]) -> [StrategyPreset] {
-            var result: [StrategyPreset] = []
-            let loadedMap = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, $0) })
-            
-            for def in StrategyPreset.defaultPresets {
-                result.append(loadedMap[def.id] ?? def)
-            }
-            
-            let defaultIDs = Set(StrategyPreset.defaultPresets.map { $0.id })
-            for item in loaded where !defaultIDs.contains(item.id) {
-                result.append(item)
-            }
-            return result
-        }
-    }
+}
 
-    /// 기존 호출부와 100% 호환되는 전략 프리셋 저장소 래퍼 구조체
-    @MainActor
-    struct StrategyPresetStore {
-        func loadPresets() -> [StrategyPreset] {
-            return AppPersistentSwiftDataStore.loadPresets()
-        }
-        
-        func savePresets(_ presets: [StrategyPreset]) {
-            AppPersistentSwiftDataStore.savePresets(presets)
-        }
+/// 기존 호출부와 100% 호환되는 전략 프리셋 저장소 래퍼 구조체
+@MainActor
+struct StrategyPresetStore {
+    func loadPresets() -> [StrategyPreset] {
+        return AppPersistentSwiftDataStore.loadPresets()
     }
+    
+    func savePresets(_ presets: [StrategyPreset]) {
+        AppPersistentSwiftDataStore.savePresets(presets)
+    }
+}

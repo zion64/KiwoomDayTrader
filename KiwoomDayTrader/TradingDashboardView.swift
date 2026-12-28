@@ -1,12 +1,13 @@
 // [블럭 1/1]
 // ============================================================================
 // 파일명: TradingDashboardView.swift
-// 설명: MarketOverviewIndexService를 상위 공유 상태로 통합하여 상단 헤더·시황 탭·자동매매 급락장 방어 가드에 연동하는 모듈
+// 설명: 상단 2단 헤더 고정 우선순위 및 HSplitView 가변 영역 레이아웃 안정화를 적용한 메인 대시보드 모듈
 // 변경이력:
 // 1. 2026-12-26 15:52, MarketOverviewIndexService를 상위 공유 상태로 통합하여 상단 헤더와 종합시황정보 탭 동기화
 // 2. 2026-12-26 18:55, AutoTradingCoordinator에 indexService를 바인딩해 코스피·코스닥 급락 경계 시 신규 매수 자동 방어 연동
 // 3. 2026-12-27 10:20, container.bindMarketIndexService(indexService) 연동을 통해 국내 지수 조회에 공유 토큰·유량제한·URL 로깅 적용
 // 4. 2026-12-27 18:24, '전량 청산' 클릭 시 확인 대화상자 없이 즉시 일괄 시장가 청산이 실행되도록 confirmationDialog 제거
+// 5. 2026-12-28 23:36, 좌측 바스켓 그룹 섹션 추가 시 상단 헤더가 위로 밀려 잘리는 현상 방지를 위해 HSplitView 높이 제약 및 레이아웃 우선순위 고정
 // ============================================================================
 
 import SwiftUI
@@ -51,6 +52,9 @@ struct TradingDashboardView: View {
                 showSystemSettingsSheet: $showSystemSettingsSheet
             )
             .id(activeExchangeTag)
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(2)
+            
             Divider()
             
             HSplitView {
@@ -59,51 +63,62 @@ struct TradingDashboardView: View {
                     nameResolver: container.nameResolver,
                     isSimulationMode: container.isSimulationMode
                 )
-                .frame(minWidth: 340, maxWidth: 420)
+                .frame(minWidth: 340, maxWidth: 420, maxHeight: .infinity)
                 
                 VStack(spacing: 0) {
                     AccountHoldingsPanelView(
                         coordinator: container.coordinator,
                         isCredentialsValid: container.currentCredentials.isValid || container.isSimulationMode
                     )
-                    Divider()
-                    bottomTabSwitcherBar
+                    .fixedSize(horizontal: false, vertical: true)
+                    
                     Divider()
                     
-                    switch selectedTab {
-                    case .liveMetrics:
-                        LiveSymbolMetricsPanelView(
-                            coordinator: container.coordinator,
-                            nameResolver: container.nameResolver,
-                            viewModel: viewModel
-                        )
-                    case .candleChart:
-                        CandlestickChartView(
-                            coordinator: container.coordinator,
-                            nameResolver: container.nameResolver,
-                            viewModel: viewModel
-                        )
-                    case .liveLogs:
-                        TradingLogViewerView(
-                            coordinator: container.coordinator,
-                            nameResolver: container.nameResolver,
-                            isSimulationMode: container.isSimulationMode
-                        )
-                    case .marketOverview:
-                        MarketOverviewSidebarView(
-                            container: container,
-                            indexService: indexService
-                        )
-                    case .tradeJournal:
-                        TradeJournalViewerView(
-                            coordinator: container.coordinator,
-                            isSimulationMode: container.isSimulationMode
-                        )
+                    bottomTabSwitcherBar
+                        .fixedSize(horizontal: false, vertical: true)
+                    
+                    Divider()
+                    
+                    Group {
+                        switch selectedTab {
+                        case .liveMetrics:
+                            LiveSymbolMetricsPanelView(
+                                coordinator: container.coordinator,
+                                nameResolver: container.nameResolver,
+                                viewModel: viewModel
+                            )
+                        case .candleChart:
+                            CandlestickChartView(
+                                coordinator: container.coordinator,
+                                nameResolver: container.nameResolver,
+                                viewModel: viewModel
+                            )
+                        case .liveLogs:
+                            TradingLogViewerView(
+                                coordinator: container.coordinator,
+                                nameResolver: container.nameResolver,
+                                isSimulationMode: container.isSimulationMode
+                            )
+                        case .marketOverview:
+                            MarketOverviewSidebarView(
+                                container: container,
+                                indexService: indexService
+                            )
+                        case .tradeJournal:
+                            TradeJournalViewerView(
+                                coordinator: container.coordinator,
+                                isSimulationMode: container.isSimulationMode
+                            )
+                        }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .frame(minWidth: 580)
+                .frame(minWidth: 580, maxWidth: .infinity, maxHeight: .infinity)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .layoutPriority(1)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             container.bindMarketIndexService(indexService)

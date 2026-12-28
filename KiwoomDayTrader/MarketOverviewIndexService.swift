@@ -1,12 +1,19 @@
+// [블럭 1/5]
 // ============================================================================
 // 파일명: MarketOverviewIndexService.swift
-// 설명: WebSocket 실시간 업종지수(0J) 우선 반영 + 휴장일·장마감 후 1회 종가 조회 후 반복 REST 폴링 자동 스킵 모듈
+// 설명: SwiftData 설정 기반 KRX 접속매매(WebSocket 0J)·동시호가(REST ka20001) 및 미국 3대 지수(CME 활성 근월물 NQH27 자동 산출) 조회 모듈
 // 변경이력:
 // 1. 2026-12-26 15:52, 국내·미국 6대 핵심 지수 조회 및 코스피·코스닥 5단계 시장 국면(강세 상승장~급락 경계) 실시간 판별
 // 2. 2026-12-26 18:55, 종목 소속 시장(KOSPI/KOSDAQ)의 급락 경계 국면 여부를 판정하는 isMarketCrashGuardTriggered 메서드 추가
 // 3. 2026-12-27 10:20, 공유 KiwoomAuthManager(토큰 캐싱)·ApiRateLimiter(.backgroundQuery)·API 호출 URL 로깅 연동
 // 4. 2026-12-27 10:52, 키움 WebSocket 실시간 업종지수(0J: 코스피 001 · 코스닥 101 · 코스피200 201) 즉시 수신 메서드(applyRealtimeSectorTick) 추가
 // 5. 2026-12-27 11:08, 주말·공휴일 휴장일 및 장마감 후에는 최초 1회 종가 조회 후 30초 반복 REST 폴링 스킵 적용
+// 6. 2026-12-28 15:02, MTS 지수 불일치 해결을 위해 국내 지수의 지연된 CNBC 폴백을 완전 제거하고 키움 ka20001 응답 배열·전일대비기호(pred_pre_sig) 부호 보정 적용
+// 7. 2026-12-28 15:22, SwiftData 설정·단축개장일 기반 동적 KRX 장중 판별 적용(장중 국내 REST 폴링 금지, 장외 3대 지수 확보 시까지 폴링 및 ka20001 mrkt_tp·소수점 스케일 보정)
+// 8. 2026-12-28 15:30, KRX 장전·장마감 동시호가 구간(개장 전 10분 · 종료 전 10분) 판별 추가 및 동시호가 시간대 REST API(ka20001) 조회 활성화
+// 9. 2026-12-28 15:34, 정규장 종료 후 종가 확정 유예 구간(종료 후 15분간, 일반일 15:30~15:45)까지 REST 폴링을 유지해 최종 확정 종가 지수 변동 반영
+// 10. 2026-12-28 22:25, 나스닥 100 선물(NQ=F)·나스닥 종합(^IXIC)·필라델피아 반도체(^SOX) 실시간 시세를 Yahoo Finance Chart API 1순위로 조회해 MTS 선물 시세와 동기화
+// 11. 2026-12-28 22:34, CME 나스닥 100 선물 분기 만기일 기반 활성 근월물(예: NQH27.CME) 자동 산출 및 우선 조회 적용으로 MTS 선물 가격 일치화
 // ============================================================================
 
 import Foundation
@@ -66,6 +73,7 @@ nonisolated struct MarketIndexQuote: Identifiable, Sendable, Equatable {
     }
 }
 
+// [블럭 2/5]
 /// 6대 국내·해외 주요 지수 조회 및 코스피·코스닥 시장 국면 실시간 판별 클래스
 @MainActor
 final class MarketOverviewIndexService: ObservableObject {
@@ -83,19 +91,21 @@ final class MarketOverviewIndexService: ObservableObject {
     private var apiLogCallback: ApiLogCallback?
     private var previousPriceMap: [String: Double] = [:]
     private var lastWebSocketSectorTickTime: [String: Date] = [:]
-    private var fetchedDomesticClosedCacheDate: String?
+    private var completedOffHoursSessionSignature: String?
     private let seoulTimeZone = TimeZone(identifier: "Asia/Seoul")!
     
     init() {
+        let activeNqCode = Self.resolveActiveCMENasdaqFuturesSymbol(at: Date())
         self.indices = [
             MarketIndexQuote(id: "KOSPI", name: "코스피 (KOSPI)", regionLabel: "KRX", price: 0, change: 0, changePercent: 0, isMarketClosed: true),
             MarketIndexQuote(id: "KOSDAQ", name: "코스닥 (KOSDAQ)", regionLabel: "KRX", price: 0, change: 0, changePercent: 0, isMarketClosed: true),
             MarketIndexQuote(id: "KPI200", name: "코스피 200", regionLabel: "KRX", price: 0, change: 0, changePercent: 0, isMarketClosed: true),
-            MarketIndexQuote(id: "NQ_FUT", name: "나스닥 100 선물", regionLabel: "US Futures", price: 0, change: 0, changePercent: 0, isMarketClosed: true),
+            MarketIndexQuote(id: "NQ_FUT", name: "나스닥 100 선물 (\(activeNqCode))", regionLabel: "CME", price: 0, change: 0, changePercent: 0, isMarketClosed: true),
             MarketIndexQuote(id: "IXIC", name: "나스닥 종합", regionLabel: "US Market", price: 0, change: 0, changePercent: 0, isMarketClosed: true),
             MarketIndexQuote(id: "SOX", name: "필라델피아 반도체", regionLabel: "US Semi", price: 0, change: 0, changePercent: 0, isMarketClosed: true)
         ]
     }
+    
     /// WebSocket 실시간 업종지수(0J: 001 코스피 · 101 코스닥 · 201 코스피200) 수신 시 REST 호출 없이 즉시 지수를 갱신하는 메서드
     func applyRealtimeSectorTick(_ tick: SectorIndexTick) {
         let targetId: String
@@ -106,7 +116,10 @@ final class MarketOverviewIndexService: ObservableObject {
         default: return
         }
         
-        guard let idx = indices.firstIndex(where: { $0.id == targetId }), tick.price > 0 else { return }
+        let normalizedPrice = normalizeIndexPointScale(tick.price)
+        let normalizedChange = normalizeIndexPointScale(abs(tick.change)) * (tick.change < 0 ? -1.0 : 1.0)
+        
+        guard let idx = indices.firstIndex(where: { $0.id == targetId }), normalizedPrice > 0 else { return }
         let existing = indices[idx]
         if existing.price > 0 {
             previousPriceMap[targetId] = existing.price
@@ -116,8 +129,8 @@ final class MarketOverviewIndexService: ObservableObject {
             id: existing.id,
             name: existing.name,
             regionLabel: "KRX·실시간",
-            price: tick.price,
-            change: tick.change,
+            price: normalizedPrice,
+            change: normalizedChange,
             changePercent: tick.changePercent,
             isMarketClosed: false
         )
@@ -191,7 +204,7 @@ final class MarketOverviewIndexService: ObservableObject {
         self.sharedAuthManager = authManager
         self.sharedRateLimiter = rateLimiter
         self.apiLogCallback = logCallback
-        self.fetchedDomesticClosedCacheDate = nil
+        self.completedOffHoursSessionSignature = nil
     }
     
     func startAutoRefresh() {
@@ -208,6 +221,16 @@ final class MarketOverviewIndexService: ObservableObject {
         pollingTask?.cancel()
         pollingTask = nil
     }
+    
+    // [블럭 3/5]
+    private enum DomesticSessionPhase: String {
+        case krxRegularOpen = "OPEN"
+        case callAuction = "CALL_AUCTION"
+        case beforeOpen = "PRE_OPEN"
+        case afterClose = "POST_CLOSE"
+        case holiday = "HOLIDAY"
+    }
+    
     func refreshAllIndices(forceDomestic: Bool = true) async {
         guard !isLoading else { return }
         isLoading = true
@@ -215,37 +238,52 @@ final class MarketOverviewIndexService: ObservableObject {
         
         let now = Date()
         let todayKST = currentKSTDateString(for: now)
-        let isDomesticClosedNow = isKoreanMarketClosedNow(now)
+        let sessionPhase = resolveDomesticSessionPhase(at: now)
+        let sessionSignature = "\(todayKST)_\(sessionPhase.rawValue)"
+        let activeNqCode = Self.resolveActiveCMENasdaqFuturesSymbol(at: now)
         
-        let domesticDefs: [(id: String, name: String, sectorCode: String, cnbcSym: String)] = [
-            ("KOSPI", "코스피 (KOSPI)", "001", ".KS11"),
-            ("KOSDAQ", "코스닥 (KOSDAQ)", "101", ".KQ11"),
-            ("KPI200", "코스피 200", "201", ".KS200")
+        let domesticDefs: [(id: String, name: String, sectorCode: String)] = [
+            ("KOSPI", "코스피 (KOSPI)", "001"),
+            ("KOSDAQ", "코스닥 (KOSDAQ)", "101"),
+            ("KPI200", "코스피 200", "201")
         ]
         
-        let usDefs: [(id: String, name: String, region: String, cnbcSyms: [String], stooqSym: String)] = [
-            ("NQ_FUT", "나스닥 100 선물", "US Futures", ["@ND.1", "NQ.1"], "nq.f"),
-            ("IXIC", "나스닥 종합", "US Market", [".IXIC"], "^ndq"),
-            ("SOX", "필라델피아 반도체", "US Semi", ["SOX.X", ".SOX"], "^sox")
+        let usDefs: [(id: String, name: String, region: String, yahooSyms: [String], cnbcSyms: [String], stooqSym: String)] = [
+            ("NQ_FUT", "나스닥 100 선물 (\(activeNqCode))", "CME", ["\(activeNqCode).CME", "NQ=F"], ["@ND.1", "NQ.1"], "nq.f"),
+            ("IXIC", "나스닥 종합", "US Market", ["^IXIC"], [".IXIC"], "^ndq"),
+            ("SOX", "필라델피아 반도체", "US Semi", ["^SOX"], ["SOX.X", ".SOX"], "^sox")
         ]
         
         let creds = credentialsProvider?()
         var nextList: [MarketIndexQuote] = []
-        let skipClosedPolling = !forceDomestic && isDomesticClosedNow && (fetchedDomesticClosedCacheDate == todayKST)
-        var fetchedAnyDomestic = false
+        
+        let isLiveStreamingPhase = (sessionPhase == .krxRegularOpen || sessionPhase == .callAuction)
+        if isLiveStreamingPhase {
+            completedOffHoursSessionSignature = nil
+        }
+        
+        let hasAllThreeDomesticQuotes = domesticDefs.allSatisfy { def in
+            (indices.first(where: { $0.id == def.id })?.price ?? 0) > 0
+        }
+        let isOffHoursAlreadySatisfied = !forceDomestic
+        && !isLiveStreamingPhase
+        && completedOffHoursSessionSignature == sessionSignature
+        && hasAllThreeDomesticQuotes
+        
+        var allDomesticSucceededThisCycle = true
         
         for item in domesticDefs {
-            if let lastWsTime = lastWebSocketSectorTickTime[item.id],
-               now.timeIntervalSince(lastWsTime) < 15.0,
-               let current = indices.first(where: { $0.id == item.id }),
-               current.price > 0 {
-                nextList.append(current)
+            // 1. KRX 접속매매 시간 중에는 오직 WebSocket(0J) 실시간 수신만 사용 (동시호가·종가확정 구간에는 REST API 허용, 수동 새로고침 시 1회 허용)
+            if sessionPhase == .krxRegularOpen && !forceDomestic {
+                if let current = indices.first(where: { $0.id == item.id }) {
+                    nextList.append(current)
+                }
                 continue
             }
             
-            if skipClosedPolling,
-               let current = indices.first(where: { $0.id == item.id }),
-               current.price > 0 {
+            // 2. 장외 시간(개장 전/완전 마감 후/휴장일)에 이미 3대 지수 확정값을 모두 확보했다면 중복 폴링 중단
+            if isOffHoursAlreadySatisfied,
+               let current = indices.first(where: { $0.id == item.id }) {
                 nextList.append(current)
                 continue
             }
@@ -254,6 +292,7 @@ final class MarketOverviewIndexService: ObservableObject {
                 previousPriceMap[item.id] = prev.price
             }
             
+            // 3. 동시호가·종가확정 시간, 장외 시간 또는 수동 새로고침 시 키움 REST(ka20001) 호출
             if let kiwoomQuote = await fetchDomesticIndexFromKiwoom(
                 id: item.id,
                 name: item.name,
@@ -261,31 +300,30 @@ final class MarketOverviewIndexService: ObservableObject {
                 credentials: creds
             ) {
                 nextList.append(kiwoomQuote)
-                fetchedAnyDomestic = true
-            } else if let cnbcQuote = await fetchFromCNBC(
-                id: item.id,
-                name: item.name,
-                region: "KRX",
-                symbols: [item.cnbcSym]
-            ) {
-                nextList.append(cnbcQuote)
-                fetchedAnyDomestic = true
-            } else if let prev = indices.first(where: { $0.id == item.id }) {
-                nextList.append(prev)
+            } else {
+                allDomesticSucceededThisCycle = false
+                if let prev = indices.first(where: { $0.id == item.id }) {
+                    nextList.append(prev)
+                }
             }
         }
         
-        if isDomesticClosedNow && fetchedAnyDomestic {
-            fetchedDomesticClosedCacheDate = todayKST
-        } else if !isDomesticClosedNow {
-            fetchedDomesticClosedCacheDate = nil
+        if !isLiveStreamingPhase && allDomesticSucceededThisCycle {
+            completedOffHoursSessionSignature = sessionSignature
         }
         
         for item in usDefs {
             if let prev = indices.first(where: { $0.id == item.id }), prev.price > 0 {
                 previousPriceMap[item.id] = prev.price
             }
-            if let cnbcQuote = await fetchFromCNBC(
+            if let yahooQuote = await fetchFromYahooRealtimeChart(
+                id: item.id,
+                name: item.name,
+                region: item.region,
+                symbols: item.yahooSyms
+            ) {
+                nextList.append(yahooQuote)
+            } else if let cnbcQuote = await fetchFromCNBC(
                 id: item.id,
                 name: item.name,
                 region: item.region,
@@ -310,16 +348,86 @@ final class MarketOverviewIndexService: ObservableObject {
         }
     }
     
-    /// 현재 KST 기준 주말·공휴일 휴장일이거나 장 운영 외 시간(07:55 이전 또는 15:35 이후)인지 판별하는 헬퍼 메서드
-    private func isKoreanMarketClosedNow(_ date: Date) -> Bool {
-        if KRXMarketHolidayCalendar.holidayDescription(for: date) != nil {
-            return true
+    /// 현재 날짜(KST)를 기준으로 CME E-mini NASDAQ-100 활성 근월물 심볼(예: NQH27, NQM27, NQU27, NQZ27)을 자동 산출하는 헬퍼
+    nonisolated static func resolveActiveCMENasdaqFuturesSymbol(at date: Date) -> String {
+        let tz = TimeZone(identifier: "Asia/Seoul")!
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = tz
+        let comps = cal.dateComponents([.year, .month, .day], from: date)
+        let year = comps.year ?? 2026
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        
+        // CME 분기 만기월(3=H, 6=M, 9=U, 12=Z) 및 세 번째 금요일 기준 롤오버 판정
+        let quarterDefs: [(qMonth: Int, code: String)] = [
+            (3, "H"),
+            (6, "M"),
+            (9, "U"),
+            (12, "Z")
+        ]
+        
+        for q in quarterDefs {
+            if month < q.qMonth {
+                let yy = String(format: "%02d", year % 100)
+                return "NQ\(q.code)\(yy)"
+            } else if month == q.qMonth {
+                let thirdFridayDay = thirdFridayOfMonth(year: year, month: q.qMonth, calendar: cal)
+                if day < thirdFridayDay {
+                    let yy = String(format: "%02d", year % 100)
+                    return "NQ\(q.code)\(yy)"
+                }
+            }
         }
+        
+        let nextYY = String(format: "%02d", (year + 1) % 100)
+        return "NQH\(nextYY)"
+    }
+    
+    private nonisolated static func thirdFridayOfMonth(year: Int, month: Int, calendar: Calendar) -> Int {
+        var firstDayComps = DateComponents()
+        firstDayComps.year = year
+        firstDayComps.month = month
+        firstDayComps.day = 1
+        guard let firstDate = calendar.date(from: firstDayComps) else { return 18 }
+        let weekday = calendar.component(.weekday, from: firstDate) // 1=일 ... 6=금
+        let offsetToFirstFriday = (6 - weekday + 7) % 7
+        return 1 + offsetToFirstFriday + 14
+    }
+    
+    /// SwiftData 휴장일·단축개장일 스케줄과 시스템 설정의 장 개장·마감 시각을 읽어 접속매매 및 동시호가·종가확정(개장 전 10분 · 종료 전 10분~종료 후 15분) 구간을 동적으로 판별하는 헬퍼
+    private func resolveDomesticSessionPhase(at date: Date) -> DomesticSessionPhase {
+        if KRXMarketHolidayCalendar.holidayDescription(for: date) != nil {
+            return .holiday
+        }
+        
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = seoulTimeZone
         let comps = calendar.dateComponents([.hour, .minute], from: date)
-        let minutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
-        return minutes < (7 * 60 + 55) || minutes > (15 * 60 + 35)
+        let nowMinutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        
+        let sys = SystemSettingsStore.current
+        let customSchedule = KRXMarketHolidayCalendar.customTradingSchedule(for: date)
+        
+        let openMinutes = customSchedule.map { $0.openHour * 60 + $0.openMinute }
+        ?? (sys.marketOpenHour * 60 + sys.marketOpenMinute)
+        let closeMinutes = customSchedule.map { $0.closeHour * 60 + $0.closeMinute }
+        ?? (sys.marketCloseHour * 60 + sys.marketCloseMinute)
+        
+        let preCallAuctionStart = max(0, openMinutes - 10)
+        let closingCallAuctionStart = max(openMinutes, closeMinutes - 10)
+        let postCloseSettlementEnd = closeMinutes + 15
+        
+        if nowMinutes < preCallAuctionStart {
+            return .beforeOpen
+        } else if nowMinutes < openMinutes {
+            return .callAuction
+        } else if nowMinutes < closingCallAuctionStart {
+            return .krxRegularOpen
+        } else if nowMinutes <= postCloseSettlementEnd {
+            return .callAuction
+        } else {
+            return .afterClose
+        }
     }
     
     private func currentKSTDateString(for date: Date) -> String {
@@ -328,6 +436,8 @@ final class MarketOverviewIndexService: ObservableObject {
         formatter.timeZone = seoulTimeZone
         return formatter.string(from: date)
     }
+    
+    // [블럭 4/5]
     private func fetchDomesticIndexFromKiwoom(
         id: String,
         name: String,
@@ -361,7 +471,14 @@ final class MarketOverviewIndexService: ObservableObject {
         req.setValue("N", forHTTPHeaderField: "cont-yn")
         req.setValue("", forHTTPHeaderField: "next-key")
         
-        let mrktTp = (sectorCode == "101") ? "1" : "0"
+        // 키움 ka20001 공식 시장구분: 0=코스피, 1=코스닥, 2=코스피200
+        let mrktTp: String
+        switch sectorCode {
+        case "101": mrktTp = "1"
+        case "201": mrktTp = "2"
+        default: mrktTp = "0"
+        }
+        
         req.httpBody = try? JSONSerialization.data(withJSONObject: [
             "mrkt_tp": mrktTp,
             "inds_cd": sectorCode
@@ -369,7 +486,7 @@ final class MarketOverviewIndexService: ObservableObject {
         
         emitApiLogIfEnabled(
             symbol: id,
-            message: "[REST 호출] POST \(sectUrl.absoluteString) | api-id:ka20001 | 지수:\(id)(inds_cd:\(sectorCode))",
+            message: "[REST 호출] POST \(sectUrl.absoluteString) | api-id:ka20001 | mrkt_tp:\(mrktTp), inds_cd:\(sectorCode)",
             isError: false
         )
         
@@ -393,8 +510,18 @@ final class MarketOverviewIndexService: ObservableObject {
             return nil
         }
         
-        let rawPrice = parseDouble(json["cur_prc"] ?? json["inds_cur_prc"])
-        let price = abs(rawPrice)
+        let payloadDict: [String: Any] = {
+            if let list = json["stk_inds_cur_prc_qry"] as? [[String: Any]], let first = list.first {
+                return first
+            }
+            if let list = json["inds_cur_prc_qry"] as? [[String: Any]], let first = list.first {
+                return first
+            }
+            return json
+        }()
+        
+        let rawPrice = parseDouble(payloadDict["cur_prc"] ?? payloadDict["inds_cur_prc"])
+        let price = normalizeIndexPointScale(abs(rawPrice))
         guard price > 0 else {
             emitApiLogIfEnabled(
                 symbol: id,
@@ -404,8 +531,18 @@ final class MarketOverviewIndexService: ObservableObject {
             return nil
         }
         
-        let change = parseDouble(json["pred_pre"] ?? json["cmpr_pric"])
-        let changePercent = parseDouble(json["flu_rt"] ?? json["prdy_ctrt"])
+        let rawChange = parseDouble(payloadDict["pred_pre"] ?? payloadDict["cmpr_pric"])
+        var change = normalizeIndexPointScale(abs(rawChange)) * (rawChange < 0 ? -1.0 : 1.0)
+        var changePercent = parseDouble(payloadDict["flu_rt"] ?? payloadDict["prdy_ctrt"])
+        
+        let preSig = (payloadDict["pred_pre_sig"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if preSig == "4" || preSig == "5" || rawPrice < 0 {
+            change = -abs(change)
+            changePercent = -abs(changePercent)
+        } else if preSig == "1" || preSig == "2" {
+            change = abs(change)
+            changePercent = abs(changePercent)
+        }
         
         emitApiLogIfEnabled(
             symbol: id,
@@ -416,7 +553,7 @@ final class MarketOverviewIndexService: ObservableObject {
         return MarketIndexQuote(
             id: id,
             name: name,
-            regionLabel: "KRX",
+            regionLabel: "KRX·API",
             price: price,
             change: change,
             changePercent: changePercent,
@@ -424,27 +561,73 @@ final class MarketOverviewIndexService: ObservableObject {
         )
     }
     
+    /// 키움 업종지수 정수 스케일(예: 514231 -> 5142.31)이 내려올 경우 소수점 2자리 지수 단위로 보정하는 헬퍼
+    private func normalizeIndexPointScale(_ value: Double) -> Double {
+        guard value >= 30_000.0 else { return value }
+        return value / 100.0
+    }
+    
     private func emitApiLogIfEnabled(symbol: String, message: String, isError: Bool) {
         guard SystemSettingsStore.current.enableApiCallLogging else { return }
         apiLogCallback?(symbol, message, isError)
     }
-    private func fetchFromCNBC(id: String, name: String, region: String, symbols: [String]) async -> MarketIndexQuote? {
-        let hostName = "quote" + ".cnbc.com"
+    // [블럭 5/5]
+    /// Yahoo Finance 실시간 Chart 메타데이터 API를 통해 활성 CME 근월물(예: NQH27.CME) 및 주요 지수를 순차 조회하는 메서드
+    private func fetchFromYahooRealtimeChart(id: String, name: String, region: String, symbols: [String]) async -> MarketIndexQuote? {
+        let scheme = "https" + "://"
+        let host = "query1." + "finance." + "yahoo.com"
         for sym in symbols {
-            var components = URLComponents()
-            components.scheme = "https"
-            components.host = hostName
-            components.path = "/quote-html-webservice/restQuote/symbolType/symbol"
-            components.queryItems = [
-                URLQueryItem(name: "symbols", value: sym),
-                URLQueryItem(name: "requestMethod", value: "itv"),
-                URLQueryItem(name: "noform", value: "1"),
-                URLQueryItem(name: "partnerId", value: "2"),
-                URLQueryItem(name: "fund", value: "1"),
-                URLQueryItem(name: "exthrs", value: "1"),
-                URLQueryItem(name: "output", value: "json")
-            ]
-            guard let url = components.url else { continue }
+            let encodedSym = sym.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sym
+            guard let url = URL(string: "\(scheme)\(host)/v8/finance/chart/\(encodedSym)?interval=1m&range=1d") else {
+                continue
+            }
+            
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 8.0
+            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
+            
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard let httpResp = resp as? HTTPURLResponse, httpResp.statusCode == 200,
+                      let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let chart = root["chart"] as? [String: Any],
+                      let results = chart["result"] as? [[String: Any]],
+                      let first = results.first,
+                      let meta = first["meta"] as? [String: Any] else {
+                    continue
+                }
+                
+                let price = parseDouble(meta["regularMarketPrice"])
+                guard price > 0 else { continue }
+                
+                let prevClose = parseDouble(meta["previousClose"] ?? meta["chartPreviousClose"])
+                let change = prevClose > 0 ? (price - prevClose) : 0.0
+                let changePercent = prevClose > 0 ? ((change / prevClose) * 100.0) : 0.0
+                
+                return MarketIndexQuote(
+                    id: id,
+                    name: name,
+                    regionLabel: region,
+                    price: price,
+                    change: change,
+                    changePercent: changePercent,
+                    isMarketClosed: false
+                )
+            } catch {
+                continue
+            }
+        }
+        return nil
+    }
+    
+    private func fetchFromCNBC(id: String, name: String, region: String, symbols: [String]) async -> MarketIndexQuote? {
+        let scheme = "https" + "://"
+        let host = "quote." + "cnbc.com"
+        let path = "/quote-html-webservice/restQuote/symbolType/symbol"
+        for sym in symbols {
+            let encodedSym = sym.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? sym
+            let queryStr = "symbols=\(encodedSym)&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json"
+            guard let url = URL(string: "\(scheme)\(host)\(path)?\(queryStr)") else { continue }
             
             var req = URLRequest(url: url)
             req.timeoutInterval = 8.0
@@ -483,18 +666,10 @@ final class MarketOverviewIndexService: ObservableObject {
     }
     
     private func fetchFromStooqWithAccurateDiff(id: String, name: String, region: String, symbol: String) async -> MarketIndexQuote? {
-        let hostName = "stooq" + ".com"
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = hostName
-        components.path = "/q/l/"
-        components.queryItems = [
-            URLQueryItem(name: "s", value: symbol),
-            URLQueryItem(name: "f", value: "sd2t2ohlcp"),
-            URLQueryItem(name: "h", value: ""),
-            URLQueryItem(name: "e", value: "csv")
-        ]
-        guard let url = components.url else { return nil }
+        let scheme = "https" + "://"
+        let host = "stooq." + "com"
+        let encodedSym = symbol.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? symbol
+        guard let url = URL(string: "\(scheme)\(host)/q/l/?s=\(encodedSym)&f=sd2t2ohlcp&h=&e=csv") else { return nil }
         
         var req = URLRequest(url: url)
         req.timeoutInterval = 8.0
@@ -511,14 +686,16 @@ final class MarketOverviewIndexService: ObservableObject {
                 .components(separatedBy: .newlines)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
-            guard lines.count >= 2 else { return nil }
+            guard let dataRow = lines.dropFirst(1).first else { return nil }
             
-            let cols = lines[1].components(separatedBy: ",")
-            guard cols.count >= 7, let closePrice = Double(cols[6]), closePrice > 0 else {
+            let cols = dataRow.components(separatedBy: ",")
+            guard let closeStr = cols.dropFirst(6).first,
+                  let closePrice = Double(closeStr),
+                  closePrice > 0 else {
                 return nil
             }
             
-            var prevClose = (cols.count >= 8 ? Double(cols[7]) : nil) ?? 0.0
+            var prevClose = cols.dropFirst(7).first.flatMap { Double($0) } ?? 0.0
             if prevClose <= 0 || abs(prevClose - closePrice) < 0.0001 {
                 if let histPrev = await fetchPreviousCloseFromStooqHistory(symbol: symbol, latestClose: closePrice) {
                     prevClose = histPrev
@@ -545,16 +722,10 @@ final class MarketOverviewIndexService: ObservableObject {
     }
     
     private func fetchPreviousCloseFromStooqHistory(symbol: String, latestClose: Double) async -> Double? {
-        let hostName = "stooq" + ".com"
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = hostName
-        components.path = "/q/d/l/"
-        components.queryItems = [
-            URLQueryItem(name: "s", value: symbol),
-            URLQueryItem(name: "i", value: "d")
-        ]
-        guard let url = components.url else { return nil }
+        let scheme = "https" + "://"
+        let host = "stooq." + "com"
+        let encodedSym = symbol.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? symbol
+        guard let url = URL(string: "\(scheme)\(host)/q/d/l/?s=\(encodedSym)&i=d") else { return nil }
         
         var req = URLRequest(url: url)
         req.timeoutInterval = 8.0
@@ -571,13 +742,19 @@ final class MarketOverviewIndexService: ObservableObject {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && !$0.hasPrefix("Date") }
         
-        guard dataLines.count >= 2 else { return nil }
-        let lastCols = dataLines[dataLines.count - 1].components(separatedBy: ",")
-        let prevCols = dataLines[dataLines.count - 2].components(separatedBy: ",")
+        guard dataLines.count >= 2,
+              let lastLine = dataLines.last,
+              let prevLine = dataLines.dropLast(1).last else {
+            return nil
+        }
         
-        if lastCols.count >= 5, prevCols.count >= 5,
-           let lastBarClose = Double(lastCols[4]),
-           let prevBarClose = Double(prevCols[4]),
+        let lastCols = lastLine.components(separatedBy: ",")
+        let prevCols = prevLine.components(separatedBy: ",")
+        
+        if let lastCloseStr = lastCols.dropFirst(4).first,
+           let prevCloseStr = prevCols.dropFirst(4).first,
+           let lastBarClose = Double(lastCloseStr),
+           let prevBarClose = Double(prevCloseStr),
            prevBarClose > 0 {
             if abs(lastBarClose - latestClose) < 1.0 {
                 return prevBarClose

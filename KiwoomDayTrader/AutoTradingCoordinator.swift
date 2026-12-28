@@ -1,7 +1,7 @@
 // [블럭 1/8]
 // ============================================================================
 // 파일명: AutoTradingCoordinator.swift
-// 설명: 실시간 시세·주문체결(00/04)·업종지수(0J) 스트림, 250ms UI 배치 스로틀링, 자동매매 조율 및 차등 거래비용 적용 모듈
+// 설명: 실시간 시세·주문체결(00/04)·업종지수(0J) 스트림, 80ms 고속 UI 스로틀링, 체결(0B) 우선 보존 및 핵심 감사 로그 SwiftData 저장 모듈
 // 변경이력:
 // 1. 2026-12-26 12:43, 모든 원화 금액 로그 및 알림을 천 단위 콤마 형식으로 표준화
 // 2. 2026-12-26 18:45, 관리·거래정지·투자주의/경고/위험·환기·스팩(SPAC) 종목 신규 매수 원천 차단 가드 추가
@@ -13,9 +13,12 @@
 // 8. 2026-12-27 10:52, WebSocket 실시간 업종지수(0J) 스트림 구독 및 indexService.applyRealtimeSectorTick 즉시 전달 연결
 // 9. 2026-12-27 14:42, 긴급 정지(Kill Switch) 발동 시 구체적인 발동 원인(일일 손실한도 도달 vs 사용자 수동 클릭) 로깅 및 알림 표시 추가
 // 10. 2026-12-27 15:30, NXT 애프터마켓(15:40~20:00) 지정가 안전 가드 및 KRX·NXT(메이커/테이커) 차등 왕복 거래비용률 손익 계산 연동
-// 11. 2026-12-27 17:45, 장시간 가동 시 UI 속도 저하 방지를 위해 250ms 배치 UI 스로틀링, 1.5초 주기 캔들 동기화 및 제외 종목 메모리 회수 추가
+// 11. 2026-12-27 17:45, 장시간 가동 시 UI 속도 저하 방지를 위해 배치 UI 스로틀링, 1.5초 주기 캔들 동기화 및 제외 종목 메모리 회수 추가
 // 12. 2026-12-27 18:16, 매매 전략 교체 완료 로그에 현재 선택된 프리셋 이름(presetName)을 우선 표기하도록 개선
 // 13. 2026-12-27 20:18, 체결 기록 생성 시 해당 종목의 최신 틱 시각(chartCandleTimestamp)을 함께 기록해 시뮬레이션·실전 차트 마커 위치 정밀 일치
+// 14. 2026-12-27 23:40, 주문·체결·오류·긴급정지 등 핵심 감사 로그만 전용 SwiftData(TradingAuditLogsV1.store)에 백그라운드 비동기 저장 및 시작 시 복원 추가
+// 15. 2026-12-28 00:02, 자동·수동·일괄청산 주문 실행 직전(📤 주문 전송) 감사 로그 기록 추가
+// 16. 2026-12-28 08:52, 호가창 체감 시차 단축을 위해 UI 배치 플러시 주기를 80ms로 단축하고 실제 체결(0B) 스냅샷이 0D 호가 단독 갱신에 덮어쓰이지 않도록 우선 보존
 // ============================================================================
 
 import Foundation
@@ -59,8 +62,9 @@ final class AutoTradingCoordinator: ObservableObject {
     private var sectorTask: Task<Void, Never>?
     private var uiFlushTask: Task<Void, Never>?
     
-    // 초당 수십~수백 건의 실시간 틱을 250ms 단위로 묶어 UI에 일괄 반영하는 스로틀링 버퍼
+    // 초당 수십~수백 건의 실시간 틱을 80ms 단위로 묶어 UI에 일괄 반영하는 고속 스로틀링 버퍼
     private var pendingMetricsBuffer: [String: SymbolLiveMetrics] = [:]
+    private var pendingTradePrioritySymbols: Set<String> = []
     private var pendingLivePriceBuffer: [String: Int] = [:]
     private var latestTickTimestampMap: [String: Date] = [:]
     private var lastCandleSyncTime: [String: Date] = [:]
@@ -95,6 +99,17 @@ final class AutoTradingCoordinator: ObservableObject {
         self.maxBudgetPerSymbol = maxBudgetPerSymbol
         
         TradeNotificationService.shared.requestAuthorizationIfNeeded()
+        
+        Task.detached(priority: .utility) {
+            await TradingAuditLogStoreActor.shared.purgeOldLogs(olderThanDays: 30)
+            let restored = await TradingAuditLogStoreActor.shared.fetchRecentAuditLogs(limit: 200)
+            if !restored.isEmpty {
+                await MainActor.run { [weak self] in
+                    guard let self = self, self.logs.isEmpty else { return }
+                    self.logs = restored
+                }
+            }
+        }
     }
     
     /// 시스템 설정의 API 호출기록 로깅 스위치가 활성화된 경우에만 REST URL 및 요청·응답 내역을 기록하는 메서드
@@ -127,6 +142,7 @@ final class AutoTradingCoordinator: ObservableObject {
                 liveMetricsMap.removeValue(forKey: stale)
                 liveCandlesMap.removeValue(forKey: stale)
                 pendingMetricsBuffer.removeValue(forKey: stale)
+                pendingTradePrioritySymbols.remove(stale)
                 pendingLivePriceBuffer.removeValue(forKey: stale)
                 latestTickTimestampMap.removeValue(forKey: stale)
                 lastCandleSyncTime.removeValue(forKey: stale)
@@ -252,12 +268,12 @@ final class AutoTradingCoordinator: ObservableObject {
             }
         }
     // [블럭 3/8]
-        /// 250ms(초당 4회) 주기로 UI 스로틀링 버퍼를 일괄 플러시하여 SwiftUI 전체 뷰 리렌더링 부하를 방지하는 루프
+        /// 80ms(초당 12.5회) 주기로 UI 스로틀링 버퍼를 일괄 플러시하여 호가창 즉각 반응성과 UI 부하 균형을 맞추는 루프
         private func startUIBatchFlushLoop() {
             uiFlushTask?.cancel()
             uiFlushTask = Task { [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    try? await Task.sleep(nanoseconds: 80_000_000)
                     guard let self = self, !Task.isCancelled else { break }
                     self.flushPendingUIUpdates()
                 }
@@ -276,6 +292,7 @@ final class AutoTradingCoordinator: ObservableObject {
             if !pendingMetricsBuffer.isEmpty {
                 let metricsBatch = pendingMetricsBuffer
                 pendingMetricsBuffer.removeAll(keepingCapacity: true)
+                pendingTradePrioritySymbols.removeAll(keepingCapacity: true)
                 for (symbol, metrics) in metricsBatch {
                     liveMetricsMap[symbol] = metrics
                 }
@@ -646,8 +663,15 @@ final class AutoTradingCoordinator: ObservableObject {
             await stateActor.lockSymbol(symbol)
             let isMakerLimit = (orderType == .limit || request.forceLimitOrder)
             let typeTag = orderType == .market ? "시장가" : "지정가"
+            let sideTag = side == .buy ? "매수" : "매도"
             let reasonText = "수동 주문 (\(typeTag))"
             let candleTime = resolveChartCandleTimestamp(for: symbol)
+            
+            appendLog(
+                level: .trade,
+                symbol: symbol,
+                message: "📤 수동 \(sideTag) 주문 전송 (\(typeTag) \(CurrencyFormatter.formatDecimal(quantity))주 @ \(CurrencyFormatter.formatKRW(effectivePrice)), \(request.exchangeOption.rawValue))"
+            )
             
             do {
                 let result = try await orderExecutor.placeOrder(request)
@@ -743,6 +767,12 @@ final class AutoTradingCoordinator: ObservableObject {
                     exchangeOption: exchangeOpt
                 )
                 
+                appendLog(
+                    level: .trade,
+                    symbol: symbol,
+                    message: "📤 일괄 청산 매도 주문 전송 (시장가 \(CurrencyFormatter.formatDecimal(quantity))주, \(exchangeOpt.rawValue))"
+                )
+                
                 do {
                     let result = try await orderExecutor.placeOrder(request)
                     if result.isSuccess {
@@ -779,11 +809,20 @@ final class AutoTradingCoordinator: ObservableObject {
             // 1. 전략 판단 및 주문 실행은 0ms 지연으로 즉시 처리
             let outcome = await strategyEngine.processIncomingTickWithMetrics(tick)
             
-            // 2. UI 갱신용 현재가와 지표는 250ms 배치 버퍼에 적재해 리렌더링 부하 차단
-            pendingLivePriceBuffer[tick.symbol] = tick.currentPrice
+            // 2. UI 갱신용 현재가와 지표는 80ms 배치 버퍼에 적재하되, 실제 체결(0B, volume > 0) 스냅샷이 직후 0D 호가 단독 갱신에 덮어쓰이지 않도록 보호
+            let isRealTradeTick = tick.volume > 0
+            if isRealTradeTick || pendingLivePriceBuffer[tick.symbol] == nil {
+                pendingLivePriceBuffer[tick.symbol] = tick.currentPrice
+            }
             latestTickTimestampMap[tick.symbol] = tick.timestamp
+            
             if let updatedMetrics = outcome.metrics {
-                pendingMetricsBuffer[tick.symbol] = updatedMetrics
+                if isRealTradeTick {
+                    pendingTradePrioritySymbols.insert(tick.symbol)
+                    pendingMetricsBuffer[tick.symbol] = updatedMetrics
+                } else if !pendingTradePrioritySymbols.contains(tick.symbol) {
+                    pendingMetricsBuffer[tick.symbol] = updatedMetrics
+                }
             }
             
             // 3. 분봉 캔들 스냅샷은 종목당 1.5초 간격으로만 갱신
@@ -895,6 +934,14 @@ final class AutoTradingCoordinator: ObservableObject {
             guard await stateActor.canExecuteOrder(for: symbol) else { return }
             await stateActor.lockSymbol(symbol)
             
+            let priceText = CurrencyFormatter.formatKRW(price)
+            let qtyText = CurrencyFormatter.formatDecimal(quantity)
+            appendLog(
+                level: .trade,
+                symbol: symbol,
+                message: "📤 매수 주문 전송 (지정가 \(qtyText)주 @ \(priceText), \(request.exchangeOption.rawValue))"
+            )
+            
             do {
                 let result = try await orderExecutor.placeOrder(request)
                 if result.isSuccess {
@@ -913,8 +960,6 @@ final class AutoTradingCoordinator: ObservableObject {
                     )
                     executionRecords.append(record)
                     
-                    let priceText = CurrencyFormatter.formatKRW(price)
-                    let qtyText = CurrencyFormatter.formatDecimal(quantity)
                     appendLog(level: .trade, symbol: symbol, message: "매수 주문 체결 성공 (\(qtyText)주 @ \(priceText))")
                     TradeNotificationService.shared.notify(
                         category: .buyExecuted,
@@ -956,6 +1001,14 @@ final class AutoTradingCoordinator: ObservableObject {
             let avgBuyPrice = accountSummary.holdings.first { $0.symbol == symbol }?.averageBuyPrice ?? price
             await stateActor.lockSymbol(symbol)
             
+            let priceText = CurrencyFormatter.formatKRW(price)
+            let qtyText = CurrencyFormatter.formatDecimal(currentQty)
+            appendLog(
+                level: .trade,
+                symbol: symbol,
+                message: "📤 매도 주문 전송 (지정가 \(qtyText)주 @ \(priceText), \(request.exchangeOption.rawValue))"
+            )
+            
             do {
                 let result = try await orderExecutor.placeOrder(request)
                 if result.isSuccess {
@@ -970,8 +1023,6 @@ final class AutoTradingCoordinator: ObservableObject {
                         chartCandleTimestamp: tickTimestamp
                     )
                     let stockTitle = nameResolver.displayName(for: symbol)
-                    let priceText = CurrencyFormatter.formatKRW(price)
-                    let qtyText = CurrencyFormatter.formatDecimal(currentQty)
                     let pnlText = CurrencyFormatter.formatSignedKRW(netPnL)
                     appendLog(level: .trade, symbol: symbol, message: "매도 주문 체결 성공 (\(qtyText)주 @ \(priceText), 세후 \(pnlText))")
                     TradeNotificationService.shared.notify(
@@ -1061,6 +1112,39 @@ final class AutoTradingCoordinator: ObservableObject {
             logs.insert(entry, at: 0)
             if logs.count > 500 {
                 logs.removeLast(logs.count - 500)
+            }
+            
+            if shouldPersistToAuditStore(level: level, message: message) {
+                let resolvedStockName = symbol.map { nameResolver.displayName(for: $0) } ?? "-"
+                let isSim = (minuteChartClient == nil)
+                Task.detached(priority: .utility) {
+                    await TradingAuditLogStoreActor.shared.appendAuditLog(
+                        id: entry.id,
+                        timestamp: entry.timestamp,
+                        levelRaw: entry.level.rawValue,
+                        symbol: entry.symbol,
+                        stockName: resolvedStockName,
+                        message: entry.message,
+                        isSimulation: isSim
+                    )
+                }
+            }
+        }
+        
+        /// 주문·체결(.trade), 오류(.error) 및 긴급정지·손실한도·보호가드 등 핵심 경고(.warning)만 선별하는 판별 헬퍼
+        private func shouldPersistToAuditStore(level: TradingLogEntry.Level, message: String) -> Bool {
+            switch level {
+            case .trade, .error:
+                return true
+            case .warning:
+                return message.contains("긴급 정지")
+                    || message.contains("손실 한도")
+                    || message.contains("일괄")
+                    || message.contains("차단")
+                    || message.contains("보류")
+                    || message.contains("거부")
+            case .info, .signal:
+                return false
             }
         }
     }

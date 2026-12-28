@@ -1,11 +1,12 @@
 // [블럭 1/3]
 // ============================================================================
 // 파일명: AccountHoldingsPanelView.swift
-// 설명: 보유 종목 테이블 및 당일 성과 카드에서 현재 거래소(KRX/NXT/SOR)별 왕복 거래비용률을 반영해 추정거래비용을 산출하는 모듈
+// 설명: 보유 종목 테이블 및 당일 성과 카드에서 현재 거래소(KRX/NXT/SOR)별 왕복 거래비용률을 반영해 추정거래비용을 산출하고 0종목 시에도 헤더·고정 높이를 유지하는 모듈
 // 변경이력:
 // 1. 2026-12-26 16:43, 보유 종목 행에 매수금액·평가금액·추정거래비용 컬럼 추가
 // 2. 2026-12-26 18:24, 보유 종목 개별 라벨을 제거하고 테이블 최상단 고정 컬럼 헤더 추가 및 종목명(종목코드) 괄호 병기
 // 3. 2026-12-27 15:30, 시스템 설정의 KRX 및 NXT(메이커/테이커) 왕복 거래비용률을 반영해 추정거래비용 산출
+// 4. 2026-12-28 00:31, 보유 중인 종목이 없을 때도 컬럼 헤더 및 상단 보유종목 배지를 상시 표시하여 매수·매도 시 전체 창 흔들림 방지
 // ============================================================================
 
 import SwiftUI
@@ -41,11 +42,9 @@ struct AccountHoldingsPanelView: View {
                 Text("계좌 잔고 및 실시간 평가손익")
                     .scaledFont(size: 14, weight: .bold, scale: fontScale)
                 
-                if !summary.holdings.isEmpty {
-                    Text("(\(summary.holdings.count)종목 보유)")
-                        .scaledFont(size: 12, weight: .semibold, design: .monospaced, scale: fontScale)
-                        .foregroundColor(.accentColor)
-                }
+                Text("(\(summary.holdings.count)종목 보유)")
+                    .scaledFont(size: 12, weight: .semibold, design: .monospaced, scale: fontScale)
+                    .foregroundColor(summary.holdings.isEmpty ? .secondary : .accentColor)
                 
                 Spacer()
                 
@@ -83,15 +82,16 @@ struct AccountHoldingsPanelView: View {
                 .frame(maxWidth: .infinity)
             }
             
-            if summary.holdings.isEmpty {
-                Text("현재 보유 중인 종목이 없습니다.")
-                    .scaledFont(size: 12, scale: fontScale)
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: holdingsViewportHeight, alignment: .center)
-            } else {
-                VStack(spacing: 4) {
-                    holdingsTableHeaderView
-                    
+            VStack(spacing: 4) {
+                holdingsTableHeaderView
+                
+                if summary.holdings.isEmpty {
+                    Text("현재 보유 중인 종목이 없습니다.")
+                        .scaledFont(size: 12, scale: fontScale)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: holdingsViewportHeight, alignment: .center)
+                } else {
                     ScrollView(.vertical, showsIndicators: true) {
                         LazyVStack(spacing: 4) {
                             ForEach(summary.holdings) { holding in
@@ -106,6 +106,7 @@ struct AccountHoldingsPanelView: View {
         .padding(16)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
     }
+
     // [블럭 2/3]
         /// 엑셀 테이블 스타일의 보유 종목 최상단 고정 컬럼 헤더 행
         private var holdingsTableHeaderView: some View {
@@ -188,6 +189,7 @@ struct AccountHoldingsPanelView: View {
                     .stroke(Color.secondary.opacity(0.22), lineWidth: 1)
             )
         }
+
     // [블럭 3/3]
         /// 두 번째 수평 카드: [당일 성과] (당일 총 실현손익, 계좌 운용 수익률, 매매수익률(실현수익률), 거래비용(세금+수수료))
         private func dailyPerformanceCard(
@@ -333,3 +335,4 @@ struct AccountHoldingsPanelView: View {
                 .frame(width: width * fontScale, alignment: .trailing)
         }
     }
+

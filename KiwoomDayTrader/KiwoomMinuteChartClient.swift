@@ -1,9 +1,11 @@
+// [블럭 1/1]
 // ============================================================================
 // 파일명: KiwoomMinuteChartClient.swift
-// 설명: 분봉차트(ka10080) 조회 시 중복 ka10001 호출을 제거해 초기 워밍업 속도를 2배 단축한 클라이언트 모듈
+// 설명: 분봉차트(ka10080) 조회 시 거래소(KRX/NXT/SOR)별 _NX/_AL 통합 코드 조회로 NXT 프리마켓·애프터마켓 과거 분봉까지 로드하는 클라이언트 모듈
 // 변경이력:
 // 1. 2026-12-25 20:54, 분봉차트(ka10080) 60개 조회 후 주식기본정보(ka10001) 현재가 보정 구현
 // 2. 2026-12-27 10:32, ka10080 차트 봉이 정상 수신된 경우 중복 ka10001 호출을 생략해 초기 카드 로딩 지연 50% 단축
+// 3. 2026-12-28 08:34, NXT 및 SOR 모드에서 NXT 지원 종목의 경우 _NX / _AL 통합 코드로 분봉차트를 조회해 당일 프리마켓·애프터마켓 과거 분봉 누락 해결
 // ============================================================================
 
 import Foundation
@@ -27,16 +29,26 @@ actor KiwoomMinuteChartClient: MinuteChartQueryingProtocol {
         self.session = session
     }
     
-    /// 선택된 거래소(KRX/NXT/SOR) 기준으로 분봉차트(ka10080)를 조회하고, 차트가 비어 있을 때만 ka10001로 폴백하는 메서드
+    /// 선택된 거래소(KRX/NXT/SOR) 기준으로 분봉차트(ka10080)를 조회하고, 비어 있을 경우 KRX 원코드 및 ka10001로 폴백하는 메서드
     func fetchRecent1MinBars(symbol: String, count: Int = 60) async throws -> [IntradayCandleBar] {
-        let formattedSymbol = SystemSettingsStore.current.exchangeOption.formatChartSymbol(symbol)
-        let chartBars = (try? await requestMinuteChartAPI(formattedSymbol: formattedSymbol, count: count)) ?? []
+        let cleanSymbol = symbol
+            .replacingOccurrences(of: "_NX", with: "")
+            .replacingOccurrences(of: "_AL", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        
+        let primarySymbol = await resolveChartSymbol(for: cleanSymbol)
+        var chartBars = (try? await requestMinuteChartAPI(formattedSymbol: primarySymbol, count: count)) ?? []
+        
+        // _NX 또는 _AL 통합 코드 조회 결과가 비어 있으면 KRX 원코드로 1회 폴백 조회
+        if chartBars.isEmpty && primarySymbol != cleanSymbol {
+            chartBars = (try? await requestMinuteChartAPI(formattedSymbol: cleanSymbol, count: count)) ?? []
+        }
         
         if !chartBars.isEmpty {
             return chartBars
         }
         
-        let officialPrice = (try? await requestBasicQuotePrice(formattedSymbol: formattedSymbol)) ?? 0
+        let officialPrice = (try? await requestBasicQuotePrice(formattedSymbol: primarySymbol)) ?? 0
         if officialPrice > 0 {
             let nowEpoch = (Int(Date().timeIntervalSince1970) / 60) * 60
             return [
@@ -52,6 +64,21 @@ actor KiwoomMinuteChartClient: MinuteChartQueryingProtocol {
         }
         
         return []
+    }
+    
+    /// 거래소 옵션(KRX/NXT/SOR) 및 종목의 NXT 지원 여부에 따라 최적의 차트 조회 종목코드(_NX / _AL / 원코드)를 반환하는 헬퍼 메서드
+    private func resolveChartSymbol(for cleanSymbol: String) async -> String {
+        let exchangeOption = SystemSettingsStore.current.exchangeOption
+        switch exchangeOption {
+        case .krx:
+            return cleanSymbol
+        case .nxt:
+            let nxtSupported = await LocalStockMasterDatabase.shared.isNXTEnabled(for: cleanSymbol)
+            return nxtSupported ? "\(cleanSymbol)_NX" : cleanSymbol
+        case .sor:
+            let nxtSupported = await LocalStockMasterDatabase.shared.isNXTEnabled(for: cleanSymbol)
+            return nxtSupported ? "\(cleanSymbol)_AL" : cleanSymbol
+        }
     }
     
     /// 키움 주식분봉차트조회요청(ka10080) 호출 내부 메서드

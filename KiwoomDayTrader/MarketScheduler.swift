@@ -1,11 +1,12 @@
 // [블럭 1/2]
 // ============================================================================
 // 파일명: MarketScheduler.swift
-// 설명: KRX 휴장일, 단축·지연 개장일, NXT 프리마켓(08:00~08:50)·애프터마켓(15:40~20:00) 및 정규장 운영 스케줄 관리 모듈
+// 설명: KRX 휴장일, 단축·지연 개장일, NXT·SOR 프리마켓(08:00~08:50)·애프터마켓(15:40~20:00) 및 정규장 운영 스케줄 관리 모듈
 // 변경이력:
 // 1. 2026-12-26 00:50, KRX 휴장일 판별, 08:00~08:50 NXT 프리마켓 가동·청산 스케줄 및 09:00~15:30 정규장 상태 관리 구현
 // 2. 2026-12-27 13:30, 당일 단축·지연 개장 시각(customTradingSchedule)이 등록되어 있으면 개장·일괄청산·마감 시각을 자동 적용
 // 3. 2026-12-27 15:30, NXT 애프터마켓(15:40~20:00) 자동매매 및 19:58 종료 전 자동 일괄 청산 세션 판별 추가
+// 4. 2026-12-28 08:13, NXT뿐만 아니라 SOR(최선집행) 거래소 선택 시에도 프리마켓·애프터마켓 세션이 정상 가동되도록 판별 조건 확장
 // ============================================================================
 
 import Foundation
@@ -172,12 +173,14 @@ final class MarketScheduler: ObservableObject {
             let closeMinutes = customSchedule.map { $0.closeHour * 60 + $0.closeMinute }
                 ?? (sys.marketCloseHour * 60 + sys.marketCloseMinute)
             
+            let supportsExtendedNXT = (sys.exchangeOption == .nxt || sys.exchangeOption == .sor)
+            
             // 08:00 (480분) ~ 08:50 (530분) NXT 프리마켓 구간 판별
             let nxtPreOpenMinutes = 8 * 60
             let nxtPreLiquidateMinutes = 8 * 60 + 48
             let nxtPreCloseMinutes = 8 * 60 + 50
             
-            if sys.exchangeOption == .nxt && sys.enableNXTPreMarket {
+            if supportsExtendedNXT && sys.enableNXTPreMarket {
                 if minutesFromMidnight >= nxtPreOpenMinutes && minutesFromMidnight < nxtPreLiquidateMinutes {
                     return .nxtPreMarketTrading
                 } else if minutesFromMidnight >= nxtPreLiquidateMinutes && minutesFromMidnight < nxtPreCloseMinutes {
@@ -195,12 +198,12 @@ final class MarketScheduler: ObservableObject {
                 return .closingLiquidate
             }
             
-            // 15:40 (940분) ~ 20:00 (1200분) NXT 애프터마켓 구간 판별 (단축개장일 closeMinutes 이후 기준)
+            // 15:40 (940분) ~ 20:00 (1200분) NXT 애프터마켓 구간 판별
             let nxtAfterOpenMinutes = max(closeMinutes + 10, 15 * 60 + 40)
             let nxtAfterLiquidateMinutes = 19 * 60 + 58
             let nxtAfterCloseMinutes = 20 * 60
             
-            if sys.exchangeOption == .nxt && sys.enableNXTAfterMarket {
+            if supportsExtendedNXT && sys.enableNXTAfterMarket {
                 if minutesFromMidnight >= nxtAfterOpenMinutes && minutesFromMidnight < nxtAfterLiquidateMinutes {
                     return .nxtAfterMarketTrading
                 } else if minutesFromMidnight >= nxtAfterLiquidateMinutes && minutesFromMidnight < nxtAfterCloseMinutes {
