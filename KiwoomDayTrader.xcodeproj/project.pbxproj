@@ -31,6 +31,7 @@
 		846C87DC30DE2E8600844D78 /* KiwoomDayTrader.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KiwoomDayTrader.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		846C87E930DE2E8800844D78 /* KiwoomDayTraderTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = KiwoomDayTraderTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		846C87F330DE2E8800844D78 /* KiwoomDayTraderUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = KiwoomDayTraderUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		847169EB30E4117700C241FC /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
 		84930CA030DFFDD3000F5DE8 /* .gitignore */ = {isa = PBXFileReference; lastKnownFileType = text; path = .gitignore; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -80,6 +81,7 @@
 		846C87D330DE2E8600844D78 = {
 			isa = PBXGroup;
 			children = (
+				847169EB30E4117700C241FC /* README.md */,
 				84930CA030DFFDD3000F5DE8 /* .gitignore */,
 				846C87DE30DE2E8600844D78 /* KiwoomDayTrader */,
 				846C87EC30DE2E8800844D78 /* KiwoomDayTraderTests */,
