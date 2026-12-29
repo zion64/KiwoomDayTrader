@@ -10,6 +10,7 @@
 // 5. 2026-12-29 20:31, bindAllStreamConsumers에서 connectAndStream() 선행 초기화 후 4대 보조 스트림을 연결하도록 순서 교정
 // 6. 2026-12-29 20:50, StreamConsumerCompletionTracker 세대 기반 정상 종료 감지 추가 및 시뮬레이션 모드(isSimulationMode) 불필요 워치독 복구 루프 방지
 // 7. 2026-12-29 23:30, 실전 WS 체결통보(00) 매도 확정 시 일일 손실한도 콜백(setOnSellCompletedCallback) 연결 및 명시적 isSimulationMode 파라미터 지원
+// 8. 2026-12-30 01:49, 실시간 틱 수신 시 호가 기반 미체결 지정가 매수 2호가 이탈 취소(kt10003) 및 손절 1호가 정정(kt10002) 평가 호출 연동
 // ============================================================================
 
 import Foundation
@@ -63,11 +64,8 @@ final class AutoTradingCoordinator: ObservableObject {
     @Published private(set) var cashOrderGuard: CashOrderGuard = CashOrderGuard(preventMarginTrading: true)
     @Published private(set) var isDailyLossLimitTriggered: Bool = false
     
-    /// 시세 수신 또는 자동매매 가동 중 여부를 반환하는 계산 프로퍼티
     var isRunning: Bool { isStreaming || isAutoTradingEnabled }
-    /// 현재 적용 중인 종목당 최대 투입한도액(원)을 반환하는 계산 프로퍼티
     var currentMaxBudgetPerSymbol: Int { maxBudgetPerSymbol }
-    /// 단일 MarketScheduler 기준 정규장 마감 이후(애프터마켓 또는 장 종료) 여부를 반환하는 계산 프로퍼티
     var isAfterRegularMarketSession: Bool { scheduler.isAfterRegularCloseOrClosed }
     
     let nameResolver: StockNameResolver
@@ -341,6 +339,7 @@ final class AutoTradingCoordinator: ObservableObject {
             }
         }
     }
+    
     // [AutoTradingCoordinator.swift - 블럭 5/6]
     private func markStreamConsumerCompleted(_ consumer: StreamConsumerKind, generation: UInt64) {
         streamConsumerCompletionTracker.markCompleted(consumer, generation: generation)
@@ -425,6 +424,7 @@ final class AutoTradingCoordinator: ObservableObject {
         await marketStream.disconnect()
         journalService.appendLog(level: .info, message: "실시간 시세 수신 종료 완료")
     }
+    
     // [AutoTradingCoordinator.swift - 블럭 6/6]
     /// 자동매매 엔진과 시장 운영 스케줄러 감시를 시작하는 메서드
     func startAutoTrading(watchlist: [String]) async {
@@ -551,7 +551,7 @@ final class AutoTradingCoordinator: ObservableObject {
         await orderOrchestrator.liquidateAllPositions()
     }
     
-    /// 수신된 실시간 틱을 전략 엔진에 전달하고 피드 버퍼 적재 및 자동매매 시그널 실행을 조율하는 메서드
+    /// 수신된 실시간 틱을 전략 엔진에 전달하고 피드 버퍼 적재, 호가 기반 미체결 관리 및 자동매매 시그널 실행을 조율하는 메서드
     private func handleIncomingTick(_ tick: MarketTickSnapshot) async {
         let outcome = await strategyEngine.processIncomingTickWithMetrics(tick)
         await feedProcessor.recordIncomingTick(
@@ -562,6 +562,13 @@ final class AutoTradingCoordinator: ObservableObject {
         
         guard isAutoTradingEnabled, scheduler.isMarketOpen, !isDailyLossLimitTriggered else {
             return
+        }
+        
+        if tick.volume > 0 && tick.currentPrice > 0 {
+            await orderOrchestrator.manageOpenOrderOnTickPrice(
+                symbol: tick.symbol,
+                currentPrice: tick.currentPrice
+            )
         }
         
         switch outcome.signal {
@@ -615,3 +622,4 @@ final class AutoTradingCoordinator: ObservableObject {
         }
     }
 }
+

@@ -1,17 +1,18 @@
-// [OrderExecutionOrchestrator.swift - 블럭 1/12]
+// [OrderExecutionOrchestrator.swift - 블럭 1/14]
 // ============================================================================
 // 파일명: OrderExecutionOrchestrator.swift
-// 설명: 원자적 주문 잠금, REST 주문 접수 vs 실시간 체결통보(00/04) 분리 확정, 수동·자동·일괄청산 및 손익 계산 전담 오케스트레이터 모듈
+// 설명: 원자적 주문 잠금, REST 주문 접수 vs 실시간 체결통보(00/04) 분리, 호가 기반 미체결 매수 취소(kt10003)·손절 1호가 정정(kt10002) 전담 오케스트레이터 모듈
 // 변경이력:
 // 1. 2026-12-29 19:45, AutoTradingCoordinator에서 주문 집행·잔고 동기화·세후손익 계산·중복발주 방지 책임을 독립 객체로 분리
 // 2. 2026-12-29 23:28, 주문 접수(OrderResult)와 실제 체결(00/04) 분리, 원자적 tryAcquireOrderLock 적용 및 00 통보 기반 매매일지·손익 확정으로 결함 수정
 // 3. 2026-12-29 23:37, OrderResult.orderNumber 옵셔널 언래핑(result.orderNumber ?? "") 적용
+// 4. 2026-12-30 01:48, 시간 경과 변수 배제 — 지정가 매수 2호가 이상 상승 이탈 시 즉시 취소(kt10003), 손익분기점 아래 지정가 손절매도 미체결 시 즉시 현재가 1호가 아래 정정(kt10002) 추가
 // ============================================================================
 
 import Foundation
 import Combine
 
-/// 자동·수동 주문 집행, 실시간 체결통보(00/04) 기반 원장 확정 및 잔고 상태 관리를 전담하는 오케스트레이터 클래스
+/// 자동·수동 주문 집행, 실시간 체결통보(00/04) 기반 원장 확정, 호가 기반 미체결 관리 및 잔고 관리를 전담하는 오케스트레이터 클래스
 @MainActor
 final class OrderExecutionOrchestrator: ObservableObject {
     @Published var accountSummary: AccountSummary = .empty
@@ -54,7 +55,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
         self.isSimulationMode = isSimulationMode
     }
     
-    // [OrderExecutionOrchestrator.swift - 블럭 2/12]
+    // [OrderExecutionOrchestrator.swift - 블럭 2/14]
     /// 매도 체결 완료 시 상위 일일 손실 한도 평가를 호출하기 위한 콜백을 등록하는 메서드
     func setOnSellCompletedCallback(_ callback: (() async -> Void)?) {
         self.onLiveSellCompletedCallback = callback
@@ -90,7 +91,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
         }
     }
     
-    // [OrderExecutionOrchestrator.swift - 블럭 3/12]
+    // [OrderExecutionOrchestrator.swift - 블럭 3/14]
     /// WebSocket 실시간 주문체결(00)·잔고(04) 통보 수신 시 실제 체결 델타만큼 매매일지·손익·알림·잔고를 확정하는 메서드
     func handleExecutionNotice(_ notice: OrderExecutionNotice) async {
         if !notice.stockName.isEmpty {
@@ -168,7 +169,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
             }
         }
         
-        // [OrderExecutionOrchestrator.swift - 블럭 4/12]
+        // [OrderExecutionOrchestrator.swift - 블럭 4/14]
         var updatedHoldings = accountSummary.holdings
         let currentPrice = feedProcessor.latestKnownPrice(for: notice.symbol)
         ?? (notice.filledPrice > 0 ? notice.filledPrice : 0)
@@ -210,7 +211,112 @@ final class OrderExecutionOrchestrator: ObservableObject {
         await stateActor.syncHoldings(from: updatedHoldings)
     }
     
-    // [OrderExecutionOrchestrator.swift - 블럭 5/12]
+    // [OrderExecutionOrchestrator.swift - 블럭 5/14]
+    /// 실시간 틱 수신 시 미체결 지정가 주문의 호가 위치를 검사하여 매수 2호가 이탈 취소(kt10003) 및 손익분기점 아래 손절 1호가 정정(kt10002)을 실행하는 메서드
+    func manageOpenOrderOnTickPrice(symbol: String, currentPrice: Int) async {
+        guard !isSimulationMode, currentPrice > 0 else { return }
+        guard let openOrder = await stateActor.openOrder(for: symbol),
+              !openOrder.isManualOrder,
+              openOrder.isMakerLimitOrder,
+              openOrder.remainingQuantity > 0,
+              openOrder.orderPrice > 0 else {
+            return
+        }
+        
+        let tickUnit = krxStandardTickUnit(for: openOrder.orderPrice)
+        
+        if openOrder.side == .buy {
+            // 지정가 매수: 현재가가 주문가보다 2호가 이상 더 날아가면 정정 없이 즉시 매수주문 취소
+            if currentPrice >= openOrder.orderPrice + (tickUnit * 2) {
+                guard let locked = await stateActor.tryBeginOrderMaintenance(for: symbol) else { return }
+                let cancelQty = locked.remainingQuantity
+                let ordPriceText = CurrencyFormatter.formatKRW(locked.orderPrice)
+                let curPriceText = CurrencyFormatter.formatKRW(currentPrice)
+                journalService.appendLog(
+                    level: .trade,
+                    symbol: symbol,
+                    message: "🚫 [매수 2호가 이탈 즉시취소(kt10003)] 주문가 " + ordPriceText + " → 현재가 " + curPriceText + " (잔량 " + CurrencyFormatter.formatDecimal(cancelQty) + "주 취소)"
+                )
+                do {
+                    let canceled = try await orderExecutor.cancelOrder(
+                        orderNumber: locked.orderNumber,
+                        symbol: symbol,
+                        quantity: cancelQty
+                    )
+                    if canceled {
+                        await stateActor.completeOrderCancellation(for: symbol)
+                        recentOrderDispatchTimestamp.removeValue(forKey: symbol)
+                        journalService.appendLog(level: .trade, symbol: symbol, message: "✔️ 미체결 매수주문 취소 완료 (주문번호:" + locked.orderNumber + ")")
+                    } else {
+                        await stateActor.releaseOrderLock(for: symbol)
+                    }
+                } catch {
+                    await stateActor.releaseOrderLock(for: symbol)
+                    journalService.appendLog(level: .error, symbol: symbol, message: "미체결 매수주문 취소 오류: " + error.localizedDescription)
+                }
+            }
+            // [OrderExecutionOrchestrator.swift - 블럭 6/14]
+        } else {
+            // 지정가 매도: 손익분기점(평균매입단가 + 왕복 거래비용 반영 단가) 아래의 손절 매도 시에만 1호가 아래 추격 정정
+            let avgBuy = accountSummary.holdings.first { $0.symbol == symbol }?.averageBuyPrice ?? openOrder.avgBuyPriceSnapshot
+            guard avgBuy > 0 else { return }
+            
+            let costRate = resolveEffectiveCostRate(isMakerLimitOrder: true)
+            let breakEvenPrice = Int(ceil(Double(avgBuy) * (1.0 + costRate)))
+            guard currentPrice < breakEvenPrice else { return }
+            
+            // 현재가가 기존 매도 주문가보다 낮아져 미체결 상태일 때 즉시 현재가 1호가 아래 지정가로 정정
+            guard currentPrice < openOrder.orderPrice else { return }
+            let curTick = krxStandardTickUnit(for: currentPrice)
+            let targetModifyPrice = max(curTick, currentPrice - curTick)
+            guard targetModifyPrice < openOrder.orderPrice else { return }
+            
+            guard let locked = await stateActor.tryBeginOrderMaintenance(for: symbol) else { return }
+            let modQty = locked.remainingQuantity
+            let oldText = CurrencyFormatter.formatKRW(locked.orderPrice)
+            let newText = CurrencyFormatter.formatKRW(targetModifyPrice)
+            let beText = CurrencyFormatter.formatKRW(breakEvenPrice)
+            journalService.appendLog(
+                level: .trade,
+                symbol: symbol,
+                message: "⚡️ [손절 1호가 추격정정(kt10002)] 손익분기(" + beText + ") 하회 · " + oldText + " → " + newText + " (" + CurrencyFormatter.formatDecimal(modQty) + "주)"
+            )
+            do {
+                if let newOrderNo = try await orderExecutor.modifyOrder(
+                    orderNumber: locked.orderNumber,
+                    symbol: symbol,
+                    quantity: modQty,
+                    newPrice: targetModifyPrice
+                ) {
+                    await stateActor.completeOrderModification(
+                        symbol: symbol,
+                        newOrderNumber: newOrderNo,
+                        newPrice: targetModifyPrice
+                    )
+                    journalService.appendLog(level: .trade, symbol: symbol, message: "✔️ 손절 지정가 정정 완료 (" + newText + ", 주문번호:" + newOrderNo + ")")
+                } else {
+                    await stateActor.releaseOrderLock(for: symbol)
+                }
+            } catch {
+                await stateActor.releaseOrderLock(for: symbol)
+                journalService.appendLog(level: .error, symbol: symbol, message: "손절 지정가 정정 오류: " + error.localizedDescription)
+            }
+        }
+    }
+    
+    /// 주가 가격대별 한국거래소(KRX) 표준 호가 단위를 반환하는 헬퍼 메서드
+    private func krxStandardTickUnit(for price: Int) -> Int {
+        switch price {
+        case ..<2_000: return 1
+        case ..<5_000: return 5
+        case ..<20_000: return 10
+        case ..<50_000: return 50
+        case ..<200_000: return 100
+        case ..<500_000: return 500
+        default: return 1_000
+        }
+    }
+    // [OrderExecutionOrchestrator.swift - 블럭 7/14]
     /// 검증된 자동매매 매수 시그널에 대해 원자적 잠금 후 주문 접수(실전) 또는 즉시 체결(시뮬레이션)을 실행하는 메서드
     func executeAutoBuySignal(
         symbol: String,
@@ -274,7 +380,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
             guard await stateActor.tryAcquireOrderLock(for: symbol) else { return }
             recentOrderDispatchTimestamp[symbol] = Date()
             journalService.appendLog(level: .signal, symbol: symbol, message: "매수 시그널 포착: " + reason)
-            // [OrderExecutionOrchestrator.swift - 블럭 6/12]
+            // [OrderExecutionOrchestrator.swift - 블럭 8/14]
             let priceText = CurrencyFormatter.formatKRW(price)
             let qtyText = CurrencyFormatter.formatDecimal(quantity)
             journalService.appendLog(
@@ -320,6 +426,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
                             cumulativeFilledQuantity: 0,
                             orderPrice: price,
                             isMakerLimitOrder: true,
+                            isManualOrder: false,
                             reason: reason,
                             chartCandleTimestamp: tickTimestamp,
                             avgBuyPriceSnapshot: 0,
@@ -345,7 +452,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
             }
         }
     }
-    // [OrderExecutionOrchestrator.swift - 블럭 7/12]
+    // [OrderExecutionOrchestrator.swift - 블럭 9/14]
     /// 검증된 자동매매 매도 시그널에 대해 원자적 잠금 후 주문 접수(실전) 또는 즉시 체결(시뮬레이션)을 실행하는 메서드
     func executeAutoSellSignal(
         symbol: String,
@@ -413,6 +520,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
                         cumulativeFilledQuantity: 0,
                         orderPrice: price,
                         isMakerLimitOrder: true,
+                        isManualOrder: false,
                         reason: reason,
                         chartCandleTimestamp: tickTimestamp,
                         avgBuyPriceSnapshot: avgBuyPrice,
@@ -435,7 +543,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
             journalService.appendLog(level: .error, symbol: symbol, message: "매도 주문 오류: " + error.localizedDescription)
         }
     }
-    // [OrderExecutionOrchestrator.swift - 블럭 8/12]
+    // [OrderExecutionOrchestrator.swift - 블럭 10/14]
     /// 개별 종목 카드에서 지정가 또는 시장가 수동 매수·매도 주문을 원자적 잠금 후 실행하는 메서드
     func placeManualOrder(
         symbol: String,
@@ -497,7 +605,8 @@ final class OrderExecutionOrchestrator: ObservableObject {
             journalService.appendLog(level: .warning, symbol: symbol, message: "수동 주문 보류: 이미 처리 중이거나 미체결 주문이 대기 중입니다.")
             return
         }
-        // [OrderExecutionOrchestrator.swift - 블럭 9/12]
+        
+        // [OrderExecutionOrchestrator.swift - 블럭 11/14]
         let isMakerLimit = (orderType == .limit || request.forceLimitOrder)
         let typeTag = orderType == .market ? "시장가" : "지정가"
         let sideTag = side == .buy ? "매수" : "매도"
@@ -564,7 +673,8 @@ final class OrderExecutionOrchestrator: ObservableObject {
                     if side == .sell {
                         await onSellCompleted()
                     }
-                    // [OrderExecutionOrchestrator.swift - 블럭 10/12]
+                    
+                    // [OrderExecutionOrchestrator.swift - 블럭 12/14]
                 } else {
                     let resolvedOrderNo = result.orderNumber ?? ""
                     let openOrder = PendingAcceptedOrder(
@@ -575,6 +685,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
                         cumulativeFilledQuantity: 0,
                         orderPrice: effectivePrice,
                         isMakerLimitOrder: isMakerLimit,
+                        isManualOrder: true,
                         reason: reasonText,
                         chartCandleTimestamp: candleTime,
                         avgBuyPriceSnapshot: avgBuySnapshot,
@@ -598,7 +709,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
         }
     }
     
-    // [OrderExecutionOrchestrator.swift - 블럭 11/12]
+    // [OrderExecutionOrchestrator.swift - 블럭 13/14]
     /// 현재 보유 중인 모든 포지션을 시장가 일괄 매도 청산하는 메서드
     func liquidateAllPositions() async {
         journalService.appendLog(level: .warning, message: "보유 종목 일괄 시장가 청산 시작")
@@ -650,6 +761,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
                             cumulativeFilledQuantity: 0,
                             orderPrice: estSellPrice,
                             isMakerLimitOrder: false,
+                            isManualOrder: false,
                             reason: "일괄 시장가 청산",
                             chartCandleTimestamp: candleTime,
                             avgBuyPriceSnapshot: avgBuyPrice,
@@ -670,7 +782,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
         }
     }
     
-    // [OrderExecutionOrchestrator.swift - 블럭 12/12]
+    // [OrderExecutionOrchestrator.swift - 블럭 14/14]
     /// 매도 체결 건의 세후 실현손익과 수익률을 계산하여 매매 기록에 추가하는 헬퍼 메서드
     @discardableResult
     private func recordSellExecution(
@@ -717,3 +829,4 @@ final class OrderExecutionOrchestrator: ObservableObject {
         )
     }
 }
+

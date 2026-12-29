@@ -1,9 +1,11 @@
+// [KiwoomAuthManager.swift - 블럭 1/3]
 // ============================================================================
 // 파일명: KiwoomAuthManager.swift
-// 설명: 키움 REST API OAuth 접근 토큰 발급(au10001) 응답 파싱 및 호출 URL 시스템 로그 기록 모듈
+// 설명: 키움 REST API OAuth 접근 토큰 발급(au10001) 응답 파싱, 동시 요청 합류(In-Flight Coalescing · 429 차단) 및 로그 기록 모듈
 // 변경이력:
 // 1. 2026-12-25 19:40, 키움 REST API OAuth 접근 토큰 발급(au10001) 응답 파싱 및 HTML 점검 응답 안내
 // 2. 2026-12-26 23:05, API 호출기록 로깅 스위치 활성 시 토큰 발급 최종 URL(baseURL + endpoint) 및 응답 로그 기록 추가
+// 3. 2026-12-30 02:14, actor 재진입으로 인한 동시 au10001 중복 호출(HTTP 429) 원천 차단을 위해 inFlightRefreshTask 합류 및 1.2초 최소 호출 간격 가드 추가
 // ============================================================================
 
 import Foundation
@@ -20,6 +22,8 @@ actor KiwoomAuthManager: AuthManagingProtocol {
     
     private var cachedToken: String?
     private var tokenExpirationDate: Date?
+    private var inFlightRefreshTask: Task<String, Error>?
+    private var lastTokenRequestTimestamp: Date = .distantPast
     
     init(
         isMockTrading: Bool,
@@ -39,25 +43,56 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         self.apiLogCallback = callback
     }
     
-    /// 유효한 접근 토큰을 반환하며 만료 임박(5분 이내) 또는 미발급 시 즉시 재발급하는 메서드
+    /// 유효한 접근 토큰을 반환하며 만료 임박(5분 이내) 또는 미발급 시 진행 중인 발급 Task에 합류하거나 단일 발급을 실행하는 메서드
     func getValidToken() async throws -> String {
         if let token = cachedToken,
            let expiration = tokenExpirationDate,
            Date().addingTimeInterval(300) < expiration {
             return token
         }
-        return try await requestNewToken()
+        return try await coalesceTokenRequest()
     }
     
-    /// 강제로 토큰 캐시를 비우고 새 토큰을 재발급받는 메서드
+    /// 강제로 토큰 캐시를 비우고 새 토큰을 재발급받는 메서드 (이미 진행 중인 발급이 있으면 합류)
     func invalidateAndRefreshToken() async throws -> String {
+        if let existingTask = inFlightRefreshTask {
+            return try await existingTask.value
+        }
         cachedToken = nil
         tokenExpirationDate = nil
-        return try await requestNewToken()
+        return try await coalesceTokenRequest()
+    }
+    // [KiwoomAuthManager.swift - 블럭 2/3]
+    /// 동시에 여러 곳에서 토큰 발급을 요청할 때 단 1회만 au10001을 호출하고 나머지는 결과를 공유하도록 합류시키는 헬퍼 메서드
+    private func coalesceTokenRequest() async throws -> String {
+        if let existingTask = inFlightRefreshTask {
+            return try await existingTask.value
+        }
+        
+        let task = Task<String, Error> {
+            return try await self.performSingleTokenNetworkCall()
+        }
+        inFlightRefreshTask = task
+        
+        do {
+            let token = try await task.value
+            inFlightRefreshTask = nil
+            return token
+        } catch {
+            inFlightRefreshTask = nil
+            throw error
+        }
     }
     
-    /// 키움 토큰발급 API(au10001)를 호출하여 접근 토큰을 발급받는 내부 메서드
-    private func requestNewToken() async throws -> String {
+    /// 키움 토큰발급 API(au10001)를 최소 1.2초 간격 가드 하에 단일 호출하여 접근 토큰을 발급받는 내부 메서드
+    private func performSingleTokenNetworkCall() async throws -> String {
+        let elapsed = Date().timeIntervalSince(lastTokenRequestTimestamp)
+        if elapsed < 1.2 {
+            let waitNanos = UInt64((1.2 - elapsed) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: waitNanos)
+        }
+        lastTokenRequestTimestamp = Date()
+        
         let baseURL = KiwoomConfig.baseURL(isMockTrading: isMockTrading)
         guard let url = URL(string: baseURL + KiwoomConfig.tokenEndpoint) else {
             throw URLError(.badURL)
@@ -99,7 +134,7 @@ actor KiwoomAuthManager: AuthManagingProtocol {
                 userInfo: [NSLocalizedDescriptionKey: "서버 HTML 응답(\(baseURL)) - 안내 제목: [\(htmlTitle)]"]
             )
         }
-        
+        // [KiwoomAuthManager.swift - 블럭 3/3]
         let returnCode = parseInt(json["return_code"])
         let returnMsg = (json["return_msg"] as? String) ?? ""
         if returnCode != 0 {
@@ -143,7 +178,7 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         guard SystemSettingsStore.current.enableApiCallLogging else { return }
         apiLogCallback?(nil, message, isError)
     }
-    
+      
     private func extractHTMLTitle(from html: String) -> String? {
         guard let startRange = html.range(of: "<title>", options: .caseInsensitive),
               let endRange = html.range(of: "</title>", options: .caseInsensitive, range: startRange.upperBound..<html.endIndex) else {
