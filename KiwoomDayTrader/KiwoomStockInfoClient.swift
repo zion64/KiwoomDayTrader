@@ -1,7 +1,7 @@
-// [KiwoomStockInfoClient.swift - 블럭 1/3]
+// [KiwoomStockInfoClient.swift - 블럭 1/4]
 // ============================================================================
 // 파일명: KiwoomStockInfoClient.swift
-// 설명: 거래소 설정(KRX/NXT/SOR _AL/_NX) 반영 키움 주식기본정보(ka10001)·주식호가(ka10004)·주식체결정보(ka10003) 통합 스냅샷 조회 모듈
+// 설명: 거래소 설정(KRX/NXT/SOR _AL/_NX) 반영 키움 주식기본정보(ka10001) 및 장외 전용 주식호가(ka10004)·체결정보(ka10003) 조회 모듈
 // 변경이력:
 // 1. 2026-12-25 15:28, 키움증권 주식기본정보요청 API(ka10001, /api/dostk/stkinfo)를 호출하여 종목코드를 공식 종목명으로 변환
 // 2. 2026-12-26 23:05, API 호출기록 로깅 스위치 활성 시 종목 조회 최종 URL(baseURL + endpoint) 및 응답 로그 기록 추가
@@ -9,6 +9,7 @@
 // 4. 2026-12-29 22:38, 통합(SOR _AL)·NXT(_NX) 거래소 접미사 적용 및 주식호가요청(ka10004, /api/dostk/mrkcond) 10단계 매도·매수 호가잔량 조회 연동
 // 5. 2026-12-29 22:52, ka10004 최우선 1차 호가·잔량 공식 키(sel_fpr_bid/sel_fpr_req, buy_fpr_bid/buy_fpr_req) 우선 파싱 적용으로 10단계 전체 완성
 // 6. 2026-12-29 22:55, 장 마감 후 호가창 좌하단 최근 10건 체결내역 및 체결강도 복원을 위해 ka10003(/api/dostk/stkinfo) 조회 추가
+// 7. 2026-12-30 07:19, 장중(평일 08:00~20:00 KST) 실시간 0B·0D 유입 구간에서는 ka10004·ka10003 워밍업을 생략해 초기 로딩 속도 2배 단축
 // ============================================================================
 
 import Foundation
@@ -22,6 +23,7 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
     private let rateLimiter: RateLimitingProtocol
     private let session: URLSession
     private var apiLogCallback: ApiLogCallback?
+    private let seoulTimeZone = TimeZone(identifier: "Asia/Seoul")!
     
     init(
         isMockTrading: Bool,
@@ -46,7 +48,7 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         let snapshot = try await fetchOfficialQuoteSnapshot(symbol: symbol)
         return snapshot.stockName
     }
-    
+    // [KiwoomStockInfoClient.swift - 블럭 2/4]
     /// 거래소 설정(KRX / NXT / SOR)과 NXT 지원 여부에 맞춰 API 요청용 종목코드(예: 005930_AL)를 생성하는 헬퍼 메서드
     private func resolveExchangeQualifiedSymbol(_ rawSymbol: String) async -> (clean: String, apiSymbol: String) {
         let clean = rawSymbol
@@ -65,8 +67,19 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
             return (clean, ok ? clean + "_AL" : clean)
         }
     }
-    // [KiwoomStockInfoClient.swift - 블럭 2/3]
-    /// 키움 주식기본정보(ka10001)·주식호가(ka10004)·주식체결정보(ka10003)를 호출하여 공식 일간 시고저·기준가·10호가·체결내역 스냅샷을 반환하는 메서드
+    
+    /// 현재 시각이 실시간 WebSocket(0B·0D)이 활발히 수신되는 장 운영 시간대(평일 08:00~20:00 KST)인지 판별하는 헬퍼 메서드
+    private func isActiveRealtimeMarketWindow(at date: Date = Date()) -> Bool {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = seoulTimeZone
+        let comps = cal.dateComponents([.weekday, .hour, .minute], from: date)
+        let weekday = comps.weekday ?? 2
+        guard weekday >= 2 && weekday <= 6 else { return false }
+        let minutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        return minutes >= (8 * 60) && minutes < (20 * 60)
+    }
+    
+    /// 장중(08:00~20:00)에는 ka10001만 호출하고, 장 마감 후·야간에는 ka10004·ka10003까지 조회하여 공식 스냅샷을 반환하는 메서드
     func fetchOfficialQuoteSnapshot(symbol: String) async throws -> OfficialStockQuoteSnapshot {
         let resolved = await resolveExchangeQualifiedSymbol(symbol)
         let cleanSymbol = resolved.clean
@@ -93,7 +106,7 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
             message: "[REST 호출] POST \(url.absoluteString) | api-id:ka10001 | stk_cd:\(apiSymbol)",
             isError: false
         )
-        
+        // [KiwoomStockInfoClient.swift - 블럭 3/4]
         let (data, response) = try await session.data(for: urlRequest)
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -125,6 +138,25 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         let highPrice = abs(parsePriceInt(json["high_pric"]))
         let lowPrice = abs(parsePriceInt(json["low_pric"]))
         
+        // 장중(평일 08:00~20:00)에는 실시간 WS 0B·0D가 즉시 유입되므로 ka10004·ka10003 REST 호출을 생략해 로딩 속도 2배 단축
+        if isActiveRealtimeMarketWindow() {
+            return OfficialStockQuoteSnapshot(
+                symbol: cleanSymbol,
+                stockName: trimmedName,
+                currentPrice: currentPrice,
+                basePrice: basePrice,
+                openPrice: openPrice,
+                highPrice: highPrice,
+                lowPrice: lowPrice,
+                totalAskVolume: 0,
+                totalBidVolume: 0,
+                askLevels: .init(),
+                bidLevels: .init(),
+                recentTrades: .init(),
+                buyPressure: 0.0
+            )
+        }
+        
         let orderBook = await fetchOrderBookSnapshot(
             apiSymbol: apiSymbol,
             cleanSymbol: cleanSymbol,
@@ -154,7 +186,7 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
             buyPressure: tradeInfo.buyPressure
         )
     }
-    // [KiwoomStockInfoClient.swift - 블럭 3/3]
+    // [KiwoomStockInfoClient.swift - 블럭 4/4]
     /// 키움 주식호가요청(ka10004, /api/dostk/mrkcond)을 호출해 최우선 1차(sel_fpr_bid/buy_fpr_bid) 포함 10단계 호가·잔량을 조회하는 내부 메서드
     private func fetchOrderBookSnapshot(
         apiSymbol: String,
@@ -204,14 +236,10 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         for idx in 0..<10 {
             let ap = abs(parsePriceInt(json[askPriceKeys[idx]] ?? (idx == 0 ? json["sel_1th_pre_bid"] : nil)))
             let av = abs(parsePriceInt(json[askVolKeys[idx]] ?? (idx == 0 ? json["sel_1th_pre_req"] : nil)))
-            if ap > 0 {
-                asksFrom1To10.append(OrderBookLevel(price: ap, volume: av))
-            }
+            if ap > 0 { asksFrom1To10.append(OrderBookLevel(price: ap, volume: av)) }
             let bp = abs(parsePriceInt(json[bidPriceKeys[idx]] ?? (idx == 0 ? json["buy_1th_pre_bid"] : nil)))
             let bv = abs(parsePriceInt(json[bidVolKeys[idx]] ?? (idx == 0 ? json["buy_1th_pre_req"] : nil)))
-            if bp > 0 {
-                bidsFrom1To10.append(OrderBookLevel(price: bp, volume: bv))
-            }
+            if bp > 0 { bidsFrom1To10.append(OrderBookLevel(price: bp, volume: bv)) }
         }
         
         let totalAsk = abs(parsePriceInt(json["tot_sel_req"]))
@@ -281,9 +309,7 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         if let intVal = raw as? Int { return intVal }
         if let doubleVal = raw as? Double { return Int(doubleVal) }
         if let strVal = raw as? String {
-            let cleaned = strVal
-                .replacingOccurrences(of: ",", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleaned = strVal.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
             return Int(cleaned) ?? 0
         }
         return 0

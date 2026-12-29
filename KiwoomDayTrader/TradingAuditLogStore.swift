@@ -1,13 +1,15 @@
-// [블럭 1/2]
+// [TradingAuditLogStore.swift - 블럭 1/2]
 // ============================================================================
 // 파일명: TradingAuditLogStore.swift
 // 설명: 주문·체결·오류·긴급정지 등 핵심 감사 로그만 전용 SwiftData 스토어(TradingAuditLogsV1.store)에 백그라운드 비동기 저장하는 모듈
 // 변경이력:
 // 1. 2026-12-27 23:38, 핵심 감사 이벤트 선별 저장용 SwiftData 엔티티(TradingAuditLogEntity) 및 백그라운드 @ModelActor 구현
+// 2. 2026-12-30 07:28, 컨테이너 초기화 시 try! 크래시 제거 및 저장 오류 OSLog 기록 보강
 // ============================================================================
 
 import Foundation
 import SwiftData
+import os
 
 /// 전용 SwiftData 스토어(TradingAuditLogsV1.store)에 영구 보관되는 핵심 감사 로그 엔티티 모델
 @Model
@@ -45,6 +47,8 @@ final class TradingAuditLogEntity {
 /// 백그라운드 스레드에서 전용 SwiftData 스토어에 핵심 로그를 비동기 기록·조회·정리하는 ModelActor
 @ModelActor
 actor TradingAuditLogStoreActor {
+    private static let logger = Logger(subsystem: "KiwoomDayTrader", category: "AuditLogStore")
+    
     static let shared: TradingAuditLogStoreActor = {
         let schema = Schema([TradingAuditLogEntity.self])
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -58,8 +62,13 @@ actor TradingAuditLogStoreActor {
         do {
             container = try ModelContainer(for: schema, configurations: [config])
         } catch {
+            logger.error("감사 로그 디스크 스토어 열기 실패 -> 인메모리 폴백 전환: \(error.localizedDescription, privacy: .public)")
             let fallback = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-            container = try! ModelContainer(for: schema, configurations: [fallback])
+            if let memContainer = try? ModelContainer(for: schema, configurations: [fallback]) {
+                container = memContainer
+            } else {
+                container = try! ModelContainer(for: Schema([]))
+            }
         }
         return TradingAuditLogStoreActor(modelContainer: container)
     }()
@@ -72,7 +81,8 @@ actor TradingAuditLogStoreActor {
             .appendingPathComponent("KiwoomDayTrader", isDirectory: true)
             .appendingPathComponent("TradingAuditLogsV1.store")
     }
-    // [블럭 2/2]
+    
+    // [TradingAuditLogStore.swift - 블럭 2/2]
     /// 핵심 감사 로그 1건을 백그라운드 컨텍스트에 영구 저장하는 메서드
     func appendAuditLog(
         id: UUID,
@@ -95,7 +105,11 @@ actor TradingAuditLogStoreActor {
             isSimulation: isSimulation
         )
         modelContext.insert(entity)
-        try? modelContext.save()
+        do {
+            try modelContext.save()
+        } catch {
+            Self.logger.error("감사 로그 저장 실패: \(error.localizedDescription, privacy: .public)")
+        }
     }
     
     /// 저장된 최근 핵심 감사 로그를 최신순으로 조회하는 메서드
@@ -124,11 +138,15 @@ actor TradingAuditLogStoreActor {
         let descriptor = FetchDescriptor<TradingAuditLogEntity>(
             predicate: #Predicate<TradingAuditLogEntity> { $0.timestamp < cutoff }
         )
-        if let oldRecords = try? modelContext.fetch(descriptor), !oldRecords.isEmpty {
+        do {
+            let oldRecords = try modelContext.fetch(descriptor)
+            guard !oldRecords.isEmpty else { return }
             for record in oldRecords {
                 modelContext.delete(record)
             }
-            try? modelContext.save()
+            try modelContext.save()
+        } catch {
+            Self.logger.error("만료 감사 로그 정리 실패: \(error.localizedDescription, privacy: .public)")
         }
     }
     
@@ -146,3 +164,4 @@ actor TradingAuditLogStoreActor {
         return formatter.string(from: date)
     }
 }
+
