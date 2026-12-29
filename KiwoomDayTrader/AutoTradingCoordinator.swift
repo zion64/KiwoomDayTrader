@@ -1,4 +1,4 @@
-// [AutoTradingCoordinator.swift - 블럭 1/3]
+// [AutoTradingCoordinator.swift - 블럭 1/6]
 // ============================================================================
 // 파일명: AutoTradingCoordinator.swift
 // 설명: 4개 전담 객체(JournalService · FeedProcessor · OrderOrchestrator · RiskGuardEvaluator)와 5대 WebSocket 스트림·생존 워치독을 연결하는 경량 최상위 조율자
@@ -7,10 +7,43 @@
 // 2. 2026-12-29 19:01, 키움 WebSocket 0s(장시작시간·사이드카) 실시간 스트림 및 단일 MarketScheduler 상태 통합
 // 3. 2026-12-29 19:50, God Object 해소를 위해 로깅·시세버퍼·주문집행·리스크가드 4개 전담 객체로 책임 분리 리팩토링 및 0g 실시간 종목정보 스트림 연결
 // 4. 2026-12-29 20:09, 주 스트림 및 4개 보조 스트림(00/04·0J·0g·0s) 수신 태스크 예기치 종료 감지(15초 주기 워치독) 및 자동 파이프라인 복구 추가
+// 5. 2026-12-29 20:31, bindAllStreamConsumers에서 connectAndStream() 선행 초기화 후 4대 보조 스트림을 연결하도록 순서 교정
+// 6. 2026-12-29 20:50, StreamConsumerCompletionTracker 세대 기반 정상 종료 감지 추가 및 시뮬레이션 모드(isSimulationMode) 불필요 워치독 복구 루프 방지
+// 7. 2026-12-29 23:30, 실전 WS 체결통보(00) 매도 확정 시 일일 손실한도 콜백(setOnSellCompletedCallback) 연결 및 명시적 isSimulationMode 파라미터 지원
 // ============================================================================
 
 import Foundation
 import Combine
+
+/// 실시간 스트림 소비자 태스크 종류 열거형
+enum StreamConsumerKind: Hashable {
+    case ticks
+    case executionNotices
+    case sectorIndices
+    case referenceInfo
+    case sessionNotices
+}
+
+/// 연결 세대(generation)별로 5대 스트림 소비 태스크의 정상·조기 종료 여부를 추적하는 구조체
+struct StreamConsumerCompletionTracker {
+    private(set) var generation: UInt64 = 0
+    private(set) var completedConsumers: Set<StreamConsumerKind> = []
+    
+    mutating func beginGeneration() -> UInt64 {
+        generation &+= 1
+        completedConsumers.removeAll()
+        return generation
+    }
+    
+    mutating func markCompleted(_ consumer: StreamConsumerKind, generation: UInt64) {
+        guard generation == self.generation else { return }
+        completedConsumers.insert(consumer)
+    }
+    
+    var hasCompletedConsumer: Bool {
+        !completedConsumers.isEmpty
+    }
+}
 
 /// 실시간 시세·체결통보·업종지수·종목정보(0g)·장시작시간(0s) 스트림과 4개 전담 서비스를 연결하는 경량 최상위 조율자 클래스
 @MainActor
@@ -46,6 +79,7 @@ final class AutoTradingCoordinator: ObservableObject {
     private let strategyEngine: BasketStrategyEngine
     private let stateActor: TradingStateActor
     private let scheduler: MarketScheduler
+    private let isSimulationMode: Bool
     
     private weak var indexService: MarketOverviewIndexService?
     private var streamTask: Task<Void, Never>?
@@ -55,11 +89,12 @@ final class AutoTradingCoordinator: ObservableObject {
     private var sessionNoticeTask: Task<Void, Never>?
     private var streamHealthWatchdogTask: Task<Void, Never>?
     private var activeWatchlistSnapshot: [String] = .init()
+    private var streamConsumerCompletionTracker = StreamConsumerCompletionTracker()
     
     private var maxBudgetPerSymbol: Int
     private var loggedRestrictedSymbols: Set<String> = .init()
     private var lastLoggedSessionOpCode: String?
-    
+    // [AutoTradingCoordinator.swift - 블럭 2/6]
     /// 기존 AppDependencyContainer 시그니처와 100% 호환되며 내부적으로 4개 전담 객체를 조립·바인딩하는 생성자
     init(
         marketStream: MarketStreamProtocol,
@@ -71,9 +106,10 @@ final class AutoTradingCoordinator: ObservableObject {
         stateActor: TradingStateActor,
         scheduler: MarketScheduler,
         journalExporter: TradeJournalExporter = TradeJournalExporter(),
-        maxBudgetPerSymbol: Int = 1_000_000
+        maxBudgetPerSymbol: Int = 1_000_000,
+        isSimulationMode: Bool? = nil
     ) {
-        let isSim = (minuteChartClient == nil)
+        let isSim = isSimulationMode ?? (minuteChartClient == nil)
         let journal = TradingJournalAndAuditService(
             nameResolver: nameResolver,
             journalExporter: journalExporter,
@@ -101,12 +137,16 @@ final class AutoTradingCoordinator: ObservableObject {
         self.nameResolver = nameResolver
         self.stateActor = stateActor
         self.scheduler = scheduler
+        self.isSimulationMode = isSim
         self.maxBudgetPerSymbol = maxBudgetPerSymbol
         self.journalService = journal
         self.feedProcessor = feed
         self.orderOrchestrator = orchestrator
         
         bindCollaboratorStates()
+        orchestrator.setOnSellCompletedCallback { [weak self] in
+            await self?.evaluateDailyLossLimitAfterTrade()
+        }
         TradeNotificationService.shared.requestAuthorizationIfNeeded()
     }
     
@@ -131,7 +171,7 @@ final class AutoTradingCoordinator: ObservableObject {
         orderOrchestrator.$isRefreshingAccount
             .assign(to: &$isRefreshingAccount)
     }
-    
+    // [AutoTradingCoordinator.swift - 블럭 3/6]
     /// REST API 호출 로그를 감사 서비스에 위임하는 메서드
     func recordApiCallLog(symbol: String, message: String, isError: Bool) {
         journalService.recordApiCallLog(symbol: symbol, message: message, isError: isError)
@@ -211,7 +251,7 @@ final class AutoTradingCoordinator: ObservableObject {
     func revealLastJournalInFinder() {
         journalService.revealLastJournalInFinder()
     }
-    // [AutoTradingCoordinator.swift - 블럭 2/3]
+    // [AutoTradingCoordinator.swift - 블럭 4/6]
     /// 실시간 5대 스트림(시세·체결통보·업종지수·종목정보 0g·장시작시간 0s)을 개통하고 생존 감시 워치독과 백그라운드 동기화를 시작하는 메서드
     func startMarketStreaming(watchlist: [String]) async {
         guard !isStreaming else { return }
@@ -244,15 +284,16 @@ final class AutoTradingCoordinator: ObservableObject {
         }
     }
     
-    /// 5대 실시간 스트림(00/04 · 0J · 0g · 0s · 0B/0D) 소비 루프를 일괄 연결하는 내부 헬퍼 메서드
+    /// connectAndStream() 선행 초기화 후 5대 실시간 스트림(0B/0D · 00/04 · 0J · 0g · 0s) 소비 루프를 순서대로 안전하게 연결하는 헬퍼 메서드
     private func bindAllStreamConsumers(symbols: [String]) async {
+        let generation = streamConsumerCompletionTracker.beginGeneration()
         cancelAllConsumerTasks()
         
+        let tickStream = await marketStream.connectAndStream()
         let noticeStream = await marketStream.executionNoticeStream()
         let sectorStream = await marketStream.sectorIndexStream()
         let refInfoStream = await marketStream.symbolReferenceInfoStream()
         let sessionStream = await marketStream.marketSessionNoticeStream()
-        let tickStream = await marketStream.connectAndStream()
         
         do {
             try await marketStream.subscribe(symbols: symbols)
@@ -261,6 +302,7 @@ final class AutoTradingCoordinator: ObservableObject {
         }
         
         noticeTask = Task { [weak self] in
+            defer { self?.markStreamConsumerCompleted(.executionNotices, generation: generation) }
             for await notice in noticeStream {
                 guard let self = self, !Task.isCancelled else { break }
                 await self.orderOrchestrator.handleExecutionNotice(notice)
@@ -268,6 +310,7 @@ final class AutoTradingCoordinator: ObservableObject {
         }
         
         sectorTask = Task { [weak self] in
+            defer { self?.markStreamConsumerCompleted(.sectorIndices, generation: generation) }
             for await sectorTick in sectorStream {
                 guard let self = self, !Task.isCancelled else { break }
                 self.indexService?.applyRealtimeSectorTick(sectorTick)
@@ -275,6 +318,7 @@ final class AutoTradingCoordinator: ObservableObject {
         }
         
         referenceInfoTask = Task { [weak self] in
+            defer { self?.markStreamConsumerCompleted(.referenceInfo, generation: generation) }
             for await refTick in refInfoStream {
                 guard let self = self, !Task.isCancelled else { break }
                 self.feedProcessor.applySymbolReferenceInfo(refTick)
@@ -282,6 +326,7 @@ final class AutoTradingCoordinator: ObservableObject {
         }
         
         sessionNoticeTask = Task { [weak self] in
+            defer { self?.markStreamConsumerCompleted(.sessionNotices, generation: generation) }
             for await sessionNotice in sessionStream {
                 guard let self = self, !Task.isCancelled else { break }
                 await self.handleMarketSessionNotice(sessionNotice)
@@ -289,22 +334,30 @@ final class AutoTradingCoordinator: ObservableObject {
         }
         
         streamTask = Task { [weak self] in
+            defer { self?.markStreamConsumerCompleted(.ticks, generation: generation) }
             for await tick in tickStream {
                 guard let self = self, !Task.isCancelled else { break }
                 await self.handleIncomingTick(tick)
             }
         }
     }
+    // [AutoTradingCoordinator.swift - 블럭 5/6]
+    private func markStreamConsumerCompleted(_ consumer: StreamConsumerKind, generation: UInt64) {
+        streamConsumerCompletionTracker.markCompleted(consumer, generation: generation)
+    }
     
     /// 15초 주기로 주 스트림 및 4개 보조 스트림 수신 태스크 생존 여부를 감시하고 예기치 종료 시 자동 복구하는 워치독 메서드
     private func startStreamHealthWatchdog() {
         streamHealthWatchdogTask?.cancel()
+        guard !isSimulationMode else { return }
+        
         streamHealthWatchdogTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 guard let self = self, !Task.isCancelled, self.isStreaming else { break }
                 
-                let anyTaskDead = (self.streamTask == nil || self.streamTask?.isCancelled == true)
+                let anyTaskDead = self.streamConsumerCompletionTracker.hasCompletedConsumer
+                || (self.streamTask == nil || self.streamTask?.isCancelled == true)
                 || (self.noticeTask == nil || self.noticeTask?.isCancelled == true)
                 || (self.sectorTask == nil || self.sectorTask?.isCancelled == true)
                 || (self.referenceInfoTask == nil || self.referenceInfoTask?.isCancelled == true)
@@ -372,7 +425,7 @@ final class AutoTradingCoordinator: ObservableObject {
         await marketStream.disconnect()
         journalService.appendLog(level: .info, message: "실시간 시세 수신 종료 완료")
     }
-    // [AutoTradingCoordinator.swift - 블럭 3/3]
+    // [AutoTradingCoordinator.swift - 블럭 6/6]
     /// 자동매매 엔진과 시장 운영 스케줄러 감시를 시작하는 메서드
     func startAutoTrading(watchlist: [String]) async {
         let currentPnL = TradePerformanceSummary.calculate(from: journalService.executionRecords).totalRealizedPnL

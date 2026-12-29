@@ -42,6 +42,50 @@
 			<key>type</key>
 			<string>bookmark</string>
 		</dict>
+		<dict>
+			<key>destination</key>
+			<dict>
+				<key>location-parameters</key>
+				<dict>
+					<key>EndingColumnNumber</key>
+					<string>44</string>
+					<key>EndingLineNumber</key>
+					<string>248</string>
+					<key>StartingColumnNumber</key>
+					<string>23</string>
+					<key>StartingLineNumber</key>
+					<string>248</string>
+					<key>Timestamp</key>
+					<string>820240932.364455</string>
+				</dict>
+				<key>rebasable-url</key>
+				<dict>
+					<key>base</key>
+					<string>workspace</string>
+					<key>payload</key>
+					<dict>
+						<key>relative-path</key>
+						<string>KiwoomDayTrader/StockNameResolver.swift</string>
+					</dict>
+				</dict>
+			</dict>
+			<key>text-context</key>
+			<dict>
+				<key>focused</key>
+				<string>extendedDefaultStocks</string>
+				<key>leading</key>
+				<string>    }
+    
+    private static let </string>
+				<key>trailing</key>
+				<string>: [String: String] = [
+        "005930": "삼성전자", "005935": "삼성전자우", "000660": "SK하이닉스", "373220": "LG에너지솔루션",
+        "207940": "삼성바이오로직스", "005380": "현대차", "000270": "기아", "068270": "셀트리온",
+</string>
+			</dict>
+			<key>type</key>
+			<string>bookmark</string>
+		</dict>
 	</array>
 </dict>
 </plist>

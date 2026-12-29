@@ -1,21 +1,25 @@
-// [MarketFeedBatchProcessor.swift - 블럭 1/1]
+// [MarketFeedBatchProcessor.swift - 블럭 1/3]
 // ============================================================================
 // 파일명: MarketFeedBatchProcessor.swift
-// 설명: 80ms 고속 UI 스로틀링 버퍼, 1.5초 주기 캔들 동기화, 정규장 종가(regularClosePriceMap) 확정 및 과거 분봉 워밍업 전담 모듈
+// 설명: 80ms 고속 UI 스로틀링 버퍼, 1.5초 주기 캔들 동기화, 정규장 종가 확정 및 ka10001·ka10004·ka10003 공식 시고저·10호가·체결내역 워밍업 모듈
 // 변경이력:
 // 1. 2026-12-29 19:45, AutoTradingCoordinator에서 실시간 시세 버퍼링·분봉 동기화·정규장 종가 관리 책임을 독립 전담 객체로 분리
+// 2. 2026-12-29 21:44, 장 마감 후 1분봉 시고저 역산 오차를 제거하기 위해 ka10001 공식 일간 시고저·기준가 스냅샷(officialQuoteMap) 우선 적용
+// 3. 2026-12-29 22:38, 장 마감 후에도 통합(SOR) 10호가 매도·매수 잔량이 표시되도록 ka10004 호가 스냅샷을 SymbolLiveMetrics에 반영
+// 4. 2026-12-29 22:57, 장 마감 후 호가창 좌하단 최근 10건 체결내역 및 체결강도 복원을 위해 ka10003 스냅샷(recentTrades · buyPressure) 반영
 // ============================================================================
 
 import Foundation
 import Combine
 
-/// 실시간 시세·캔들·정규장 종가 스냅샷을 80ms 배치 주기로 관리하고 과거 분봉 워밍업을 전담하는 클래스
+/// 실시간 시세·캔들·정규장 종가 및 ka10001·ka10004·ka10003 공식 시고저·10호가·체결내역 스냅샷을 관리하는 전담 클래스
 @MainActor
 final class MarketFeedBatchProcessor: ObservableObject {
     @Published private(set) var liveMetricsMap: [String: SymbolLiveMetrics] = .init()
     @Published private(set) var liveCandlesMap: [String: [CandleTimeframeOption: [IntradayCandleBar]]] = .init()
     @Published private(set) var regularClosePriceMap: [String: Int] = .init()
     @Published private(set) var symbolReferenceInfoMap: [String: SymbolReferenceInfoTick] = .init()
+    @Published private(set) var officialQuoteMap: [String: OfficialStockQuoteSnapshot] = .init()
     
     private var pendingMetricsBuffer: [String: SymbolLiveMetrics] = .init()
     private var pendingTradePrioritySymbols: Set<String> = .init()
@@ -47,6 +51,7 @@ final class MarketFeedBatchProcessor: ObservableObject {
             liveCandlesMap.removeValue(forKey: stale)
             regularClosePriceMap.removeValue(forKey: stale)
             symbolReferenceInfoMap.removeValue(forKey: stale)
+            officialQuoteMap.removeValue(forKey: stale)
             pendingMetricsBuffer.removeValue(forKey: stale)
             pendingTradePrioritySymbols.remove(stale)
             pendingLivePriceBuffer.removeValue(forKey: stale)
@@ -74,6 +79,7 @@ final class MarketFeedBatchProcessor: ObservableObject {
         flushPendingUpdates(onPriceBatchFlushed: onPriceBatchFlushed)
     }
     
+    // [MarketFeedBatchProcessor.swift - 블럭 2/3]
     /// 대기 중인 실시간 현재가 및 지표 배치를 @Published 맵에 즉시 반영하는 헬퍼 메서드
     func flushPendingUpdates(onPriceBatchFlushed: @MainActor ([String: Int]) -> Void) {
         if !pendingLivePriceBuffer.isEmpty {
@@ -87,7 +93,7 @@ final class MarketFeedBatchProcessor: ObservableObject {
             pendingMetricsBuffer.removeAll(keepingCapacity: true)
             pendingTradePrioritySymbols.removeAll(keepingCapacity: true)
             for (symbol, metrics) in metricsBatch {
-                liveMetricsMap[symbol] = metrics
+                liveMetricsMap[symbol] = enrichMetricsWithOfficialQuote(metrics)
             }
         }
     }
@@ -154,55 +160,133 @@ final class MarketFeedBatchProcessor: ObservableObject {
         return latestTickTimestampMap[symbol] ?? liveMetricsMap[symbol]?.lastUpdated
     }
     
-    /// 과거 1분봉 데이터를 조회하여 이평선 각도·VWAP을 워밍업하고 정규장 마감 이후에는 당일 정규장 종가를 복원하는 메서드
+    // [MarketFeedBatchProcessor.swift - 블럭 3/3]
+    /// ka10001 공식 일간 시고저·기준가, ka10004 10호가 잔량 및 ka10003 최근 체결내역을 확보하고 1분봉을 워밍업하는 메서드
     func warmupHistoricalCandles(for symbols: [String], isAfterRegularClose: Bool) async -> Int {
-        guard let chartClient = minuteChartClient, !symbols.isEmpty else { return 0 }
+        guard !symbols.isEmpty else { return 0 }
         await nameResolver.resolveSymbols(symbols)
         await strategyEngine.updateWatchlist(symbols)
+        
+        let fetchedQuotes = await nameResolver.fetchOfficialQuoteSnapshots(for: symbols)
+        for (sym, quote) in fetchedQuotes {
+            officialQuoteMap[sym] = quote
+        }
+        
+        guard let chartClient = minuteChartClient else { return fetchedQuotes.count }
         
         let fetchCount = isAfterRegularClose ? 420 : 60
         var warmedCount = 0
         for symbol in symbols {
+            let official = officialQuoteMap[symbol]
             if let bars = try? await chartClient.fetchRecent1MinBars(symbol: symbol, count: fetchCount), !bars.isEmpty {
                 if let extractedClose = extractTodayRegularClosePrice(from: bars), extractedClose > 0 {
                     regularClosePriceMap[symbol] = extractedClose
                 }
                 if let initialMetrics = await strategyEngine.seedHistoricalCandles(symbol: symbol, bars: bars) {
+                    let resolvedCurrent = (official?.currentPrice ?? 0) > 0 ? official!.currentPrice : initialMetrics.currentPrice
+                    let baseSeed = SymbolLiveMetrics(
+                        symbol: initialMetrics.symbol,
+                        lastUpdated: initialMetrics.lastUpdated,
+                        currentPrice: resolvedCurrent,
+                        intradayOpenPrice: official?.openPrice ?? 0,
+                        intradayHighPrice: official?.highPrice ?? 0,
+                        intradayLowPrice: official?.lowPrice ?? 0,
+                        vwapPrice: initialMetrics.vwapPrice,
+                        vwapDeviationPercent: initialMetrics.vwapDeviationPercent,
+                        angleMA3: initialMetrics.angleMA3,
+                        angleMA5: initialMetrics.angleMA5,
+                        angleMA20: initialMetrics.angleMA20,
+                        bidAskRatio: 0.0,
+                        buyPressure: official?.buyPressure ?? 0.0,
+                        defenseRatio: 1.0,
+                        cancellationRate: 0.0,
+                        sentimentScore: 50,
+                        sentimentRegime: .neutral,
+                        totalAskVolume: official?.totalAskVolume ?? 0,
+                        totalBidVolume: official?.totalBidVolume ?? 0,
+                        askLevels: official?.askLevels ?? .init(),
+                        bidLevels: official?.bidLevels ?? .init(),
+                        recentTrades: official?.recentTrades ?? .init()
+                    )
                     if let existing = liveMetricsMap[symbol] {
-                        liveMetricsMap[symbol] = SymbolLiveMetrics(
-                            symbol: existing.symbol,
-                            lastUpdated: existing.lastUpdated,
-                            currentPrice: existing.currentPrice,
-                            intradayOpenPrice: existing.intradayOpenPrice > 0 ? existing.intradayOpenPrice : initialMetrics.intradayOpenPrice,
-                            intradayHighPrice: existing.intradayHighPrice > 0 ? existing.intradayHighPrice : initialMetrics.intradayHighPrice,
-                            intradayLowPrice: existing.intradayLowPrice > 0 ? existing.intradayLowPrice : initialMetrics.intradayLowPrice,
-                            vwapPrice: initialMetrics.vwapPrice,
-                            vwapDeviationPercent: initialMetrics.vwapDeviationPercent,
-                            angleMA3: initialMetrics.angleMA3,
-                            angleMA5: initialMetrics.angleMA5,
-                            angleMA20: initialMetrics.angleMA20,
-                            bidAskRatio: existing.bidAskRatio,
-                            buyPressure: existing.buyPressure,
-                            defenseRatio: existing.defenseRatio,
-                            cancellationRate: existing.cancellationRate,
-                            sentimentScore: existing.sentimentScore,
-                            sentimentRegime: existing.sentimentRegime,
-                            totalAskVolume: existing.totalAskVolume,
-                            totalBidVolume: existing.totalBidVolume,
-                            askLevels: existing.askLevels,
-                            bidLevels: existing.bidLevels,
-                            recentTrades: existing.recentTrades
-                        )
+                        liveMetricsMap[symbol] = enrichMetricsWithOfficialQuote(existing)
                     } else {
-                        liveMetricsMap[symbol] = initialMetrics
+                        liveMetricsMap[symbol] = enrichMetricsWithOfficialQuote(baseSeed)
                     }
                 }
                 liveCandlesMap[symbol] = await strategyEngine.getCandleSnapshot(for: symbol)
                 lastCandleSyncTime[symbol] = Date()
                 warmedCount += 1
+            } else if let official = official {
+                let fallbackSeed = SymbolLiveMetrics(
+                    symbol: symbol,
+                    lastUpdated: Date(),
+                    currentPrice: official.currentPrice,
+                    intradayOpenPrice: official.openPrice,
+                    intradayHighPrice: official.highPrice,
+                    intradayLowPrice: official.lowPrice,
+                    vwapPrice: official.currentPrice,
+                    vwapDeviationPercent: 0.0,
+                    angleMA3: 0.0,
+                    angleMA5: 0.0,
+                    angleMA20: 0.0,
+                    bidAskRatio: official.totalAskVolume > 0 ? Double(official.totalBidVolume) / Double(official.totalAskVolume) : 0.0,
+                    buyPressure: official.buyPressure,
+                    defenseRatio: 1.0,
+                    cancellationRate: 0.0,
+                    sentimentScore: 50,
+                    sentimentRegime: .neutral,
+                    totalAskVolume: official.totalAskVolume,
+                    totalBidVolume: official.totalBidVolume,
+                    askLevels: official.askLevels,
+                    bidLevels: official.bidLevels,
+                    recentTrades: official.recentTrades
+                )
+                liveMetricsMap[symbol] = fallbackSeed
+                warmedCount += 1
             }
         }
         return warmedCount
+    }
+    
+    /// 실시간 0B/0D 데이터가 없을 때 ka10001 공식 시고저, ka10004 10호가 잔량 및 ka10003 체결내역을 보강하는 헬퍼 메서드
+    private func enrichMetricsWithOfficialQuote(_ m: SymbolLiveMetrics) -> SymbolLiveMetrics {
+        guard let official = officialQuoteMap[m.symbol] else { return m }
+        let openVal = m.intradayOpenPrice > 0 ? m.intradayOpenPrice : official.openPrice
+        let highVal = m.intradayHighPrice > 0 ? m.intradayHighPrice : official.highPrice
+        let lowVal = m.intradayLowPrice > 0 ? m.intradayLowPrice : official.lowPrice
+        let asks = m.askLevels.isEmpty ? official.askLevels : m.askLevels
+        let bids = m.bidLevels.isEmpty ? official.bidLevels : m.bidLevels
+        let totAsk = m.totalAskVolume > 0 ? m.totalAskVolume : official.totalAskVolume
+        let totBid = m.totalBidVolume > 0 ? m.totalBidVolume : official.totalBidVolume
+        let ratio = totAsk > 0 ? Double(totBid) / Double(totAsk) : m.bidAskRatio
+        let trades = m.recentTrades.isEmpty ? official.recentTrades : m.recentTrades
+        let pressure = m.buyPressure > 0 ? m.buyPressure : official.buyPressure
+        
+        return SymbolLiveMetrics(
+            symbol: m.symbol,
+            lastUpdated: m.lastUpdated,
+            currentPrice: m.currentPrice > 0 ? m.currentPrice : official.currentPrice,
+            intradayOpenPrice: openVal,
+            intradayHighPrice: highVal,
+            intradayLowPrice: lowVal,
+            vwapPrice: m.vwapPrice,
+            vwapDeviationPercent: m.vwapDeviationPercent,
+            angleMA3: m.angleMA3,
+            angleMA5: m.angleMA5,
+            angleMA20: m.angleMA20,
+            bidAskRatio: ratio,
+            buyPressure: pressure,
+            defenseRatio: m.defenseRatio,
+            cancellationRate: m.cancellationRate,
+            sentimentScore: m.sentimentScore,
+            sentimentRegime: m.sentimentRegime,
+            totalAskVolume: totAsk,
+            totalBidVolume: totBid,
+            askLevels: asks,
+            bidLevels: bids,
+            recentTrades: trades
+        )
     }
     
     /// 당일 1분봉 배열에서 정규장 마감 시각(단축·지연 개장일 반영, 기본 15:30 KST) 이전 마지막 봉의 종가를 추출하는 헬퍼 메서드
@@ -213,6 +297,7 @@ final class MarketFeedBatchProcessor: ObservableObject {
         let todayComps = cal.dateComponents([.year, .month, .day], from: now)
         let customSchedule = KRXMarketHolidayCalendar.customTradingSchedule(for: now)
         let closeMinutes = customSchedule.map { $0.closeHour * 60 + $0.closeMinute } ?? (15 * 60 + 30)
+        
         let regularBars = bars.filter { bar in
             let barDate = Date(timeIntervalSince1970: TimeInterval(bar.bucketStartEpoch))
             let bComps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: barDate)
@@ -227,3 +312,4 @@ final class MarketFeedBatchProcessor: ObservableObject {
         return regularBars.last?.close
     }
 }
+

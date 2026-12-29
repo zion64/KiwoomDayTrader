@@ -1,14 +1,19 @@
+// [KiwoomStockInfoClient.swift - 블럭 1/3]
 // ============================================================================
 // 파일명: KiwoomStockInfoClient.swift
-// 설명: 키움증권 주식기본정보요청 API(ka10001) 호출 및 호출 URL 시스템 로그 기록 구현체 모듈
+// 설명: 거래소 설정(KRX/NXT/SOR _AL/_NX) 반영 키움 주식기본정보(ka10001)·주식호가(ka10004)·주식체결정보(ka10003) 통합 스냅샷 조회 모듈
 // 변경이력:
 // 1. 2026-12-25 15:28, 키움증권 주식기본정보요청 API(ka10001, /api/dostk/stkinfo)를 호출하여 종목코드를 공식 종목명으로 변환
 // 2. 2026-12-26 23:05, API 호출기록 로깅 스위치 활성 시 종목 조회 최종 URL(baseURL + endpoint) 및 응답 로그 기록 추가
+// 3. 2026-12-29 21:40, ka10001 응답 JSON에서 공식 일간 시가(open_pric)·고가(high_pric)·저가(low_pric)·기준가·현재가 파싱 추가
+// 4. 2026-12-29 22:38, 통합(SOR _AL)·NXT(_NX) 거래소 접미사 적용 및 주식호가요청(ka10004, /api/dostk/mrkcond) 10단계 매도·매수 호가잔량 조회 연동
+// 5. 2026-12-29 22:52, ka10004 최우선 1차 호가·잔량 공식 키(sel_fpr_bid/sel_fpr_req, buy_fpr_bid/buy_fpr_req) 우선 파싱 적용으로 10단계 전체 완성
+// 6. 2026-12-29 22:55, 장 마감 후 호가창 좌하단 최근 10건 체결내역 및 체결강도 복원을 위해 ka10003(/api/dostk/stkinfo) 조회 추가
 // ============================================================================
 
 import Foundation
 
-/// 키움 REST API 주식기본정보(ka10001) 조회 클라이언트 액터
+/// 키움 REST API 주식기본정보(ka10001)·주식호가(ka10004)·주식체결정보(ka10003) 조회 클라이언트 액터
 actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
     typealias ApiLogCallback = @Sendable (_ symbol: String?, _ message: String, _ isError: Bool) -> Void
     
@@ -38,6 +43,35 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
     
     /// 키움 주식기본정보요청(ka10001) API를 호출하여 종목명(stk_nm)을 반환하는 메서드
     func fetchStockName(symbol: String) async throws -> String {
+        let snapshot = try await fetchOfficialQuoteSnapshot(symbol: symbol)
+        return snapshot.stockName
+    }
+    
+    /// 거래소 설정(KRX / NXT / SOR)과 NXT 지원 여부에 맞춰 API 요청용 종목코드(예: 005930_AL)를 생성하는 헬퍼 메서드
+    private func resolveExchangeQualifiedSymbol(_ rawSymbol: String) async -> (clean: String, apiSymbol: String) {
+        let clean = rawSymbol
+            .replacingOccurrences(of: "_NX", with: "")
+            .replacingOccurrences(of: "_AL", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let exchangeOpt = SystemSettingsStore.current.exchangeOption
+        switch exchangeOpt {
+        case .krx:
+            return (clean, clean)
+        case .nxt:
+            let ok = await LocalStockMasterDatabase.shared.isNXTEnabled(for: clean)
+            return (clean, ok ? clean + "_NX" : clean)
+        case .sor:
+            let ok = await LocalStockMasterDatabase.shared.isNXTEnabled(for: clean)
+            return (clean, ok ? clean + "_AL" : clean)
+        }
+    }
+    // [KiwoomStockInfoClient.swift - 블럭 2/3]
+    /// 키움 주식기본정보(ka10001)·주식호가(ka10004)·주식체결정보(ka10003)를 호출하여 공식 일간 시고저·기준가·10호가·체결내역 스냅샷을 반환하는 메서드
+    func fetchOfficialQuoteSnapshot(symbol: String) async throws -> OfficialStockQuoteSnapshot {
+        let resolved = await resolveExchangeQualifiedSymbol(symbol)
+        let cleanSymbol = resolved.clean
+        let apiSymbol = resolved.apiSymbol
+        
         try await rateLimiter.acquireSlot()
         let token = try await authManager.getValidToken()
         let baseURL = KiwoomConfig.baseURL(isMockTrading: isMockTrading)
@@ -52,13 +86,11 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         urlRequest.setValue("ka10001", forHTTPHeaderField: "api-id")
         urlRequest.setValue("N", forHTTPHeaderField: "cont-yn")
         urlRequest.setValue("", forHTTPHeaderField: "next-key")
-        
-        let payload: [String: String] = ["stk_cd": symbol]
-        urlRequest.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        urlRequest.httpBody = try JSONSerialization.data(withJSONObject: ["stk_cd": apiSymbol])
         
         emitApiLogIfEnabled(
-            symbol: symbol,
-            message: "[REST 호출] POST \(url.absoluteString) | api-id:ka10001 | stk_cd:\(symbol)",
+            symbol: cleanSymbol,
+            message: "[REST 호출] POST \(url.absoluteString) | api-id:ka10001 | stk_cd:\(apiSymbol)",
             isError: false
         )
         
@@ -66,7 +98,7 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             emitApiLogIfEnabled(
-                symbol: symbol,
+                symbol: cleanSymbol,
                 message: "[REST 응답] \(url.absoluteString) | api-id:ka10001 서버 응답 오류",
                 isError: true
             )
@@ -77,19 +109,184 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         let trimmedName = (json["stk_nm"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard returnCode == 0, !trimmedName.isEmpty else {
             emitApiLogIfEnabled(
-                symbol: symbol,
-                message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), code:\(returnCode), 종목명 조회 실패",
+                symbol: cleanSymbol,
+                message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), code:\(returnCode), 종목정보 조회 실패",
                 isError: true
             )
             throw URLError(.cannotParseResponse)
         }
         
+        let signedCurrent = parsePriceInt(json["cur_prc"])
+        let currentPrice = abs(signedCurrent)
+        let signedDiff = parsePriceInt(json["pred_pre"])
+        let parsedBase = abs(parsePriceInt(json["mac_pric"] ?? json["base_pric"] ?? json["pred_close_pric"]))
+        let basePrice = parsedBase > 0 ? parsedBase : max(0, currentPrice - signedDiff)
+        let openPrice = abs(parsePriceInt(json["open_pric"]))
+        let highPrice = abs(parsePriceInt(json["high_pric"]))
+        let lowPrice = abs(parsePriceInt(json["low_pric"]))
+        
+        let orderBook = await fetchOrderBookSnapshot(
+            apiSymbol: apiSymbol,
+            cleanSymbol: cleanSymbol,
+            baseURL: baseURL,
+            token: token
+        )
+        let tradeInfo = await fetchRecentTradesSnapshot(
+            apiSymbol: apiSymbol,
+            cleanSymbol: cleanSymbol,
+            baseURL: baseURL,
+            token: token
+        )
+        
+        return OfficialStockQuoteSnapshot(
+            symbol: cleanSymbol,
+            stockName: trimmedName,
+            currentPrice: currentPrice,
+            basePrice: basePrice,
+            openPrice: openPrice,
+            highPrice: highPrice,
+            lowPrice: lowPrice,
+            totalAskVolume: orderBook.totalAsk,
+            totalBidVolume: orderBook.totalBid,
+            askLevels: orderBook.asks,
+            bidLevels: orderBook.bids,
+            recentTrades: tradeInfo.trades,
+            buyPressure: tradeInfo.buyPressure
+        )
+    }
+    // [KiwoomStockInfoClient.swift - 블럭 3/3]
+    /// 키움 주식호가요청(ka10004, /api/dostk/mrkcond)을 호출해 최우선 1차(sel_fpr_bid/buy_fpr_bid) 포함 10단계 호가·잔량을 조회하는 내부 메서드
+    private func fetchOrderBookSnapshot(
+        apiSymbol: String,
+        cleanSymbol: String,
+        baseURL: String,
+        token: String
+    ) async -> (asks: [OrderBookLevel], bids: [OrderBookLevel], totalAsk: Int, totalBid: Int) {
+        guard let url = URL(string: baseURL + "/api/dostk/mrkcond") else {
+            return (.init(), .init(), 0, 0)
+        }
+        try? await rateLimiter.acquireSlot()
+        
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
+        req.setValue("ka10004", forHTTPHeaderField: "api-id")
+        req.setValue("N", forHTTPHeaderField: "cont-yn")
+        req.setValue("", forHTTPHeaderField: "next-key")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["stk_cd": apiSymbol])
+        
+        guard let (data, response) = try? await session.data(for: req),
+              let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (.init(), .init(), 0, 0)
+        }
+        
+        let askPriceKeys = [
+            "sel_fpr_bid", "sel_2th_pre_bid", "sel_3th_pre_bid", "sel_4th_pre_bid", "sel_5th_pre_bid",
+            "sel_6th_pre_bid", "sel_7th_pre_bid", "sel_8th_pre_bid", "sel_9th_pre_bid", "sel_10th_pre_bid"
+        ]
+        let askVolKeys = [
+            "sel_fpr_req", "sel_2th_pre_req", "sel_3th_pre_req", "sel_4th_pre_req", "sel_5th_pre_req",
+            "sel_6th_pre_req", "sel_7th_pre_req", "sel_8th_pre_req", "sel_9th_pre_req", "sel_10th_pre_req"
+        ]
+        let bidPriceKeys = [
+            "buy_fpr_bid", "buy_2th_pre_bid", "buy_3th_pre_bid", "buy_4th_pre_bid", "buy_5th_pre_bid",
+            "buy_6th_pre_bid", "buy_7th_pre_bid", "buy_8th_pre_bid", "buy_9th_pre_bid", "buy_10th_pre_bid"
+        ]
+        let bidVolKeys = [
+            "buy_fpr_req", "buy_2th_pre_req", "buy_3th_pre_req", "buy_4th_pre_req", "buy_5th_pre_req",
+            "buy_6th_pre_req", "buy_7th_pre_req", "buy_8th_pre_req", "buy_9th_pre_req", "buy_10th_pre_req"
+        ]
+        
+        var asksFrom1To10: [OrderBookLevel] = .init()
+        var bidsFrom1To10: [OrderBookLevel] = .init()
+        for idx in 0..<10 {
+            let ap = abs(parsePriceInt(json[askPriceKeys[idx]] ?? (idx == 0 ? json["sel_1th_pre_bid"] : nil)))
+            let av = abs(parsePriceInt(json[askVolKeys[idx]] ?? (idx == 0 ? json["sel_1th_pre_req"] : nil)))
+            if ap > 0 {
+                asksFrom1To10.append(OrderBookLevel(price: ap, volume: av))
+            }
+            let bp = abs(parsePriceInt(json[bidPriceKeys[idx]] ?? (idx == 0 ? json["buy_1th_pre_bid"] : nil)))
+            let bv = abs(parsePriceInt(json[bidVolKeys[idx]] ?? (idx == 0 ? json["buy_1th_pre_req"] : nil)))
+            if bp > 0 {
+                bidsFrom1To10.append(OrderBookLevel(price: bp, volume: bv))
+            }
+        }
+        
+        let totalAsk = abs(parsePriceInt(json["tot_sel_req"]))
+        let totalBid = abs(parsePriceInt(json["tot_buy_req"]))
+        return (asksFrom1To10.reversed(), bidsFrom1To10, totalAsk, totalBid)
+    }
+    
+    /// 키움 주식체결정보요청(ka10003, /api/dostk/stkinfo)을 호출해 최근 10건 체결가·체결량 및 체결강도를 조회하는 내부 메서드
+    private func fetchRecentTradesSnapshot(
+        apiSymbol: String,
+        cleanSymbol: String,
+        baseURL: String,
+        token: String
+    ) async -> (trades: [RecentTradeTickRecord], buyPressure: Double) {
+        guard let url = URL(string: baseURL + KiwoomConfig.stockInfoEndpoint) else {
+            return (.init(), 0.0)
+        }
+        try? await rateLimiter.acquireSlot()
+        
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
+        req.setValue("ka10003", forHTTPHeaderField: "api-id")
+        req.setValue("N", forHTTPHeaderField: "cont-yn")
+        req.setValue("", forHTTPHeaderField: "next-key")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["stk_cd": apiSymbol])
+        
+        guard let (data, response) = try? await session.data(for: req),
+              let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (.init(), 0.0)
+        }
+        
+        let rows = (json["cntr_infr"] as? [[String: Any]]) ?? .init()
+        var records: [RecentTradeTickRecord] = .init()
+        var latestStrength: Double = 0.0
+        
+        for (idx, row) in rows.prefix(10).enumerated() {
+            let rawPrice = parsePriceInt(row["cur_prc"])
+            let price = abs(rawPrice)
+            let rawQty = parsePriceInt(row["cntr_trde_qty"] ?? row["trde_qty"])
+            let qty = max(1, abs(rawQty))
+            guard price > 0 else { continue }
+            
+            let isBuy = rawQty != 0 ? (rawQty > 0) : (rawPrice >= 0)
+            records.append(RecentTradeTickRecord(price: price, volume: qty, isBuyExecution: isBuy))
+            
+            if idx == 0 {
+                let strRaw = (row["cntr_str"] as? String ?? "").replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
+                if let strPct = Double(strRaw), strPct > 0 {
+                    latestStrength = strPct / 100.0
+                }
+            }
+        }
+        
         emitApiLogIfEnabled(
-            symbol: symbol,
-            message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), code:0, 종목명:\(trimmedName)",
+            symbol: cleanSymbol,
+            message: "[REST 응답] \(url.absoluteString) | api-id:ka10003(\(apiSymbol)) 최근체결:\(records.count)건 체결강도:\(String(format: "%.1f%%", latestStrength * 100))",
             isError: false
         )
-        return trimmedName
+        return (records, latestStrength)
+    }
+    
+    /// 부호(+/-) 및 천 단위 콤마가 포함된 가격 문자열을 안전하게 정수로 파싱하는 헬퍼 메서드
+    private func parsePriceInt(_ raw: Any?) -> Int {
+        if let intVal = raw as? Int { return intVal }
+        if let doubleVal = raw as? Double { return Int(doubleVal) }
+        if let strVal = raw as? String {
+            let cleaned = strVal
+                .replacingOccurrences(of: ",", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return Int(cleaned) ?? 0
+        }
+        return 0
     }
     
     private func emitApiLogIfEnabled(symbol: String, message: String, isError: Bool) {

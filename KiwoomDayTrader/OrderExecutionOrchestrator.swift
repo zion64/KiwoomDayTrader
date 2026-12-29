@@ -1,15 +1,17 @@
-// [OrderExecutionOrchestrator.swift - 블럭 1/2]
+// [OrderExecutionOrchestrator.swift - 블럭 1/12]
 // ============================================================================
 // 파일명: OrderExecutionOrchestrator.swift
-// 설명: 자동 매수·매도, 수동 주문, 일괄 시장가 청산, 실시간 체결통보(00/04) 동기화 및 미체결 중복 발주 방지 전담 엔진 모듈
+// 설명: 원자적 주문 잠금, REST 주문 접수 vs 실시간 체결통보(00/04) 분리 확정, 수동·자동·일괄청산 및 손익 계산 전담 오케스트레이터 모듈
 // 변경이력:
 // 1. 2026-12-29 19:45, AutoTradingCoordinator에서 주문 집행·잔고 동기화·세후손익 계산·중복발주 방지 책임을 독립 객체로 분리
+// 2. 2026-12-29 23:28, 주문 접수(OrderResult)와 실제 체결(00/04) 분리, 원자적 tryAcquireOrderLock 적용 및 00 통보 기반 매매일지·손익 확정으로 결함 수정
+// 3. 2026-12-29 23:37, OrderResult.orderNumber 옵셔널 언래핑(result.orderNumber ?? "") 적용
 // ============================================================================
 
 import Foundation
 import Combine
 
-/// 자동·수동 주문 집행, 실시간 체결통보(00/04) 동기화 및 잔고 상태 관리를 전담하는 오케스트레이터 클래스
+/// 자동·수동 주문 집행, 실시간 체결통보(00/04) 기반 원장 확정 및 잔고 상태 관리를 전담하는 오케스트레이터 클래스
 @MainActor
 final class OrderExecutionOrchestrator: ObservableObject {
     @Published var accountSummary: AccountSummary = .empty
@@ -25,9 +27,9 @@ final class OrderExecutionOrchestrator: ObservableObject {
     private let scheduler: MarketScheduler
     private let isSimulationMode: Bool
     
-    private var hasReceivedLiveExecutionNotice: Bool = false
     private var recentOrderDispatchTimestamp: [String: Date] = .init()
     private var throttledGuardLogTime: [String: Date] = .init()
+    private var onLiveSellCompletedCallback: (() async -> Void)?
     
     /// 주문·계좌·전략엔진·상태액터·일지서비스 의존성을 주입받아 초기화하는 생성자
     init(
@@ -52,10 +54,18 @@ final class OrderExecutionOrchestrator: ObservableObject {
         self.isSimulationMode = isSimulationMode
     }
     
-    /// 시세 스트림 종료 시 실시간 체결통보 수신 플래그와 주문 발주 이력을 초기화하는 메서드
+    // [OrderExecutionOrchestrator.swift - 블럭 2/12]
+    /// 매도 체결 완료 시 상위 일일 손실 한도 평가를 호출하기 위한 콜백을 등록하는 메서드
+    func setOnSellCompletedCallback(_ callback: (() async -> Void)?) {
+        self.onLiveSellCompletedCallback = callback
+    }
+    
+    /// 시세 스트림 종료 시 주문 발주 이력 및 미체결 대기 잠금을 초기화하는 메서드
     func resetSessionFlags() {
-        hasReceivedLiveExecutionNotice = false
         recentOrderDispatchTimestamp.removeAll()
+        Task {
+            await stateActor.clearAllOpenOrders()
+        }
     }
     
     /// 계좌 예수금 및 보유종목 평가현황을 조회하여 잔고 상태와 전략 엔진 보유단가를 동기화하는 메서드
@@ -80,13 +90,85 @@ final class OrderExecutionOrchestrator: ObservableObject {
         }
     }
     
-    /// WebSocket 실시간 주문체결(00)·잔고(04) 통보 수신 시 REST API 호출 없이 즉시 계좌 잔고 및 보유종목을 동기화하는 메서드
+    // [OrderExecutionOrchestrator.swift - 블럭 3/12]
+    /// WebSocket 실시간 주문체결(00)·잔고(04) 통보 수신 시 실제 체결 델타만큼 매매일지·손익·알림·잔고를 확정하는 메서드
     func handleExecutionNotice(_ notice: OrderExecutionNotice) async {
-        hasReceivedLiveExecutionNotice = true
         if !notice.stockName.isEmpty {
             nameResolver.registerKnownNames([notice.symbol: notice.stockName])
         }
         
+        if notice.noticeType == "00", notice.filledQuantity > 0 {
+            let fillResult = await stateActor.consumeExecutionFillDelta(
+                symbol: notice.symbol,
+                orderNumber: notice.orderNumber,
+                reportedFilledQuantity: notice.filledQuantity
+            )
+            let deltaQty = fillResult.deltaQuantity
+            if deltaQty > 0 {
+                let matched = fillResult.matchedOrder
+                let resolvedSide = notice.side ?? matched?.side ?? .buy
+                let resolvedPrice = notice.filledPrice > 0 ? notice.filledPrice : (matched?.orderPrice ?? 0)
+                let reasonText = matched?.reason ?? "실시간 체결통보(00)"
+                let isMaker = matched?.isMakerLimitOrder ?? true
+                let candleTime = matched?.chartCandleTimestamp ?? notice.timestamp
+                let stockTitle = nameResolver.displayName(for: notice.symbol)
+                let qtyText = CurrencyFormatter.formatDecimal(deltaQty)
+                let priceText = CurrencyFormatter.formatKRW(resolvedPrice)
+                
+                if resolvedSide == .buy {
+                    await strategyEngine.recordEntryFill(symbol: notice.symbol, filledPrice: resolvedPrice)
+                    let record = TradeExecutionRecord(
+                        chartCandleTimestamp: candleTime,
+                        symbol: notice.symbol,
+                        stockName: stockTitle,
+                        side: .buy,
+                        quantity: deltaQty,
+                        price: resolvedPrice,
+                        reason: reasonText
+                    )
+                    journalService.appendExecutionRecord(record)
+                    journalService.appendLog(
+                        level: .trade,
+                        symbol: notice.symbol,
+                        message: "⚡️ [WS 매수 체결 확정] " + qtyText + "주 @ " + priceText + (fillResult.isFullyFilled ? " (전량체결)" : " (부분체결)")
+                    )
+                    TradeNotificationService.shared.notify(
+                        category: .buyExecuted,
+                        title: "📈 매수 체결: " + stockTitle,
+                        body: qtyText + "주 @ " + priceText + " (" + reasonText + ")"
+                    )
+                } else {
+                    let existingAvg = accountSummary.holdings.first { $0.symbol == notice.symbol }?.averageBuyPrice ?? 0
+                    let avgBuyPrice = existingAvg > 0 ? existingAvg : (matched?.avgBuyPriceSnapshot ?? resolvedPrice)
+                    let netPnL = recordSellExecution(
+                        symbol: notice.symbol,
+                        quantity: deltaQty,
+                        sellPrice: resolvedPrice,
+                        avgBuyPrice: avgBuyPrice,
+                        isMakerLimitOrder: isMaker,
+                        reason: reasonText,
+                        chartCandleTimestamp: candleTime
+                    )
+                    let pnlText = CurrencyFormatter.formatSignedKRW(netPnL)
+                    journalService.appendLog(
+                        level: .trade,
+                        symbol: notice.symbol,
+                        message: "⚡️ [WS 매도 체결 확정] " + qtyText + "주 @ " + priceText + ", 세후 " + pnlText + (fillResult.isFullyFilled ? " (전량체결)" : " (부분체결)")
+                    )
+                    TradeNotificationService.shared.notify(
+                        category: netPnL >= 0 ? .sellProfitExecuted : .sellLossExecuted,
+                        title: netPnL >= 0 ? "💰 매도 익절 체결: " + stockTitle : "📉 매도 손절/청산 체결: " + stockTitle,
+                        body: qtyText + "주 @ " + priceText + " · 세후손익 " + pnlText
+                    )
+                    await onLiveSellCompletedCallback?()
+                }
+            }
+            if fillResult.isFullyFilled {
+                recentOrderDispatchTimestamp.removeValue(forKey: notice.symbol)
+            }
+        }
+        
+        // [OrderExecutionOrchestrator.swift - 블럭 4/12]
         var updatedHoldings = accountSummary.holdings
         let currentPrice = feedProcessor.latestKnownPrice(for: notice.symbol)
         ?? (notice.filledPrice > 0 ? notice.filledPrice : 0)
@@ -126,21 +208,10 @@ final class OrderExecutionOrchestrator: ObservableObject {
             holdings: updatedHoldings
         )
         await stateActor.syncHoldings(from: updatedHoldings)
-        
-        if notice.noticeType == "00", notice.filledQuantity > 0 {
-            recentOrderDispatchTimestamp.removeValue(forKey: notice.symbol)
-            let sideText = notice.side == .sell ? "매도" : "매수"
-            let qtyText = CurrencyFormatter.formatDecimal(notice.filledQuantity)
-            let priceText = CurrencyFormatter.formatKRW(notice.filledPrice)
-            journalService.appendLog(
-                level: .info,
-                symbol: notice.symbol,
-                message: "⚡️ [WS 체결통보(00)] " + sideText + " " + qtyText + "주 @ " + priceText + " (잔고 즉시 반영)"
-            )
-        }
     }
-    // [OrderExecutionOrchestrator.swift - 블럭 2/2]
-    /// 검증된 자동매매 매수 시그널에 대해 다중 리스크 가드 및 중복 발주 방지 쿨다운을 거쳐 지정가 매수를 실행하는 메서드
+    
+    // [OrderExecutionOrchestrator.swift - 블럭 5/12]
+    /// 검증된 자동매매 매수 시그널에 대해 원자적 잠금 후 주문 접수(실전) 또는 즉시 체결(시뮬레이션)을 실행하는 메서드
     func executeAutoBuySignal(
         symbol: String,
         price: Int,
@@ -200,11 +271,10 @@ final class OrderExecutionOrchestrator: ObservableObject {
                 return
             }
             
-            guard await stateActor.canExecuteOrder(for: symbol) else { return }
-            await stateActor.lockSymbol(symbol)
+            guard await stateActor.tryAcquireOrderLock(for: symbol) else { return }
             recentOrderDispatchTimestamp[symbol] = Date()
             journalService.appendLog(level: .signal, symbol: symbol, message: "매수 시그널 포착: " + reason)
-            
+            // [OrderExecutionOrchestrator.swift - 블럭 6/12]
             let priceText = CurrencyFormatter.formatKRW(price)
             let qtyText = CurrencyFormatter.formatDecimal(quantity)
             journalService.appendLog(
@@ -216,47 +286,67 @@ final class OrderExecutionOrchestrator: ObservableObject {
             do {
                 let result = try await orderExecutor.placeOrder(request)
                 if result.isSuccess {
-                    await stateActor.unlockSymbol(symbol, updatedQuantity: quantity)
-                    await strategyEngine.recordEntryFill(symbol: symbol, filledPrice: price)
-                    
-                    let stockTitle = nameResolver.displayName(for: symbol)
-                    let record = TradeExecutionRecord(
-                        chartCandleTimestamp: tickTimestamp,
-                        symbol: symbol,
-                        stockName: stockTitle,
-                        side: .buy,
-                        quantity: quantity,
-                        price: price,
-                        reason: reason
-                    )
-                    journalService.appendExecutionRecord(record)
-                    journalService.appendLog(level: .trade, symbol: symbol, message: "매수 주문 체결 성공 (" + qtyText + "주 @ " + priceText + ")")
-                    TradeNotificationService.shared.notify(
-                        category: .buyExecuted,
-                        title: "📈 매수 체결: " + stockTitle,
-                        body: qtyText + "주 @ " + priceText + " (" + reason + ")"
-                    )
-                    await syncAfterOrderExecution(
-                        symbol: symbol,
-                        side: .buy,
-                        quantity: quantity,
-                        filledPrice: price,
-                        isMakerLimitOrder: true
-                    )
+                    if isSimulationMode {
+                        let holdings = await stateActor.getAllHoldings()
+                        let nextQty = (holdings[symbol] ?? 0) + quantity
+                        await stateActor.completeImmediateSimulationFill(symbol: symbol, updatedQuantity: nextQty)
+                        await strategyEngine.recordEntryFill(symbol: symbol, filledPrice: price)
+                        
+                        let stockTitle = nameResolver.displayName(for: symbol)
+                        let record = TradeExecutionRecord(
+                            chartCandleTimestamp: tickTimestamp,
+                            symbol: symbol,
+                            stockName: stockTitle,
+                            side: .buy,
+                            quantity: quantity,
+                            price: price,
+                            reason: reason
+                        )
+                        journalService.appendExecutionRecord(record)
+                        journalService.appendLog(level: .trade, symbol: symbol, message: "매수 주문 체결 성공 (" + qtyText + "주 @ " + priceText + ")")
+                        TradeNotificationService.shared.notify(
+                            category: .buyExecuted,
+                            title: "📈 매수 체결: " + stockTitle,
+                            body: qtyText + "주 @ " + priceText + " (" + reason + ")"
+                        )
+                        await refreshAccountSummary()
+                    } else {
+                        let resolvedOrderNo = result.orderNumber ?? ""
+                        let openOrder = PendingAcceptedOrder(
+                            orderNumber: resolvedOrderNo,
+                            symbol: symbol,
+                            side: .buy,
+                            orderedQuantity: quantity,
+                            cumulativeFilledQuantity: 0,
+                            orderPrice: price,
+                            isMakerLimitOrder: true,
+                            reason: reason,
+                            chartCandleTimestamp: tickTimestamp,
+                            avgBuyPriceSnapshot: 0,
+                            acceptedAt: Date()
+                        )
+                        await stateActor.registerAcceptedOpenOrder(openOrder)
+                        let ordNoTag = resolvedOrderNo.isEmpty ? "" : " · 주문번호:" + resolvedOrderNo
+                        journalService.appendLog(
+                            level: .trade,
+                            symbol: symbol,
+                            message: "📩 매수 주문 접수 완료 (" + qtyText + "주 @ " + priceText + ordNoTag + ") - WS 체결통보(00) 대기중"
+                        )
+                    }
                 } else {
                     recentOrderDispatchTimestamp.removeValue(forKey: symbol)
-                    await stateActor.unlockSymbol(symbol)
+                    await stateActor.releaseOrderLock(for: symbol)
                     journalService.appendLog(level: .error, symbol: symbol, message: "매수 주문 거부: " + result.message)
                 }
             } catch {
                 recentOrderDispatchTimestamp.removeValue(forKey: symbol)
-                await stateActor.unlockSymbol(symbol)
+                await stateActor.releaseOrderLock(for: symbol)
                 journalService.appendLog(level: .error, symbol: symbol, message: "매수 주문 오류: " + error.localizedDescription)
             }
         }
     }
-    
-    /// 검증된 자동매매 매도 시그널에 대해 지정가 청산 주문을 실행하고 세후 손익을 반환하는 메서드
+    // [OrderExecutionOrchestrator.swift - 블럭 7/12]
+    /// 검증된 자동매매 매도 시그널에 대해 원자적 잠금 후 주문 접수(실전) 또는 즉시 체결(시뮬레이션)을 실행하는 메서드
     func executeAutoSellSignal(
         symbol: String,
         price: Int,
@@ -266,7 +356,6 @@ final class OrderExecutionOrchestrator: ObservableObject {
     ) async {
         let holdings = await stateActor.getAllHoldings()
         guard let currentQty = holdings[symbol], currentQty > 0 else { return }
-        guard await stateActor.canExecuteOrder(for: symbol) else { return }
         
         let built = await TradeRiskGuardEvaluator.buildValidatedOrderRequest(
             symbol: symbol,
@@ -277,9 +366,9 @@ final class OrderExecutionOrchestrator: ObservableObject {
             isNXTExtendedSession: scheduler.isNXTExtendedSessionActive
         )
         guard let request = built.request else { return }
+        guard await stateActor.tryAcquireOrderLock(for: symbol) else { return }
         
         let avgBuyPrice = accountSummary.holdings.first { $0.symbol == symbol }?.averageBuyPrice ?? price
-        await stateActor.lockSymbol(symbol)
         journalService.appendLog(level: .signal, symbol: symbol, message: "매도 시그널 포착: " + reason)
         
         let priceText = CurrencyFormatter.formatKRW(price)
@@ -293,43 +382,61 @@ final class OrderExecutionOrchestrator: ObservableObject {
         do {
             let result = try await orderExecutor.placeOrder(request)
             if result.isSuccess {
-                await stateActor.unlockSymbol(symbol, updatedQuantity: 0)
-                let netPnL = recordSellExecution(
-                    symbol: symbol,
-                    quantity: currentQty,
-                    sellPrice: price,
-                    avgBuyPrice: avgBuyPrice,
-                    isMakerLimitOrder: true,
-                    reason: reason,
-                    chartCandleTimestamp: tickTimestamp
-                )
-                let stockTitle = nameResolver.displayName(for: symbol)
-                let pnlText = CurrencyFormatter.formatSignedKRW(netPnL)
-                journalService.appendLog(level: .trade, symbol: symbol, message: "매도 주문 체결 성공 (" + qtyText + "주 @ " + priceText + ", 세후 " + pnlText + ")")
-                TradeNotificationService.shared.notify(
-                    category: netPnL >= 0 ? .sellProfitExecuted : .sellLossExecuted,
-                    title: netPnL >= 0 ? "💰 익절 매도 체결: " + stockTitle : "📉 손절/청산 체결: " + stockTitle,
-                    body: qtyText + "주 @ " + priceText + " · 세후손익 " + pnlText
-                )
-                await syncAfterOrderExecution(
-                    symbol: symbol,
-                    side: .sell,
-                    quantity: currentQty,
-                    filledPrice: price,
-                    isMakerLimitOrder: true
-                )
-                await onSellCompleted()
+                if isSimulationMode {
+                    await stateActor.completeImmediateSimulationFill(symbol: symbol, updatedQuantity: 0)
+                    let netPnL = recordSellExecution(
+                        symbol: symbol,
+                        quantity: currentQty,
+                        sellPrice: price,
+                        avgBuyPrice: avgBuyPrice,
+                        isMakerLimitOrder: true,
+                        reason: reason,
+                        chartCandleTimestamp: tickTimestamp
+                    )
+                    let stockTitle = nameResolver.displayName(for: symbol)
+                    let pnlText = CurrencyFormatter.formatSignedKRW(netPnL)
+                    journalService.appendLog(level: .trade, symbol: symbol, message: "매도 주문 체결 성공 (" + qtyText + "주 @ " + priceText + ", 세후 " + pnlText + ")")
+                    TradeNotificationService.shared.notify(
+                        category: netPnL >= 0 ? .sellProfitExecuted : .sellLossExecuted,
+                        title: netPnL >= 0 ? "💰 익절 매도 체결: " + stockTitle : "📉 손절/청산 체결: " + stockTitle,
+                        body: qtyText + "주 @ " + priceText + " · 세후손익 " + pnlText
+                    )
+                    await refreshAccountSummary()
+                    await onSellCompleted()
+                } else {
+                    let resolvedOrderNo = result.orderNumber ?? ""
+                    let openOrder = PendingAcceptedOrder(
+                        orderNumber: resolvedOrderNo,
+                        symbol: symbol,
+                        side: .sell,
+                        orderedQuantity: currentQty,
+                        cumulativeFilledQuantity: 0,
+                        orderPrice: price,
+                        isMakerLimitOrder: true,
+                        reason: reason,
+                        chartCandleTimestamp: tickTimestamp,
+                        avgBuyPriceSnapshot: avgBuyPrice,
+                        acceptedAt: Date()
+                    )
+                    await stateActor.registerAcceptedOpenOrder(openOrder)
+                    let ordNoTag = resolvedOrderNo.isEmpty ? "" : " · 주문번호:" + resolvedOrderNo
+                    journalService.appendLog(
+                        level: .trade,
+                        symbol: symbol,
+                        message: "📩 매도 주문 접수 완료 (" + qtyText + "주 @ " + priceText + ordNoTag + ") - WS 체결통보(00) 대기중"
+                    )
+                }
             } else {
-                await stateActor.unlockSymbol(symbol)
+                await stateActor.releaseOrderLock(for: symbol)
                 journalService.appendLog(level: .error, symbol: symbol, message: "매도 주문 거부: " + result.message)
             }
         } catch {
-            await stateActor.unlockSymbol(symbol)
+            await stateActor.releaseOrderLock(for: symbol)
             journalService.appendLog(level: .error, symbol: symbol, message: "매도 주문 오류: " + error.localizedDescription)
         }
     }
-    
-    /// 개별 종목 카드에서 지정가 또는 시장가 수동 매수·매도 주문을 즉시 실행하는 메서드
+    // [OrderExecutionOrchestrator.swift - 블럭 8/12]
+    /// 개별 종목 카드에서 지정가 또는 시장가 수동 매수·매도 주문을 원자적 잠금 후 실행하는 메서드
     func placeManualOrder(
         symbol: String,
         side: OrderRequest.Side,
@@ -370,6 +477,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
                 return
             }
         }
+        
         let built = await TradeRiskGuardEvaluator.buildValidatedOrderRequest(
             symbol: symbol,
             side: side,
@@ -384,7 +492,12 @@ final class OrderExecutionOrchestrator: ObservableObject {
             }
             return
         }
-        await stateActor.lockSymbol(symbol)
+        
+        guard await stateActor.tryAcquireOrderLock(for: symbol) else {
+            journalService.appendLog(level: .warning, symbol: symbol, message: "수동 주문 보류: 이미 처리 중이거나 미체결 주문이 대기 중입니다.")
+            return
+        }
+        // [OrderExecutionOrchestrator.swift - 블럭 9/12]
         let isMakerLimit = (orderType == .limit || request.forceLimitOrder)
         let typeTag = orderType == .market ? "시장가" : "지정가"
         let sideTag = side == .buy ? "매수" : "매도"
@@ -392,86 +505,108 @@ final class OrderExecutionOrchestrator: ObservableObject {
         let candleTime = feedProcessor.latestTickTimestamp(for: symbol)
         let qtyStr = CurrencyFormatter.formatDecimal(quantity)
         let priceStr = CurrencyFormatter.formatKRW(effectivePrice)
+        let avgBuySnapshot = accountSummary.holdings.first { $0.symbol == symbol }?.averageBuyPrice ?? effectivePrice
+        
         journalService.appendLog(
             level: .trade,
             symbol: symbol,
             message: "📤 수동 " + sideTag + " 주문 전송 (" + typeTag + " " + qtyStr + "주 @ " + priceStr + ", " + request.exchangeOption.rawValue + ")"
         )
+        
         do {
             let result = try await orderExecutor.placeOrder(request)
             if result.isSuccess {
-                let filledPrice = result.executedPrice > 0 ? result.executedPrice : effectivePrice
-                let stockTitle = nameResolver.displayName(for: symbol)
-                let priceText = CurrencyFormatter.formatKRW(filledPrice)
-                let qtyText = CurrencyFormatter.formatDecimal(quantity)
-                if side == .buy {
-                    let updatedQty = currentQty + quantity
-                    await stateActor.unlockSymbol(symbol, updatedQuantity: updatedQty)
-                    await strategyEngine.recordEntryFill(symbol: symbol, filledPrice: filledPrice)
-                    let record = TradeExecutionRecord(
-                        chartCandleTimestamp: candleTime,
-                        symbol: symbol,
-                        stockName: stockTitle,
-                        side: .buy,
-                        quantity: quantity,
-                        price: filledPrice,
-                        reason: reasonText
-                    )
-                    journalService.appendExecutionRecord(record)
-                    journalService.appendLog(level: .trade, symbol: symbol, message: "👆 수동 매수 체결 (" + typeTag + " " + qtyText + "주 @ " + priceText + ")")
-                    TradeNotificationService.shared.notify(
-                        category: .buyExecuted,
-                        title: "📈 수동 매수 체결: " + stockTitle,
-                        body: typeTag + " " + qtyText + "주 @ " + priceText
-                    )
+                if isSimulationMode {
+                    let filledPrice = result.executedPrice > 0 ? result.executedPrice : effectivePrice
+                    let stockTitle = nameResolver.displayName(for: symbol)
+                    let priceText = CurrencyFormatter.formatKRW(filledPrice)
+                    let qtyText = CurrencyFormatter.formatDecimal(quantity)
+                    
+                    if side == .buy {
+                        await stateActor.completeImmediateSimulationFill(symbol: symbol, updatedQuantity: currentQty + quantity)
+                        await strategyEngine.recordEntryFill(symbol: symbol, filledPrice: filledPrice)
+                        let record = TradeExecutionRecord(
+                            chartCandleTimestamp: candleTime,
+                            symbol: symbol,
+                            stockName: stockTitle,
+                            side: .buy,
+                            quantity: quantity,
+                            price: filledPrice,
+                            reason: reasonText
+                        )
+                        journalService.appendExecutionRecord(record)
+                        journalService.appendLog(level: .trade, symbol: symbol, message: "👆 수동 매수 체결 (" + typeTag + " " + qtyText + "주 @ " + priceText + ")")
+                        TradeNotificationService.shared.notify(
+                            category: .buyExecuted,
+                            title: "📈 수동 매수 체결: " + stockTitle,
+                            body: typeTag + " " + qtyText + "주 @ " + priceText
+                        )
+                    } else {
+                        await stateActor.completeImmediateSimulationFill(symbol: symbol, updatedQuantity: max(0, currentQty - quantity))
+                        let netPnL = recordSellExecution(
+                            symbol: symbol,
+                            quantity: quantity,
+                            sellPrice: filledPrice,
+                            avgBuyPrice: avgBuySnapshot,
+                            isMakerLimitOrder: isMakerLimit,
+                            reason: reasonText,
+                            chartCandleTimestamp: candleTime
+                        )
+                        let pnlText = CurrencyFormatter.formatSignedKRW(netPnL)
+                        journalService.appendLog(level: .trade, symbol: symbol, message: "👆 수동 매도 체결 (" + typeTag + " " + qtyText + "주 @ " + priceText + ", 세후 " + pnlText + ")")
+                        TradeNotificationService.shared.notify(
+                            category: netPnL >= 0 ? .sellProfitExecuted : .sellLossExecuted,
+                            title: netPnL >= 0 ? "💰 수동 매도 익절: " + stockTitle : "📉 수동 매도 청산: " + stockTitle,
+                            body: typeTag + " " + qtyText + "주 @ " + priceText + " · 세후손익 " + pnlText
+                        )
+                    }
+                    await refreshAccountSummary()
+                    if side == .sell {
+                        await onSellCompleted()
+                    }
+                    // [OrderExecutionOrchestrator.swift - 블럭 10/12]
                 } else {
-                    let avgBuyPrice = accountSummary.holdings.first { $0.symbol == symbol }?.averageBuyPrice ?? filledPrice
-                    let updatedQty = max(0, currentQty - quantity)
-                    await stateActor.unlockSymbol(symbol, updatedQuantity: updatedQty)
-                    let netPnL = recordSellExecution(
+                    let resolvedOrderNo = result.orderNumber ?? ""
+                    let openOrder = PendingAcceptedOrder(
+                        orderNumber: resolvedOrderNo,
                         symbol: symbol,
-                        quantity: quantity,
-                        sellPrice: filledPrice,
-                        avgBuyPrice: avgBuyPrice,
+                        side: side,
+                        orderedQuantity: quantity,
+                        cumulativeFilledQuantity: 0,
+                        orderPrice: effectivePrice,
                         isMakerLimitOrder: isMakerLimit,
                         reason: reasonText,
-                        chartCandleTimestamp: candleTime
+                        chartCandleTimestamp: candleTime,
+                        avgBuyPriceSnapshot: avgBuySnapshot,
+                        acceptedAt: Date()
                     )
-                    let pnlText = CurrencyFormatter.formatSignedKRW(netPnL)
-                    journalService.appendLog(level: .trade, symbol: symbol, message: "👆 수동 매도 체결 (" + typeTag + " " + qtyText + "주 @ " + priceText + ", 세후 " + pnlText + ")")
-                    TradeNotificationService.shared.notify(
-                        category: netPnL >= 0 ? .sellProfitExecuted : .sellLossExecuted,
-                        title: netPnL >= 0 ? "💰 수동 매도 익절: " + stockTitle : "📉 수동 매도 청산: " + stockTitle,
-                        body: typeTag + " " + qtyText + "주 @ " + priceText + " · 세후손익 " + pnlText
+                    await stateActor.registerAcceptedOpenOrder(openOrder)
+                    let ordNoTag = resolvedOrderNo.isEmpty ? "" : " · 주문번호:" + resolvedOrderNo
+                    journalService.appendLog(
+                        level: .trade,
+                        symbol: symbol,
+                        message: "📩 수동 " + sideTag + " 주문 접수 완료 (" + typeTag + " " + qtyStr + "주 @ " + priceStr + ordNoTag + ") - WS 체결통보(00) 대기중"
                     )
-                }
-                await syncAfterOrderExecution(
-                    symbol: symbol,
-                    side: side,
-                    quantity: quantity,
-                    filledPrice: filledPrice,
-                    isMakerLimitOrder: isMakerLimit
-                )
-                if side == .sell {
-                    await onSellCompleted()
                 }
             } else {
-                await stateActor.unlockSymbol(symbol)
+                await stateActor.releaseOrderLock(for: symbol)
                 journalService.appendLog(level: .error, symbol: symbol, message: "수동 주문 거부: " + result.message)
             }
         } catch {
-            await stateActor.unlockSymbol(symbol)
+            await stateActor.releaseOrderLock(for: symbol)
             journalService.appendLog(level: .error, symbol: symbol, message: "수동 주문 오류: " + error.localizedDescription)
         }
     }
+    
+    // [OrderExecutionOrchestrator.swift - 블럭 11/12]
     /// 현재 보유 중인 모든 포지션을 시장가 일괄 매도 청산하는 메서드
     func liquidateAllPositions() async {
         journalService.appendLog(level: .warning, message: "보유 종목 일괄 시장가 청산 시작")
         let holdings = await stateActor.getAllHoldings()
         let exchangeOpt = SystemSettingsStore.current.exchangeOption
         for (symbol, quantity) in holdings where quantity > 0 {
-            guard await stateActor.canExecuteOrder(for: symbol) else { continue }
-            await stateActor.lockSymbol(symbol)
+            guard await stateActor.tryAcquireOrderLock(for: symbol) else { continue }
+            
             let existingHolding = accountSummary.holdings.first { $0.symbol == symbol }
             let avgBuyPrice = existingHolding?.averageBuyPrice ?? 0
             let estSellPrice = existingHolding?.currentPrice ?? avgBuyPrice
@@ -492,104 +627,50 @@ final class OrderExecutionOrchestrator: ObservableObject {
             do {
                 let result = try await orderExecutor.placeOrder(request)
                 if result.isSuccess {
-                    await stateActor.unlockSymbol(symbol, updatedQuantity: 0)
-                    recordSellExecution(
-                        symbol: symbol,
-                        quantity: quantity,
-                        sellPrice: estSellPrice,
-                        avgBuyPrice: avgBuyPrice,
-                        isMakerLimitOrder: false,
-                        reason: "일괄 시장가 청산",
-                        chartCandleTimestamp: candleTime
-                    )
-                    await syncAfterOrderExecution(
-                        symbol: symbol,
-                        side: .sell,
-                        quantity: quantity,
-                        filledPrice: estSellPrice,
-                        isMakerLimitOrder: false
-                    )
-                    journalService.appendLog(level: .trade, symbol: symbol, message: "일괄 청산 주문 완료 (" + CurrencyFormatter.formatDecimal(quantity) + "주)")
+                    if isSimulationMode {
+                        await stateActor.completeImmediateSimulationFill(symbol: symbol, updatedQuantity: 0)
+                        recordSellExecution(
+                            symbol: symbol,
+                            quantity: quantity,
+                            sellPrice: estSellPrice,
+                            avgBuyPrice: avgBuyPrice,
+                            isMakerLimitOrder: false,
+                            reason: "일괄 시장가 청산",
+                            chartCandleTimestamp: candleTime
+                        )
+                        await refreshAccountSummary()
+                        journalService.appendLog(level: .trade, symbol: symbol, message: "일괄 청산 체결 완료 (" + CurrencyFormatter.formatDecimal(quantity) + "주)")
+                    } else {
+                        let resolvedOrderNo = result.orderNumber ?? ""
+                        let openOrder = PendingAcceptedOrder(
+                            orderNumber: resolvedOrderNo,
+                            symbol: symbol,
+                            side: .sell,
+                            orderedQuantity: quantity,
+                            cumulativeFilledQuantity: 0,
+                            orderPrice: estSellPrice,
+                            isMakerLimitOrder: false,
+                            reason: "일괄 시장가 청산",
+                            chartCandleTimestamp: candleTime,
+                            avgBuyPriceSnapshot: avgBuyPrice,
+                            acceptedAt: Date()
+                        )
+                        await stateActor.registerAcceptedOpenOrder(openOrder)
+                        let ordNoTag = resolvedOrderNo.isEmpty ? "" : " · 주문번호:" + resolvedOrderNo
+                        journalService.appendLog(level: .trade, symbol: symbol, message: "📩 일괄 청산 주문 접수 완료" + ordNoTag + " - WS 체결통보(00) 대기중")
+                    }
                 } else {
-                    await stateActor.unlockSymbol(symbol)
+                    await stateActor.releaseOrderLock(for: symbol)
                     journalService.appendLog(level: .error, symbol: symbol, message: "일괄 청산 실패: " + result.message)
                 }
             } catch {
-                await stateActor.unlockSymbol(symbol)
+                await stateActor.releaseOrderLock(for: symbol)
                 journalService.appendLog(level: .error, symbol: symbol, message: "일괄 청산 통신 오류: " + error.localizedDescription)
             }
         }
     }
-    /// 주문 체결 성공 직후 잔고조회 REST API(kt00004) 중복 호출 없이 로컬 잔고·예수금을 즉시 낙관적 갱신하는 헬퍼 메서드
-    private func syncAfterOrderExecution(
-        symbol: String,
-        side: OrderRequest.Side,
-        quantity: Int,
-        filledPrice: Int,
-        isMakerLimitOrder: Bool
-    ) async {
-        if isSimulationMode || !hasReceivedLiveExecutionNotice {
-            await refreshAccountSummary()
-            return
-        }
-        var updatedHoldings = accountSummary.holdings
-        let costRate = resolveEffectiveCostRate(isMakerLimitOrder: isMakerLimitOrder)
-        var nextDeposit = accountSummary.depositAmount
-        if side == .buy {
-            let grossBuy = filledPrice * quantity
-            nextDeposit = max(0, nextDeposit - grossBuy)
-            if let idx = updatedHoldings.firstIndex(where: { $0.symbol == symbol }) {
-                let prev = updatedHoldings[idx]
-                let newQty = prev.quantity + quantity
-                let newAvg = ((prev.averageBuyPrice * prev.quantity) + grossBuy) / max(1, newQty)
-                updatedHoldings[idx] = HoldingPosition(
-                    symbol: symbol,
-                    symbolName: prev.symbolName,
-                    quantity: newQty,
-                    averageBuyPrice: newAvg,
-                    currentPrice: filledPrice
-                )
-            } else {
-                updatedHoldings.append(
-                    HoldingPosition(
-                        symbol: symbol,
-                        symbolName: nameResolver.displayName(for: symbol),
-                        quantity: quantity,
-                        averageBuyPrice: filledPrice,
-                        currentPrice: filledPrice
-                    )
-                )
-            }
-        } else {
-            let grossSell = filledPrice * quantity
-            let netProceeds = grossSell - Int(Double(grossSell) * costRate)
-            nextDeposit += netProceeds
-            if let idx = updatedHoldings.firstIndex(where: { $0.symbol == symbol }) {
-                let prev = updatedHoldings[idx]
-                let remQty = max(0, prev.quantity - quantity)
-                if remQty > 0 {
-                    updatedHoldings[idx] = HoldingPosition(
-                        symbol: symbol,
-                        symbolName: prev.symbolName,
-                        quantity: remQty,
-                        averageBuyPrice: prev.averageBuyPrice,
-                        currentPrice: filledPrice
-                    )
-                } else {
-                    updatedHoldings.remove(at: idx)
-                }
-            }
-        }
-        self.accountSummary = AccountSummary(
-            depositAmount: nextDeposit,
-            totalPurchaseAmount: updatedHoldings.reduce(0) { $0 + $1.totalPurchaseAmount },
-            totalEvaluationAmount: updatedHoldings.reduce(0) { $0 + $1.totalEvaluationAmount },
-            totalProfitLossAmount: updatedHoldings.reduce(0) { $0 + $1.profitLossAmount },
-            totalProfitLossRate: accountSummary.totalProfitLossRate,
-            holdings: updatedHoldings
-        )
-        await stateActor.syncHoldings(from: updatedHoldings)
-    }
+    
+    // [OrderExecutionOrchestrator.swift - 블럭 12/12]
     /// 매도 체결 건의 세후 실현손익과 수익률을 계산하여 매매 기록에 추가하는 헬퍼 메서드
     @discardableResult
     private func recordSellExecution(
@@ -607,6 +688,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
         let estimatedCost = Int(Double(grossSell) * costRate)
         let netPnL = (grossSell - grossBuy) - estimatedCost
         let returnRate = grossBuy > 0 ? (Double(netPnL) / Double(grossBuy)) * 100.0 : 0.0
+        
         let record = TradeExecutionRecord(
             chartCandleTimestamp: chartCandleTimestamp,
             symbol: symbol,
@@ -622,6 +704,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
         journalService.appendExecutionRecord(record)
         return netPnL
     }
+    
     /// 현재 설정된 거래소(KRX/NXT/SOR)와 주문 방식(지정가 Maker vs 시장가 Taker)에 맞는 실제 왕복 거래비용률을 반환하는 헬퍼 메서드
     private func resolveEffectiveCostRate(isMakerLimitOrder: Bool) -> Double {
         let sys = SystemSettingsStore.current
