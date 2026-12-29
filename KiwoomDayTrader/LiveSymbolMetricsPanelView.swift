@@ -8,12 +8,13 @@
 // 3. 2026-12-27 10:32, 서버 시세 수신 전에도 로컬 DB 전일종가·보유단가 기반 초기 스냅샷을 0초 만에 동시 렌더링해 순차 출렁임 제거
 // 4. 2026-12-27 14:25, 세로 다중 행 그리드를 가로 1행 연속 스크롤(ScrollView(.horizontal) + LazyHStack)로 전환하고 키보드 화살표 스크롤 지원 추가
 // 5. 2026-12-27 14:35, 참조 타입 BasketHorizontalNavController 도입으로 SwiftUI 값 복사 캡처 문제를 해결해 키보드 화살표(←/→, ↑/↓) 즉시 작동 보장
-// 6. 2026-12-28 15:46, 애프터마켓 시간대(15:40~20:00 KST) 10호가창 중앙 호가 셀에 정규장 종가('종') 및 당일 저가('저') 배지 표시 추가
+// 6. 2026-12-28 15:46, 애프터마켓 시간대 10호가창 중앙 호가 셀에 정규장 종가('종') 및 당일 저가('저') 배지 표시 추가
 // 7. 2026-12-28 23:55, 바스켓 그룹 전환 시 LazyHStack 뷰 재사용으로 이전 바스켓 카드가 남는 현상을 방지하기 위해 바스켓·종목 시그니처(.id) 바인딩 추가
 // 8. 2026-12-29 08:38, 수동 주문 기본 수량을 헤더바 종목당 투입한도액 ÷ 현재가(최소 1주)로 자동 계산 세팅 및 전체 문서 주석 보강
 // 9. 2026-12-29 17:04, 10호가 중앙 가격·등락률·배지 열이 좌우로 밀리지 않도록 고정 폭 칼럼 슬롯 수직 정렬 적용
 // 10. 2026-12-29 17:24, 키움 0B 실시간 공식 시가(16)·고가(17)·저가(18) 우선 매칭으로 '시'·'고'·'저'·'종' 호가 배지 오차 0원 달성 및 수동 주문 단가 실시간 현재가 자동 동기화
 // 11. 2026-12-29 17:49, coordinator.regularClosePriceMap 연동으로 애프터마켓 '종' 배지 영구 보존 및 매도호가 우측(매수잔량 아래) 기준가·시가·고가·저가 미니 패널 배치
+// 12. 2026-12-29 19:04, 뷰 내 중복 시간 계산 로직을 제거하고 단일 MarketScheduler 연동 프로퍼티(coordinator.isAfterRegularMarketSession)로 통일
 // ============================================================================
 
 import SwiftUI
@@ -338,7 +339,7 @@ struct LiveSymbolMetricsPanelView: View {
         }
     }
     
-    /// 키움 0B 실시간 공식 시가(16)·고가(17)·저가(18) 및 coordinator.regularClosePriceMap을 사용해 당일 시·고·저·종 호가 가격을 산출하는 헬퍼 메서드
+    /// 키움 0B 실시간 공식 시가(16)·고가(17)·저가(18) 및 단일 MarketScheduler 연동 정규장 종가를 산출하는 헬퍼 메서드
     private func resolveIntradayOHLCOrderBookMarkers(
         for symbol: String,
         metrics: SymbolLiveMetrics?
@@ -347,13 +348,7 @@ struct LiveSymbolMetricsPanelView: View {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = seoulTZ
         let now = Date()
-        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: now)
-        let nowMinutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
-        
-        let sys = SystemSettingsStore.current
-        let customSchedule = KRXMarketHolidayCalendar.customTradingSchedule(for: now)
-        let closeMinutes = customSchedule.map { $0.closeHour * 60 + $0.closeMinute }
-        ?? (sys.marketCloseHour * 60 + sys.marketCloseMinute)
+        let comps = cal.dateComponents([.year, .month, .day], from: now)
         
         let oneMinBars = coordinator.liveCandlesMap[symbol]?[.min1] ?? .init()
         let todayBars = oneMinBars.filter { bar in
@@ -376,21 +371,11 @@ struct LiveSymbolMetricsPanelView: View {
         let highPrice = officialHigh ?? (fallbackHigh > 0 ? fallbackHigh : nil)
         let lowPrice = officialLow ?? (fallbackLow < Int.max ? fallbackLow : nil)
         
-        let afterMarketStart = max(closeMinutes + 10, 15 * 60 + 40)
-        let isAfterMarketOrClosed = nowMinutes >= afterMarketStart
         let regularClosePrice: Int?
-        if isAfterMarketOrClosed {
-            if let preservedClose = coordinator.regularClosePriceMap[symbol], preservedClose > 0 {
-                regularClosePrice = preservedClose
-            } else {
-                let regularSessionBars = todayBars.filter { bar in
-                    let barDate = Date(timeIntervalSince1970: TimeInterval(bar.bucketStartEpoch))
-                    let bComps = cal.dateComponents([.hour, .minute], from: barDate)
-                    let barMinutes = (bComps.hour ?? 0) * 60 + (bComps.minute ?? 0)
-                    return barMinutes <= closeMinutes
-                }
-                regularClosePrice = regularSessionBars.last?.close
-            }
+        if coordinator.isAfterRegularMarketSession,
+           let preservedClose = coordinator.regularClosePriceMap[symbol],
+           preservedClose > 0 {
+            regularClosePrice = preservedClose
         } else {
             regularClosePrice = nil
         }
@@ -544,7 +529,6 @@ struct LiveSymbolMetricsPanelView: View {
             }
         }
     }
-    
     // [LiveSymbolMetricsPanelView.swift - 블럭 5/9]
     /// 호가잔량비, 체결강도, 가격방어율, 허수취소율 4대 핵심 수급 지표를 한 행에 표시하는 뷰
     private func cardFilterMetricsRow(metrics: SymbolLiveMetrics?) -> some View {
@@ -668,7 +652,6 @@ struct LiveSymbolMetricsPanelView: View {
         return formatter.string(from: NSNumber(value: amount)) ?? String(amount)
     }
 }
-
 // [LiveSymbolMetricsPanelView.swift - 블럭 6/9]
 /// 개별 종목 카드 하단 수동 매수·매도(지정가/시장가 전환, 호가 클릭 가격 연동, 실시간 현재가 자동 동기화 및 투입한도액 기반 기본 수량 계산) 패널 뷰
 private struct SymbolManualOrderBar: View {
@@ -802,7 +785,6 @@ private struct SymbolManualOrderBar: View {
                     .controlSize(.mini)
                 }
             }
-            
             // [LiveSymbolMetricsPanelView.swift - 블럭 7/9]
             HStack(spacing: 5) {
                 quickPresetButton(title: "매수25%") {

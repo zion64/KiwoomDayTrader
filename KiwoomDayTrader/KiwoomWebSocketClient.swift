@@ -1,7 +1,7 @@
 // [KiwoomWebSocketClient.swift - 블럭 1/4]
 // ============================================================================
 // 파일명: KiwoomWebSocketClient.swift
-// 설명: 키움 실시간 WebSocket(0B·0D·0g·00·04·0J) 무중단 수신, LOGIN 승인 확인 후 초기 REG, 동일 grp_no:"1" 증분 추가 및 FID 16·17·18 공식 시고저 파싱 모듈
+// 설명: 키움 실시간 WebSocket(0B·0D·0g·00·04·0J·0s) 무중단 수신, LOGIN 승인 확인 후 초기 REG, 동일 grp_no:"1" 증분 추가 및 FID 16·17·18·215 파싱 모듈
 // 변경이력:
 // 1. 2026-12-26 01:36, 키움 실시간 WebSocket(0B 체결 · 0D 10단계 호가잔량) 스트림 수신 및 10호가 파싱 구현
 // 2. 2026-12-27 09:58, 실시간 주문체결(00) 및 잔고(04) 통보 구독·파싱 및 executionNoticeStream() 추가
@@ -15,11 +15,12 @@
 // 10. 2026-12-29 09:05, 키움 실시간 주식종목정보(0g) 구독·파싱 및 symbolReferenceInfoStream()(기준가 307 · 상하한가 · 증거금율 · 종목정보) 연동 추가
 // 11. 2026-12-29 09:16, 초기 구독(grp_no:"1", refresh:"0") 후 바스켓 종목 추가 시 동일 grp_no:"1"에 refresh:"1"로 신규 종목만 증분 추가하여 기존 스트림 100% 보존
 // 12. 2026-12-29 17:22, 실시간 체결(0B) 패킷에서 당일 공식 시가(FID 16)·고가(FID 17)·저가(FID 18)를 파싱해 MarketTickSnapshot으로 전달하도록 추가
+// 13. 2026-12-29 18:59, 키움 실시간 장시작시간(0s: 장운영구분 215 · 체결시간 20 · 장시작예상잔여시간 214) 구독·파싱 및 marketSessionNoticeStream() 추가
 // ============================================================================
 
 import Foundation
 
-/// 키움 REST WebSocket 실시간 시세·10호가·주식종목정보(0g)·주문체결통보·업종지수 무중단 수신 클라이언트 액터
+/// 키움 REST WebSocket 실시간 시세·10호가·주식종목정보(0g)·주문체결통보·업종지수·장시작시간(0s) 무중단 수신 클라이언트 액터
 actor KiwoomWebSocketClient: MarketStreamProtocol {
     typealias WebSocketLogCallback = @Sendable (_ symbol: String?, _ message: String, _ isError: Bool) -> Void
     
@@ -31,6 +32,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
     private var noticeContinuation: AsyncStream<OrderExecutionNotice>.Continuation?
     private var sectorContinuation: AsyncStream<SectorIndexTick>.Continuation?
     private var referenceInfoContinuation: AsyncStream<SymbolReferenceInfoTick>.Continuation?
+    private var sessionNoticeContinuation: AsyncStream<MarketSessionNotice>.Continuation?
     private var logCallback: WebSocketLogCallback?
     
     private var shouldMaintainConnection: Bool = false
@@ -95,6 +97,14 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         return stream
     }
     
+    /// 실시간 장시작시간(0s: 장운영구분 215 · 체결시간 20 · 장시작예상잔여시간 214) 스트림을 반환하는 메서드
+    func marketSessionNoticeStream() async -> AsyncStream<MarketSessionNotice> {
+        sessionNoticeContinuation?.finish()
+        let (stream, cont) = AsyncStream<MarketSessionNotice>.makeStream(bufferingPolicy: .unbounded)
+        self.sessionNoticeContinuation = cont
+        return stream
+    }
+    
     /// WebSocket 자동 재연결·재구독 감독 루프를 시작하고 무손실 실시간 틱 스트림을 반환하는 메서드
     func connectAndStream() async -> AsyncStream<MarketTickSnapshot> {
         await disconnect()
@@ -150,10 +160,13 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         sectorContinuation = nil
         referenceInfoContinuation?.finish()
         referenceInfoContinuation = nil
+        sessionNoticeContinuation?.finish()
+        sessionNoticeContinuation = nil
         if wasOpen {
             emitSocketLog("🔌 [WS 연결 종료] 실시간 WebSocket 세션 정상 종료됨")
         }
     }
+    
     // [KiwoomWebSocketClient.swift - 블럭 2/4]
     /// 정기 단절 시간(07:50~07:55) 스마트 대기, 지수 백오프 재접속 및 LOGIN 인증 요청을 담당하는 감독 루프
     private func runConnectionSupervisorLoop() async {
@@ -263,6 +276,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         guard isSocketOpen, isActiveTradingWindow(at: Date()) else { return false }
         return Date().timeIntervalSince(lastMessageTimestamp) >= 35.0
     }
+    
     // [KiwoomWebSocketClient.swift - 블럭 3/4]
     /// 키움 정기 접속 단절 시간(월~토 07:50~07:55, 일요일 05:00~05:15 KST)인 경우 남은 대기 초를 반환하는 헬퍼 메서드
     private func remainingMaintenanceWindowSeconds(at date: Date) -> TimeInterval? {
@@ -328,7 +342,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         return formattedSymbols
     }
     
-    /// LOGIN 승인 완료 직후 최초 1회 전체 항목(0B·0D·0g + 0J + 00·04)을 grp_no:"1", refresh:"0"으로 일괄 등록하는 메서드
+    /// LOGIN 승인 완료 직후 최초 1회 전체 항목(0B·0D·0g + 0J + 00·04·0s)을 grp_no:"1", refresh:"0"으로 일괄 등록하는 메서드
     private func sendInitialGroupSubscription(symbols: [String], on task: URLSessionWebSocketTask) async throws {
         let formattedSymbols = await formatSymbolsForSubscription(symbols)
         var dataList: [[String: Any]] = [
@@ -338,7 +352,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             ],
             [
                 "item": [""],
-                "type": ["00", "04"]
+                "type": ["00", "04", "0s"]
             ]
         ]
         if !formattedSymbols.isEmpty {
@@ -358,7 +372,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         self.activeRegisteredItems = Set(formattedSymbols)
         
         let symbolListText = formattedSymbols.isEmpty ? "없음" : formattedSymbols.joined(separator: ", ")
-        emitSocketLog("📡 [WS 초기 구독(REG grp:1, refresh:0)] 종목 " + String(formattedSymbols.count) + "개 (" + symbolListText + ") [0B·0D·0g] + 업종(0J)·체결통보(00/04)")
+        emitSocketLog("📡 [WS 초기 구독(REG grp:1, refresh:0)] 종목 " + String(formattedSymbols.count) + "개 (" + symbolListText + ") [0B·0D·0g] + 업종(0J)·체결(00/04)·장시작(0s)")
     }
     
     /// 실시간 수신 중 바스켓 변경 시 동일 grp_no:"1" 그룹을 유지한 채 추가 종목만 refresh:"1"로 등록하고 제외 종목만 REMOVE 하는 메서드
@@ -491,11 +505,29 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 if let notice = parseExecutionOrBalanceNotice(type: type, itemSymbol: cleanSymbol, values: values) {
                     noticeContinuation?.yield(notice)
                 }
+            } else if type == "0s" {
+                if let sessionNotice = parseMarketSessionNotice(values: values) {
+                    sessionNoticeContinuation?.yield(sessionNotice)
+                }
             }
         }
     }
-    
     // [KiwoomWebSocketClient.swift - 블럭 4/4]
+    /// 키움 실시간 장시작시간(0s) 패킷에서 장운영구분(215)·체결시간(20)·장시작예상잔여시간(214)을 파싱하는 메서드
+    private func parseMarketSessionNotice(values: [String: Any]) -> MarketSessionNotice? {
+        let opCode = (values["215"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !opCode.isEmpty else { return nil }
+        let eventTime = (values["20"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let remaining = (values["214"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        
+        return MarketSessionNotice(
+            operationCode: opCode,
+            eventTimeHHMMSS: eventTime,
+            remainingTimeHHMMSS: remaining,
+            timestamp: Date()
+        )
+    }
+    
     /// 키움 실시간 주식종목정보(0g) 패킷에서 기준가(307)·상한가(305)·하한가(306)·증거금율(382)·종목정보(370)를 파싱하는 메서드
     private func parseSymbolReferenceInfo(symbol: String, values: [String: Any]) -> SymbolReferenceInfoTick? {
         let basePrice = abs(parseInt(values["307"]))
@@ -709,7 +741,6 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         }
         return 0
     }
-    
     /// 다양한 원시 타입(Double, Int, 콤마 포함 String)을 안전하게 실수로 파싱하는 헬퍼 메서드
     private func parseDouble(_ raw: Any?) -> Double {
         if let doubleVal = raw as? Double { return doubleVal }

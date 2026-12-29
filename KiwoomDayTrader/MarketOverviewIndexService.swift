@@ -1,4 +1,4 @@
-// [블럭 1/5]
+// [MarketOverviewIndexService.swift - 블럭 1/5]
 // ============================================================================
 // 파일명: MarketOverviewIndexService.swift
 // 설명: SwiftData 설정 기반 KRX 접속매매(WebSocket 0J)·동시호가(REST ka20001) 및 미국 3대 지수(CME 활성 근월물 NQH27 자동 산출) 조회 모듈
@@ -14,6 +14,7 @@
 // 9. 2026-12-28 15:34, 정규장 종료 후 종가 확정 유예 구간(종료 후 15분간, 일반일 15:30~15:45)까지 REST 폴링을 유지해 최종 확정 종가 지수 변동 반영
 // 10. 2026-12-28 22:25, 나스닥 100 선물(NQ=F)·나스닥 종합(^IXIC)·필라델피아 반도체(^SOX) 실시간 시세를 Yahoo Finance Chart API 1순위로 조회해 MTS 선물 시세와 동기화
 // 11. 2026-12-28 22:34, CME 나스닥 100 선물 분기 만기일 기반 활성 근월물(예: NQH27.CME) 자동 산출 및 우선 조회 적용으로 MTS 선물 가격 일치화
+// 12. 2026-12-29 19:09, SystemRuntimeSettings 중복 개장·마감 시각 프로퍼티 제거에 맞춰 KRX 공식 개장(09:00)·마감(15:30) 및 단축개장일 기준으로 통일
 // ============================================================================
 
 import Foundation
@@ -72,8 +73,7 @@ nonisolated struct MarketIndexQuote: Identifiable, Sendable, Equatable {
         return String(format: "%@%.2f (%@%.2f%%)", sign, change, sign, changePercent)
     }
 }
-
-// [블럭 2/5]
+// [MarketOverviewIndexService.swift - 블럭 2/5]
 /// 6대 국내·해외 주요 지수 조회 및 코스피·코스닥 시장 국면 실시간 판별 클래스
 @MainActor
 final class MarketOverviewIndexService: ObservableObject {
@@ -221,8 +221,7 @@ final class MarketOverviewIndexService: ObservableObject {
         pollingTask?.cancel()
         pollingTask = nil
     }
-    
-    // [블럭 3/5]
+    // [MarketOverviewIndexService.swift - 블럭 3/5]
     private enum DomesticSessionPhase: String {
         case krxRegularOpen = "OPEN"
         case callAuction = "CALL_AUCTION"
@@ -273,7 +272,6 @@ final class MarketOverviewIndexService: ObservableObject {
         var allDomesticSucceededThisCycle = true
         
         for item in domesticDefs {
-            // 1. KRX 접속매매 시간 중에는 오직 WebSocket(0J) 실시간 수신만 사용 (동시호가·종가확정 구간에는 REST API 허용, 수동 새로고침 시 1회 허용)
             if sessionPhase == .krxRegularOpen && !forceDomestic {
                 if let current = indices.first(where: { $0.id == item.id }) {
                     nextList.append(current)
@@ -281,7 +279,6 @@ final class MarketOverviewIndexService: ObservableObject {
                 continue
             }
             
-            // 2. 장외 시간(개장 전/완전 마감 후/휴장일)에 이미 3대 지수 확정값을 모두 확보했다면 중복 폴링 중단
             if isOffHoursAlreadySatisfied,
                let current = indices.first(where: { $0.id == item.id }) {
                 nextList.append(current)
@@ -292,7 +289,6 @@ final class MarketOverviewIndexService: ObservableObject {
                 previousPriceMap[item.id] = prev.price
             }
             
-            // 3. 동시호가·종가확정 시간, 장외 시간 또는 수동 새로고침 시 키움 REST(ka20001) 호출
             if let kiwoomQuote = await fetchDomesticIndexFromKiwoom(
                 id: item.id,
                 name: item.name,
@@ -358,7 +354,6 @@ final class MarketOverviewIndexService: ObservableObject {
         let month = comps.month ?? 1
         let day = comps.day ?? 1
         
-        // CME 분기 만기월(3=H, 6=M, 9=U, 12=Z) 및 세 번째 금요일 기준 롤오버 판정
         let quarterDefs: [(qMonth: Int, code: String)] = [
             (3, "H"),
             (6, "M"),
@@ -389,12 +384,12 @@ final class MarketOverviewIndexService: ObservableObject {
         firstDayComps.month = month
         firstDayComps.day = 1
         guard let firstDate = calendar.date(from: firstDayComps) else { return 18 }
-        let weekday = calendar.component(.weekday, from: firstDate) // 1=일 ... 6=금
+        let weekday = calendar.component(.weekday, from: firstDate)
         let offsetToFirstFriday = (6 - weekday + 7) % 7
         return 1 + offsetToFirstFriday + 14
     }
     
-    /// SwiftData 휴장일·단축개장일 스케줄과 시스템 설정의 장 개장·마감 시각을 읽어 접속매매 및 동시호가·종가확정(개장 전 10분 · 종료 전 10분~종료 후 15분) 구간을 동적으로 판별하는 헬퍼
+    /// SwiftData 휴장일·단축개장일 스케줄과 KRX 공식 개장(09:00)·마감(15:30) 기준으로 접속매매 및 동시호가 구간을 판별하는 헬퍼
     private func resolveDomesticSessionPhase(at date: Date) -> DomesticSessionPhase {
         if KRXMarketHolidayCalendar.holidayDescription(for: date) != nil {
             return .holiday
@@ -405,13 +400,9 @@ final class MarketOverviewIndexService: ObservableObject {
         let comps = calendar.dateComponents([.hour, .minute], from: date)
         let nowMinutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
         
-        let sys = SystemSettingsStore.current
         let customSchedule = KRXMarketHolidayCalendar.customTradingSchedule(for: date)
-        
-        let openMinutes = customSchedule.map { $0.openHour * 60 + $0.openMinute }
-        ?? (sys.marketOpenHour * 60 + sys.marketOpenMinute)
-        let closeMinutes = customSchedule.map { $0.closeHour * 60 + $0.closeMinute }
-        ?? (sys.marketCloseHour * 60 + sys.marketCloseMinute)
+        let openMinutes = customSchedule.map { $0.openHour * 60 + $0.openMinute } ?? (9 * 60)
+        let closeMinutes = customSchedule.map { $0.closeHour * 60 + $0.closeMinute } ?? (15 * 60 + 30)
         
         let preCallAuctionStart = max(0, openMinutes - 10)
         let closingCallAuctionStart = max(openMinutes, closeMinutes - 10)
@@ -436,8 +427,7 @@ final class MarketOverviewIndexService: ObservableObject {
         formatter.timeZone = seoulTimeZone
         return formatter.string(from: date)
     }
-    
-    // [블럭 4/5]
+    // [MarketOverviewIndexService.swift - 블럭 4/5]
     private func fetchDomesticIndexFromKiwoom(
         id: String,
         name: String,
@@ -571,7 +561,7 @@ final class MarketOverviewIndexService: ObservableObject {
         guard SystemSettingsStore.current.enableApiCallLogging else { return }
         apiLogCallback?(symbol, message, isError)
     }
-    // [블럭 5/5]
+    // [MarketOverviewIndexService.swift - 블럭 5/5]
     /// Yahoo Finance 실시간 Chart 메타데이터 API를 통해 활성 CME 근월물(예: NQH27.CME) 및 주요 지수를 순차 조회하는 메서드
     private func fetchFromYahooRealtimeChart(id: String, name: String, region: String, symbols: [String]) async -> MarketIndexQuote? {
         let scheme = "https" + "://"

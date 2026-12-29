@@ -1,22 +1,23 @@
-// [블럭 1/3]
+// [SystemRuntimeSettings.swift - 블럭 1/3]
 // ============================================================================
 // 파일명: SystemRuntimeSettings.swift
-// 설명: 대상 거래소, NXT 프리마켓·애프터마켓, 차등 거래비용 및 SwiftData 영구 저장소 연동 시스템 환경설정 모듈
+// 설명: 대상 거래소, NXT 프리·애프터마켓 참여 옵션, 마감 전 자동청산 시각, 차등 거래비용 및 SwiftData 영구 저장소 연동 모듈
 // 변경이력:
-// 1. 2026-12-26 00:48, 대상 거래소(KRX/NXT/SOR), NXT 프리마켓(08:00~08:50) 허용 옵션 및 공식 API 엔드포인트 설정
+// 1. 2026-12-26 00:48, 대상 거래소(KRX/NXT/SOR), NXT 프리마켓 허용 옵션 및 공식 API 엔드포인트 설정
 // 2. 2026-12-26 21:58, 시스템 설정 내 API 호출기록 로깅 토글(enableApiCallLogging) 옵션 추가
 // 3. 2026-12-27 12:25, 한국천문연구원 특일 정보 OpenAPI 엔드포인트 URL 및 인증키 설정 필드 추가
 // 4. 2026-12-27 12:52, 천문연구원 인증키를 macOS Keychain(KeychainCredentialStore)과 자동 동기화해 재빌드 후에도 영구 보존
 // 5. 2026-12-27 13:10, 천문연구원 특일 API 요청변수 solYear(kasiHolidayTargetYear, 디폴트 현재 연도) 설정 필드 추가
-// 6. 2026-12-27 15:30, NXT 애프터마켓(15:40~20:00) 허용·자동청산 옵션 및 KRX·NXT(메이커/테이커) 별도 왕복 거래비용률 필드 추가
+// 6. 2026-12-27 15:30, NXT 애프터마켓 허용·자동청산 옵션 및 KRX·NXT(메이커/테이커) 별도 왕복 거래비용률 필드 추가
 // 7. 2026-12-27 20:52, 클린 빌드·재빌드 후에도 시스템 환경설정이 보존되도록 SwiftData(AppPersistentSwiftDataStore) 영구 저장 및 스레드 안전 캐시 연동
+// 8. 2026-12-29 18:46, 거래소 개장·마감 시각은 키움 WebSocket 0s(장운영구분) 실시간 스트림으로 단일화하고 사용자 설정은 청산 정책만 유지하도록 정비
 // ============================================================================
 
 import Foundation
 
-/// 앱 전역 시스템 런타임 환경설정 모델
+/// 앱 전역 시스템 런타임 환경설정 모델 구조체
 nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
-    // 0. 대상 거래소 구분 및 NXT 프리마켓·애프터마켓 옵션
+    // 0. 대상 거래소 구분 및 NXT 프리마켓·애프터마켓 참여·청산 정책
     var exchangeOption: TradingExchangeOption
     var enableNXTPreMarket: Bool
     var autoLiquidateNXTPreMarket: Bool
@@ -48,14 +49,41 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
     var nxtTakerRoundTripCostPercent: Double
     var buySafetyMarginPercent: Double
     
-    // 4. 장 운영 및 자동 일괄 청산 시각 (시/분)
-    var marketOpenHour: Int
-    var marketOpenMinute: Int
+    // 4. 사용자 전략 정책: 정규장 마감 전 자동 일괄 청산 여부 및 시각 (시/분)
+    var enableAutoLiquidateBeforeClose: Bool
     var autoLiquidateHour: Int
     var autoLiquidateMinute: Int
-    var marketCloseHour: Int
-    var marketCloseMinute: Int
-    // [블럭 2/3]
+    // [SystemRuntimeSettings.swift - 블럭 2/3]
+    /// 구버전 JSON 백업 파일과 호환되는 CodingKeys 정의 열거형
+    private enum CodingKeys: String, CodingKey {
+        case exchangeOption
+        case enableNXTPreMarket
+        case autoLiquidateNXTPreMarket
+        case enableNXTAfterMarket
+        case autoLiquidateNXTAfterMarket
+        case productionRestBaseURL
+        case mockRestBaseURL
+        case productionWebSocketURL
+        case mockWebSocketURL
+        case tokenEndpoint
+        case orderEndpoint
+        case accountEndpoint
+        case chartEndpoint
+        case stockInfoEndpoint
+        case enableApiCallLogging
+        case kasiHolidayEndpointURL
+        case kasiHolidayApiKey
+        case kasiHolidayTargetYear
+        case roundTripCostPercent
+        case nxtMakerRoundTripCostPercent
+        case nxtTakerRoundTripCostPercent
+        case buySafetyMarginPercent
+        case enableAutoLiquidateBeforeClose
+        case autoLiquidateHour
+        case autoLiquidateMinute
+    }
+    
+    /// 시스템 런타임 환경설정을 초기화하는 생성자
     init(
         exchangeOption: TradingExchangeOption,
         enableNXTPreMarket: Bool = true,
@@ -79,12 +107,9 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         nxtMakerRoundTripCostPercent: Double = 0.198,
         nxtTakerRoundTripCostPercent: Double = 0.199,
         buySafetyMarginPercent: Double,
-        marketOpenHour: Int,
-        marketOpenMinute: Int,
-        autoLiquidateHour: Int,
-        autoLiquidateMinute: Int,
-        marketCloseHour: Int,
-        marketCloseMinute: Int
+        enableAutoLiquidateBeforeClose: Bool = true,
+        autoLiquidateHour: Int = 15,
+        autoLiquidateMinute: Int = 20
     ) {
         self.exchangeOption = exchangeOption
         self.enableNXTPreMarket = enableNXTPreMarket
@@ -108,26 +133,25 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         self.nxtMakerRoundTripCostPercent = nxtMakerRoundTripCostPercent
         self.nxtTakerRoundTripCostPercent = nxtTakerRoundTripCostPercent
         self.buySafetyMarginPercent = buySafetyMarginPercent
-        self.marketOpenHour = marketOpenHour
-        self.marketOpenMinute = marketOpenMinute
+        self.enableAutoLiquidateBeforeClose = enableAutoLiquidateBeforeClose
         self.autoLiquidateHour = autoLiquidateHour
         self.autoLiquidateMinute = autoLiquidateMinute
-        self.marketCloseHour = marketCloseHour
-        self.marketCloseMinute = marketCloseMinute
     }
     
+    /// 현재 서울 시간(KST) 기준 연도를 반환하는 정적 헬퍼 메서드
     static func currentKSTYear() -> Int {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(identifier: "Asia/Seoul")!
         return cal.component(.year, from: Date())
     }
     
+    /// 한국천문연구원(KASI) 특일 정보 OpenAPI 기본 엔드포인트 URL 상수
     static let defaultKasiEndpointURL: String = {
         let host = "apis" + ".data.go.kr"
         return "https://" + host + "/B090041/openapi/service/SpcdeInfoService/getRestDeInfo"
     }()
     
-    /// 구버전 JSON 백업 파일에서 신규 필드가 누락된 경우에도 안전하게 디코딩하는 생성자
+    /// 구버전 JSON 백업 파일에서 신규 필드가 누락되거나 구버전 개장·마감 필드가 포함된 경우에도 안전하게 디코딩하는 생성자
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         exchangeOption = try container.decode(TradingExchangeOption.self, forKey: .exchangeOption)
@@ -152,14 +176,12 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         nxtMakerRoundTripCostPercent = try container.decodeIfPresent(Double.self, forKey: .nxtMakerRoundTripCostPercent) ?? 0.198
         nxtTakerRoundTripCostPercent = try container.decodeIfPresent(Double.self, forKey: .nxtTakerRoundTripCostPercent) ?? 0.199
         buySafetyMarginPercent = try container.decode(Double.self, forKey: .buySafetyMarginPercent)
-        marketOpenHour = try container.decode(Int.self, forKey: .marketOpenHour)
-        marketOpenMinute = try container.decode(Int.self, forKey: .marketOpenMinute)
-        autoLiquidateHour = try container.decode(Int.self, forKey: .autoLiquidateHour)
-        autoLiquidateMinute = try container.decode(Int.self, forKey: .autoLiquidateMinute)
-        marketCloseHour = try container.decode(Int.self, forKey: .marketCloseHour)
-        marketCloseMinute = try container.decode(Int.self, forKey: .marketCloseMinute)
+        enableAutoLiquidateBeforeClose = try container.decodeIfPresent(Bool.self, forKey: .enableAutoLiquidateBeforeClose) ?? true
+        autoLiquidateHour = try container.decodeIfPresent(Int.self, forKey: .autoLiquidateHour) ?? 15
+        autoLiquidateMinute = try container.decodeIfPresent(Int.self, forKey: .autoLiquidateMinute) ?? 20
     }
-    // [블럭 3/3]
+    // [SystemRuntimeSettings.swift - 블럭 3/3]
+    /// 초기 기본 시스템 런타임 환경설정 상수
     static let `default`: SystemRuntimeSettings = {
         let prodHost = "api" + ".kiwoom.com"
         let mockHost = "mockapi" + ".kiwoom.com"
@@ -186,12 +208,9 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
             nxtMakerRoundTripCostPercent: 0.198,
             nxtTakerRoundTripCostPercent: 0.199,
             buySafetyMarginPercent: 0.05,
-            marketOpenHour: 9,
-            marketOpenMinute: 0,
+            enableAutoLiquidateBeforeClose: true,
             autoLiquidateHour: 15,
-            autoLiquidateMinute: 15,
-            marketCloseHour: 15,
-            marketCloseMinute: 30
+            autoLiquidateMinute: 20
         )
     }()
 }
@@ -203,6 +222,7 @@ private nonisolated(unsafe) var cachedSystemSettings: SystemRuntimeSettings?
 nonisolated enum SystemSettingsStore {
     private static let keychain = KeychainCredentialStore()
     
+    /// 스레드 안전 메모리 캐시 및 SwiftData 영구 저장소에서 최신 설정을 반환하는 계산 프로퍼티
     static var current: SystemRuntimeSettings {
         systemSettingsLock.lock()
         if let cached = cachedSystemSettings {
@@ -242,6 +262,7 @@ nonisolated enum SystemSettingsStore {
         return finalSettings
     }
     
+    /// 변경된 시스템 설정을 메모리 캐시·SwiftData·Keychain에 영구 저장하는 메서드
     static func save(_ settings: SystemRuntimeSettings) {
         keychain.saveKasiHolidayApiKey(settings.kasiHolidayApiKey)
         var sanitized = settings
@@ -270,6 +291,7 @@ nonisolated enum SystemSettingsStore {
         }
     }
     
+    /// 모든 시스템 환경설정을 초기 기본값으로 초기화하는 메서드
     static func resetToDefault() {
         keychain.saveKasiHolidayApiKey("")
         
@@ -288,6 +310,7 @@ nonisolated enum SystemSettingsStore {
         }
     }
     
+    /// SwiftData 영구 저장소에서 시스템 환경설정 바이트를 디코딩하는 내부 헬퍼 메서드
     @MainActor
     private static func loadFromSwiftData() -> SystemRuntimeSettings {
         if let swiftDataBytes = AppPersistentSwiftDataStore.loadSystemSettingsData(),
