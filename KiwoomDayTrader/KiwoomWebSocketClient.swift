@@ -1,7 +1,7 @@
-// [블럭 1/5]
+// [KiwoomWebSocketClient.swift - 블럭 1/4]
 // ============================================================================
 // 파일명: KiwoomWebSocketClient.swift
-// 설명: 키움 실시간 WebSocket(0B·0D·00·04·0J) 무손실 버퍼 수신, 0D 호가 즉시 방출, 0J 업종지수 정규화 및 증분 구독(REG/REMOVE) 클라이언트 모듈
+// 설명: 키움 실시간 WebSocket(0B·0D·0g·00·04·0J) 무중단 수신, LOGIN 승인 확인 후 초기 REG(refresh:0) 및 동일 grp_no:"1" 증분 추가(refresh:1)·해지(REMOVE) 모듈
 // 변경이력:
 // 1. 2026-12-26 01:36, 키움 실시간 WebSocket(0B 체결 · 0D 10단계 호가잔량) 스트림 수신 및 10호가 파싱 구현
 // 2. 2026-12-27 09:58, 실시간 주문체결(00) 및 잔고(04) 통보 구독·파싱 및 executionNoticeStream() 추가
@@ -11,13 +11,17 @@
 // 6. 2026-12-28 08:42, 0D 호가잔량 수신 즉시 10호가 스냅샷 방출(volume: 0) 및 unbounded 스트림 버퍼 적용으로 체결(0B) 스킵·지연 방지
 // 7. 2026-12-28 15:02, 실시간 업종지수(0J) 업종코드(001/101/201) 3자리 정규화 및 전일대비기호(25) 음수 부호 보정 추가
 // 8. 2026-12-28 15:25, KRX 실시간 업종지수(0J) 수신 누락 방지를 위해 3자리(001/101/201) 및 4자리(0001/0101/0201) 업종코드를 함께 구독 등록
-// 9. 2026-12-28 15:54, 실시간 수신 중 바스켓 종목 추가·삭제 시 기존 스트림이 중단되지 않도록 초기 등록(refresh:0)과 신규 추가분 증분 등록(refresh:1)·해지(REMOVE) 분리
+// 9. 2026-12-29 08:50, 키움 서버 code:100013 방지를 위해 서버로부터 LOGIN 승인(return_code:0) 수신을 확인한 직후에 REG 구독 전문을 전송하도록 순서 엄격 보장
+// 10. 2026-12-29 09:05, 키움 실시간 주식종목정보(0g) 구독·파싱 및 symbolReferenceInfoStream()(기준가 307 · 상하한가 · 증거금율 · 종목정보) 연동 추가
+// 11. 2026-12-29 09:16, 초기 구독(grp_no:"1", refresh:"0") 후 바스켓 종목 추가 시 동일 grp_no:"1"에 refresh:"1"로 신규 종목만 증분 추가하여 기존 스트림 100% 보존
 // ============================================================================
 
 import Foundation
 
-/// 키움 REST WebSocket 실시간 시세·10호가·주문체결통보·업종지수 무중단 수신 클라이언트 액터
+/// 키움 REST WebSocket 실시간 시세·10호가·주식종목정보(0g)·주문체결통보·업종지수 무중단 수신 클라이언트 액터
 actor KiwoomWebSocketClient: MarketStreamProtocol {
+    typealias WebSocketLogCallback = @Sendable (_ symbol: String?, _ message: String, _ isError: Bool) -> Void
+    
     private let isMockTrading: Bool
     private let authManager: AuthManagingProtocol
     private var webSocketTask: URLSessionWebSocketTask?
@@ -25,28 +29,42 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
     private var continuation: AsyncStream<MarketTickSnapshot>.Continuation?
     private var noticeContinuation: AsyncStream<OrderExecutionNotice>.Continuation?
     private var sectorContinuation: AsyncStream<SectorIndexTick>.Continuation?
+    private var referenceInfoContinuation: AsyncStream<SymbolReferenceInfoTick>.Continuation?
+    private var logCallback: WebSocketLogCallback?
     
     private var shouldMaintainConnection: Bool = false
     private var isSocketOpen: Bool = false
-    private var subscribedSymbols: [String] = []
-    private var activeRegisteredItems: Set<String> = []
+    private var isLoginAuthenticated: Bool = false
+    private var subscribedSymbols: [String] = .init()
+    private var activeRegisteredItems: Set<String> = .init()
     private var lastMessageTimestamp: Date = Date()
     
     private let seoulTimeZone = TimeZone(identifier: "Asia/Seoul")!
     private let maxSessionSymbolLimit: Int = 195
     
-    private var lastPriceMap: [String: Int] = [:]
-    private var lastTradeBuySideMap: [String: Bool] = [:]
-    private var bestAskMap: [String: Int] = [:]
-    private var bestBidMap: [String: Int] = [:]
-    private var totalAskVolMap: [String: Int] = [:]
-    private var totalBidVolMap: [String: Int] = [:]
-    private var askLevelsMap: [String: [OrderBookLevel]] = [:]
-    private var bidLevelsMap: [String: [OrderBookLevel]] = [:]
+    private var lastPriceMap: [String: Int] = .init()
+    private var lastTradeBuySideMap: [String: Bool] = .init()
+    private var bestAskMap: [String: Int] = .init()
+    private var bestBidMap: [String: Int] = .init()
+    private var totalAskVolMap: [String: Int] = .init()
+    private var totalBidVolMap: [String: Int] = .init()
+    private var askLevelsMap: [String: [OrderBookLevel]] = .init()
+    private var bidLevelsMap: [String: [OrderBookLevel]] = .init()
     
+    /// 모의/실전 여부와 인증 관리자를 주입받아 WebSocket 클라이언트를 초기화하는 생성자
     init(isMockTrading: Bool, authManager: AuthManagingProtocol) {
         self.isMockTrading = isMockTrading
         self.authManager = authManager
+    }
+    
+    /// WebSocket 연결·로그인·구독·해지·재연결 이벤트를 실시간 시스템 로그로 전달하기 위한 콜백 등록 메서드
+    func setWebSocketLogCallback(_ callback: WebSocketLogCallback?) {
+        self.logCallback = callback
+    }
+    
+    /// 등록된 시스템 로그 콜백으로 WebSocket 수명주기 메시지를 전송하는 헬퍼 메서드
+    private func emitSocketLog(_ message: String, symbol: String? = nil, isError: Bool = false) {
+        logCallback?(symbol, message, isError)
     }
     
     /// 실시간 주문체결(00) 및 잔고(04) 통보 스트림을 반환하는 메서드
@@ -65,6 +83,14 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         return stream
     }
     
+    /// 실시간 주식종목정보(0g: 기준가 307 · 상하한가 · 증거금율 · 종목정보) 스트림을 반환하는 메서드
+    func symbolReferenceInfoStream() async -> AsyncStream<SymbolReferenceInfoTick> {
+        referenceInfoContinuation?.finish()
+        let (stream, cont) = AsyncStream<SymbolReferenceInfoTick>.makeStream(bufferingPolicy: .unbounded)
+        self.referenceInfoContinuation = cont
+        return stream
+    }
+    
     /// WebSocket 자동 재연결·재구독 감독 루프를 시작하고 무손실 실시간 틱 스트림을 반환하는 메서드
     func connectAndStream() async -> AsyncStream<MarketTickSnapshot> {
         await disconnect()
@@ -80,7 +106,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         return stream
     }
     
-    /// 관심종목 변경 시 기존 실시간 스트림을 끊지 않고 신규 추가 종목만 증분 등록(refresh:1)하고 제외 종목은 해지(REMOVE)하는 메서드
+    /// 관심종목 변경 시 최초 등록(grp_no:"1", refresh:"0") 이후에는 동일 grp_no:"1"에 refresh:"1"로 추가분만 등록하고 제거분만 REMOVE 하는 메서드
     func subscribe(symbols: [String]) async throws {
         let uniqueTrimmed = Array(
             NSOrderedSet(
@@ -93,18 +119,20 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         let cappedSymbols = Array(uniqueTrimmed.prefix(maxSessionSymbolLimit))
         self.subscribedSymbols = cappedSymbols
         
-        guard let task = webSocketTask, isSocketOpen else { return }
+        guard let task = webSocketTask, isSocketOpen, isLoginAuthenticated else { return }
         if activeRegisteredItems.isEmpty {
-            try await sendInitialSubscriptionPackets(symbols: cappedSymbols, on: task)
+            try await sendInitialGroupSubscription(symbols: cappedSymbols, on: task)
         } else {
-            try await sendIncrementalSubscriptionDelta(symbols: cappedSymbols, on: task)
+            try await sendIncrementalGroupDelta(symbols: cappedSymbols, on: task)
         }
     }
     
     /// 사용자가 연결 종료를 요청할 때 자동 재연결 감독 루프와 소켓을 안전하게 종료하는 메서드
     func disconnect() async {
+        let wasOpen = isSocketOpen || shouldMaintainConnection
         shouldMaintainConnection = false
         isSocketOpen = false
+        isLoginAuthenticated = false
         activeRegisteredItems.removeAll()
         supervisorTask?.cancel()
         supervisorTask = nil
@@ -116,16 +144,20 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         noticeContinuation = nil
         sectorContinuation?.finish()
         sectorContinuation = nil
+        referenceInfoContinuation?.finish()
+        referenceInfoContinuation = nil
+        if wasOpen {
+            emitSocketLog("🔌 [WS 연결 종료] 실시간 WebSocket 세션 정상 종료됨")
+        }
     }
-    
-    
-    // [블럭 2/5]
-    /// 정기 단절 시간(07:50~07:55) 스마트 대기, 지수 백오프 재접속, LOGIN 확인 및 초기 REG 자동 재구독을 담당하는 감독 루프
+    // [KiwoomWebSocketClient.swift - 블럭 2/4]
+    /// 정기 단절 시간(07:50~07:55) 스마트 대기, 지수 백오프 재접속 및 LOGIN 인증 요청을 담당하는 감독 루프
     private func runConnectionSupervisorLoop() async {
         var backoffSeconds: Double = 1.0
         
         while shouldMaintainConnection && !Task.isCancelled {
             if let maintenanceWait = remainingMaintenanceWindowSeconds(at: Date()), maintenanceWait > 0 {
+                emitSocketLog("⏳ [WS 정기점검 대기] 키움 정기 접속단절 시간(07:50~07:55) - " + String(Int(maintenanceWait)) + "초 후 자동 재연결")
                 try? await Task.sleep(nanoseconds: UInt64(maintenanceWait * 1_000_000_000))
                 backoffSeconds = 1.0
                 continue
@@ -133,32 +165,38 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             
             guard let token = try? await authManager.getValidToken(),
                   let url = URL(string: KiwoomConfig.webSocketURL(isMockTrading: isMockTrading)) else {
+                emitSocketLog("⚠️ [WS 토큰/URL 오류] 유효한 토큰을 확보하지 못해 " + String(Int(backoffSeconds)) + "초 후 재시도", isError: true)
                 try? await Task.sleep(nanoseconds: UInt64(backoffSeconds * 1_000_000_000))
                 backoffSeconds = min(backoffSeconds * 2.0, 30.0)
                 continue
             }
             
+            let modeLabel = isMockTrading ? "모의투자" : "실전투자"
+            emitSocketLog("🌐 [WS 연결 시도] " + url.absoluteString + " (" + modeLabel + ")")
+            
             var request = URLRequest(url: url)
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
+            request.setValue("Bearer " + token, forHTTPHeaderField: "authorization")
             
             let task = URLSession.shared.webSocketTask(with: request)
             self.webSocketTask = task
             task.resume()
             self.isSocketOpen = true
+            self.isLoginAuthenticated = false
             self.activeRegisteredItems.removeAll()
             self.lastMessageTimestamp = Date()
             
             do {
                 try await sendJSON(["trnm": "LOGIN", "token": token], on: task)
-                try await sendInitialSubscriptionPackets(symbols: subscribedSymbols, on: task)
+                emitSocketLog("🔑 [WS LOGIN 패킷 전송] 서버 인증 승인 대기중...")
                 
                 backoffSeconds = 1.0
                 await runReceiveAndWatchdogLoop(task: task)
             } catch {
-                // 연결·로그인·구독 실패 시 아래 재접속 백오프로 이동
+                emitSocketLog("❌ [WS 송신 오류] " + error.localizedDescription, isError: true)
             }
             
             isSocketOpen = false
+            isLoginAuthenticated = false
             activeRegisteredItems.removeAll()
             task.cancel(with: .goingAway, reason: nil)
             if self.webSocketTask === task {
@@ -171,6 +209,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 try? await Task.sleep(nanoseconds: UInt64(maintenanceWait * 1_000_000_000))
                 backoffSeconds = 1.0
             } else {
+                emitSocketLog("🔄 [WS 재연결 대기] 연결 단절 감지 - " + String(Int(backoffSeconds)) + "초 후 자동 재접속 및 재구독")
                 try? await Task.sleep(nanoseconds: UInt64(backoffSeconds * 1_000_000_000))
                 backoffSeconds = min(backoffSeconds * 2.0, 30.0)
             }
@@ -184,6 +223,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard let self = self else { break }
                 if await self.shouldForceReconnectDueToSilence() {
+                    await self.emitSocketLog("⚠️ [WS 침묵 감지] 장중 35초 이상 패킷 무수신 - 소켓 강제 재연결 실행", isError: true)
                     task.cancel(with: .goingAway, reason: nil)
                     break
                 }
@@ -206,20 +246,21 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                     break
                 }
             } catch {
+                if shouldMaintainConnection {
+                    emitSocketLog("⚠️ [WS 수신 중단] " + error.localizedDescription, isError: true)
+                }
                 break
             }
         }
     }
     
-    /// 장 운영 시간대(프리마켓·정규장·애프터마켓)에 35초 이상 PING 포함 무메시지 침묵 시 죽은 연결로 판정하는 헬퍼
+    /// 장 운영 시간대(프리마켓·정규장·애프터마켓)에 35초 이상 PING 포함 무메시지 침묵 시 죽은 연결로 판정하는 헬퍼 메서드
     private func shouldForceReconnectDueToSilence() -> Bool {
         guard isSocketOpen, isActiveTradingWindow(at: Date()) else { return false }
         return Date().timeIntervalSince(lastMessageTimestamp) >= 35.0
     }
-    
-    
-    // [블럭 3/5]
-    /// 키움 정기 접속 단절 시간(월~토 07:50~07:55, 일요일 05:00~05:15 KST)인 경우 남은 대기 초를 반환하는 헬퍼
+    // [KiwoomWebSocketClient.swift - 블럭 3/4]
+    /// 키움 정기 접속 단절 시간(월~토 07:50~07:55, 일요일 05:00~05:15 KST)인 경우 남은 대기 초를 반환하는 헬퍼 메서드
     private func remainingMaintenanceWindowSeconds(at date: Date) -> TimeInterval? {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = seoulTimeZone
@@ -246,7 +287,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         return nil
     }
     
-    /// 현재 시각이 실시간 시세 패킷이 활발히 들어오는 거래 시간대(08:00~20:00 KST, 평일)인지 판별하는 헬퍼
+    /// 현재 시각이 실시간 시세 패킷이 활발히 들어오는 거래 시간대(08:00~20:00 KST, 평일)인지 판별하는 헬퍼 메서드
     private func isActiveTradingWindow(at date: Date) -> Bool {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = seoulTimeZone
@@ -257,10 +298,10 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         return minutes >= (8 * 60) && minutes <= (20 * 60)
     }
     
-    /// 거래소 옵션(KRX / NXT / SOR)에 맞춰 종목코드를 _NX / _AL / 원코드로 포맷팅하는 헬퍼
+    /// 거래소 옵션(KRX / NXT / SOR)에 맞춰 종목코드를 _NX / _AL / 원코드로 포맷팅하는 헬퍼 메서드
     private func formatSymbolsForSubscription(_ symbols: [String]) async -> [String] {
         let exchangeOption = SystemSettingsStore.current.exchangeOption
-        var formattedSymbols: [String] = []
+        var formattedSymbols: [String] = .init()
         
         for symbol in symbols {
             let clean = symbol
@@ -274,17 +315,17 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 formattedSymbols.append(clean)
             case .nxt:
                 let nxtSupported = await LocalStockMasterDatabase.shared.isNXTEnabled(for: clean)
-                formattedSymbols.append(nxtSupported ? "\(clean)_NX" : clean)
+                formattedSymbols.append(nxtSupported ? clean + "_NX" : clean)
             case .sor:
                 let nxtSupported = await LocalStockMasterDatabase.shared.isNXTEnabled(for: clean)
-                formattedSymbols.append(nxtSupported ? "\(clean)_AL" : clean)
+                formattedSymbols.append(nxtSupported ? clean + "_AL" : clean)
             }
         }
         return formattedSymbols
     }
     
-    /// 로그인 직후 최초 1회 전체 항목(0B·0D + 0J + 00·04)을 refresh:"0"으로 일괄 등록하는 메서드
-    private func sendInitialSubscriptionPackets(symbols: [String], on task: URLSessionWebSocketTask) async throws {
+    /// LOGIN 승인 완료 직후 최초 1회 전체 항목(0B·0D·0g + 0J + 00·04)을 grp_no:"1", refresh:"0"으로 일괄 등록하는 메서드
+    private func sendInitialGroupSubscription(symbols: [String], on task: URLSessionWebSocketTask) async throws {
         let formattedSymbols = await formatSymbolsForSubscription(symbols)
         var dataList: [[String: Any]] = [
             [
@@ -299,7 +340,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         if !formattedSymbols.isEmpty {
             dataList.insert([
                 "item": formattedSymbols,
-                "type": ["0B", "0D"]
+                "type": ["0B", "0D", "0g"]
             ], at: 0)
         }
         
@@ -311,10 +352,13 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         ]
         try await sendJSON(subscribePayload, on: task)
         self.activeRegisteredItems = Set(formattedSymbols)
+        
+        let symbolListText = formattedSymbols.isEmpty ? "없음" : formattedSymbols.joined(separator: ", ")
+        emitSocketLog("📡 [WS 초기 구독(REG grp:1, refresh:0)] 종목 " + String(formattedSymbols.count) + "개 (" + symbolListText + ") [0B·0D·0g] + 업종(0J)·체결통보(00/04)")
     }
     
-    /// 실시간 수신 중 바스켓 변경 시 기존 종목 스트림은 유지한 채 신규 추가 종목만 refresh:"1"로 등록하고 제거 종목만 REMOVE 하는 메서드
-    private func sendIncrementalSubscriptionDelta(symbols: [String], on task: URLSessionWebSocketTask) async throws {
+    /// 실시간 수신 중 바스켓 변경 시 동일 grp_no:"1" 그룹을 유지한 채 추가 종목만 refresh:"1"로 등록하고 제외 종목만 REMOVE 하는 메서드
+    private func sendIncrementalGroupDelta(symbols: [String], on task: URLSessionWebSocketTask) async throws {
         let nextFormatted = await formatSymbolsForSubscription(symbols)
         let nextSet = Set(nextFormatted)
         let addedItems = nextFormatted.filter { !activeRegisteredItems.contains($0) }
@@ -327,7 +371,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 "data": [
                     [
                         "item": removedItems,
-                        "type": ["0B", "0D"]
+                        "type": ["0B", "0D", "0g"]
                     ]
                 ]
             ]
@@ -335,6 +379,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             for item in removedItems {
                 activeRegisteredItems.remove(item)
             }
+            emitSocketLog("➖ [WS 증분 해지(REMOVE grp:1)] " + removedItems.joined(separator: ", "))
         }
         
         if !addedItems.isEmpty {
@@ -345,7 +390,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 "data": [
                     [
                         "item": addedItems,
-                        "type": ["0B", "0D"]
+                        "type": ["0B", "0D", "0g"]
                     ]
                 ]
             ]
@@ -353,17 +398,18 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             for item in addedItems {
                 activeRegisteredItems.insert(item)
             }
+            emitSocketLog("➕ [WS 동일그룹 증분 추가(REG grp:1, refresh:1)] " + addedItems.joined(separator: ", "))
         }
     }
     
+    /// Dictionary JSON 객체를 직렬화하여 WebSocket 문자열 프레임으로 전송하는 헬퍼 메서드
     private func sendJSON(_ object: [String: Any], on task: URLSessionWebSocketTask) async throws {
         let data = try JSONSerialization.data(withJSONObject: object)
         guard let text = String(data: data, encoding: .utf8) else { return }
         try await task.send(.string(text))
     }
     
-    
-    // [블럭 4/5]
+    /// 서버로부터 수신한 WebSocket 텍스트 메시지를 전문 유형(PING, LOGIN, REG, REMOVE, REAL)별로 분기 처리하는 메서드
     private func handleIncomingText(_ text: String, task: URLSessionWebSocketTask) async {
         guard let data = text.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -377,10 +423,32 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         }
         
         if trnm == "LOGIN" {
-            let returnCode = "\(json["return_code"] ?? "0")"
+            let returnCode = String(describing: json["return_code"] ?? "0")
+            let returnMsg = (json["return_msg"] as? String) ?? ""
             if returnCode != "0" {
+                emitSocketLog("❌ [WS LOGIN 실패] code:" + returnCode + ", msg:" + returnMsg, isError: true)
                 isSocketOpen = false
+                isLoginAuthenticated = false
                 task.cancel(with: .goingAway, reason: nil)
+            } else {
+                isLoginAuthenticated = true
+                emitSocketLog("✅ [WS LOGIN 성공] 서버 실시간 인증 승인 완료 -> 초기 구독(REG) 전송 시작")
+                do {
+                    try await sendInitialGroupSubscription(symbols: subscribedSymbols, on: task)
+                } catch {
+                    emitSocketLog("❌ [WS 초기 구독 전송 실패] " + error.localizedDescription, isError: true)
+                }
+            }
+            return
+        }
+        
+        if trnm == "REG" || trnm == "REMOVE" {
+            let returnCode = String(describing: json["return_code"] ?? "0")
+            let returnMsg = (json["return_msg"] as? String) ?? ""
+            if returnCode != "0" {
+                emitSocketLog("⚠️ [WS " + trnm + " 응답 오류] code:" + returnCode + ", msg:" + returnMsg, isError: true)
+            } else {
+                emitSocketLog("✔️ [WS " + trnm + " 응답 정상] " + (returnMsg.isEmpty ? "등록 반영 완료" : returnMsg))
             }
             return
         }
@@ -407,6 +475,10 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 if let tick = parseTradeTickValues(symbol: cleanSymbol, values: values) {
                     continuation?.yield(tick)
                 }
+            } else if type == "0g", !cleanSymbol.isEmpty {
+                if let refTick = parseSymbolReferenceInfo(symbol: cleanSymbol, values: values) {
+                    referenceInfoContinuation?.yield(refTick)
+                }
             } else if type == "0J", !cleanSymbol.isEmpty {
                 if let sectorTick = parseSectorIndexTick(sectorCode: cleanSymbol, values: values) {
                     sectorContinuation?.yield(sectorTick)
@@ -417,6 +489,29 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 }
             }
         }
+    }
+    // [KiwoomWebSocketClient.swift - 블럭 4/4]
+    /// 키움 실시간 주식종목정보(0g) 패킷에서 기준가(307)·상한가(305)·하한가(306)·증거금율(382)·종목정보(370)를 파싱하는 메서드
+    private func parseSymbolReferenceInfo(symbol: String, values: [String: Any]) -> SymbolReferenceInfoTick? {
+        let basePrice = abs(parseInt(values["307"]))
+        let upperPrice = abs(parseInt(values["305"]))
+        let lowerPrice = abs(parseInt(values["306"]))
+        let marginRate = (values["382"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let statusNote = (values["370"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        
+        guard basePrice > 0 || !marginRate.isEmpty || !statusNote.isEmpty else {
+            return nil
+        }
+        
+        return SymbolReferenceInfoTick(
+            symbol: symbol,
+            basePrice: basePrice,
+            upperLimitPrice: upperPrice,
+            lowerLimitPrice: lowerPrice,
+            marginRateText: marginRate,
+            stockStatusNote: statusNote,
+            timestamp: Date()
+        )
     }
     
     /// 키움 실시간 업종지수(0J) 패킷에서 업종코드(001/101/201) 정규화 및 현재지수(10)·전일대비(11)·등락률(12)·부호(25)를 파싱하는 메서드
@@ -457,7 +552,6 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         )
     }
     
-    // [블럭 5/5]
     /// 키움 실시간 주문체결(00) 및 잔고(04) 통보 패킷을 파싱하는 메서드
     private func parseExecutionOrBalanceNotice(
         type: String,
@@ -500,18 +594,18 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
     
     /// 실시간 호가잔량(0D) 패킷을 파싱하고 체결(0B) 대기 없이 즉시 10호가 스냅샷을 방출(volume: 0)하는 메서드
     private func parseOrderBookValues(symbol: String, values: [String: Any]) -> MarketTickSnapshot? {
-        var asksFrom1To10: [OrderBookLevel] = []
-        var bidsFrom1To10: [OrderBookLevel] = []
+        var asksFrom1To10: [OrderBookLevel] = .init()
+        var bidsFrom1To10: [OrderBookLevel] = .init()
         
         for idx in 0..<10 {
-            let askPrice = abs(parseInt(values["\(41 + idx)"]))
-            let askVol = abs(parseInt(values["\(61 + idx)"]))
+            let askPrice = abs(parseInt(values[String(41 + idx)]))
+            let askVol = abs(parseInt(values[String(61 + idx)]))
             if askPrice > 0 {
                 asksFrom1To10.append(OrderBookLevel(price: askPrice, volume: askVol))
             }
             
-            let bidPrice = abs(parseInt(values["\(51 + idx)"]))
-            let bidVol = abs(parseInt(values["\(71 + idx)"]))
+            let bidPrice = abs(parseInt(values[String(51 + idx)]))
+            let bidVol = abs(parseInt(values[String(71 + idx)]))
             if bidPrice > 0 {
                 bidsFrom1To10.append(OrderBookLevel(price: bidPrice, volume: bidVol))
             }
@@ -543,12 +637,12 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             bestBidPrice: bestBidMap[symbol] ?? refPrice,
             totalAskVolume: totalAskVolMap[symbol] ?? 1000,
             totalBidVolume: totalBidVolMap[symbol] ?? 1000,
-            askLevels: askLevelsMap[symbol] ?? [],
-            bidLevels: bidLevelsMap[symbol] ?? []
+            askLevels: askLevelsMap[symbol] ?? .init(),
+            bidLevels: bidLevelsMap[symbol] ?? .init()
         )
     }
     
-    /// 실시간 체결(0B) 패킷과 누적된 10단계 호가 데이터를 결합해 MarketTickSnapshot을 생성하는 메서드
+    /// 실시간 체결(0B) 패킷에서 체결량(15)의 +/- 부호로 매수·매도 체결을 정확히 판별해 MarketTickSnapshot을 생성하는 메서드
     private func parseTradeTickValues(symbol: String, values: [String: Any]) -> MarketTickSnapshot? {
         let rawPrice = parseInt(values["10"])
         let currentPrice = abs(rawPrice)
@@ -556,7 +650,13 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         
         let rawVol = parseInt(values["15"])
         let volume = max(1, abs(rawVol))
-        let isBuyExecution = rawVol > 0 || rawPrice > 0
+        // 키움 0B 체결 패킷의 필드 15(체결량)는 매수 체결 시 양수(+), 매도 체결 시 음수(-)로 전달됨
+        let isBuyExecution: Bool
+        if rawVol != 0 {
+            isBuyExecution = (rawVol > 0)
+        } else {
+            isBuyExecution = (rawPrice > 0)
+        }
         
         lastPriceMap[symbol] = currentPrice
         lastTradeBuySideMap[symbol] = isBuyExecution
@@ -564,8 +664,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         let bid = bestBidMap[symbol] ?? currentPrice
         let totalAsk = totalAskVolMap[symbol] ?? 1000
         let totalBid = totalBidVolMap[symbol] ?? 1000
-        let asks = askLevelsMap[symbol] ?? []
-        let bids = bidLevelsMap[symbol] ?? []
+        let asks = askLevelsMap[symbol] ?? .init()
+        let bids = bidLevelsMap[symbol] ?? .init()
         
         return MarketTickSnapshot(
             symbol: symbol,
@@ -582,6 +682,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         )
     }
     
+    /// 다양한 원시 타입(Int, Double, 콤마 포함 String)을 안전하게 정수로 파싱하는 헬퍼 메서드
     private func parseInt(_ raw: Any?) -> Int {
         if let intVal = raw as? Int { return intVal }
         if let doubleVal = raw as? Double { return Int(doubleVal) }
@@ -592,6 +693,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         return 0
     }
     
+    /// 다양한 원시 타입(Double, Int, 콤마 포함 String)을 안전하게 실수로 파싱하는 헬퍼 메서드
     private func parseDouble(_ raw: Any?) -> Double {
         if let doubleVal = raw as? Double { return doubleVal }
         if let intVal = raw as? Int { return Double(intVal) }
@@ -602,4 +704,3 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         return 0.0
     }
 }
-
