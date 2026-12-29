@@ -16,4 +16,3 @@ nonisolated enum SystemTradingStatus: String, Sendable {
     case closedHoliday = "휴장일 (공휴일)"
     case emergencyStopped = "긴급 정지(Kill Switch)"
 }
-

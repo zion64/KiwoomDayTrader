@@ -1,7 +1,7 @@
-// [LiveSymbolMetricsPanelView.swift - 블럭 1/8]
+// [LiveSymbolMetricsPanelView.swift - 블럭 1/9]
 // ============================================================================
 // 파일명: LiveSymbolMetricsPanelView.swift
-// 설명: 바스켓 그룹 전환 시 종목 카드 즉시 교체, 가로 1행 연속 스크롤, 키보드 화살표 탐색, 애프터마켓 10호가 배지 및 투입한도액 기반 수동매매 패널 모듈
+// 설명: 바스켓 그룹 전환 시 종목 카드 즉시 교체, 가로 1행 연속 스크롤, 키보드 화살표 탐색, 당일 공식 시·고·저·종 호가 배지 및 매도호가 우측 기준가·시고저 요약 패널 모듈
 // 변경이력:
 // 1. 2026-12-26 15:12, 현재 보유 중인 종목의 카드 테두리를 굵은 강조 테두리(2.8pt)와 보유 수량 배지로 구별
 // 2. 2026-12-26 19:42, 10호가 클릭 가격 연동 및 지정가·시장가 수동 매수·매도 원클릭 주문 패널(SymbolManualOrderBar) 추가
@@ -11,6 +11,9 @@
 // 6. 2026-12-28 15:46, 애프터마켓 시간대(15:40~20:00 KST) 10호가창 중앙 호가 셀에 정규장 종가('종') 및 당일 저가('저') 배지 표시 추가
 // 7. 2026-12-28 23:55, 바스켓 그룹 전환 시 LazyHStack 뷰 재사용으로 이전 바스켓 카드가 남는 현상을 방지하기 위해 바스켓·종목 시그니처(.id) 바인딩 추가
 // 8. 2026-12-29 08:38, 수동 주문 기본 수량을 헤더바 종목당 투입한도액 ÷ 현재가(최소 1주)로 자동 계산 세팅 및 전체 문서 주석 보강
+// 9. 2026-12-29 17:04, 10호가 중앙 가격·등락률·배지 열이 좌우로 밀리지 않도록 고정 폭 칼럼 슬롯 수직 정렬 적용
+// 10. 2026-12-29 17:24, 키움 0B 실시간 공식 시가(16)·고가(17)·저가(18) 우선 매칭으로 '시'·'고'·'저'·'종' 호가 배지 오차 0원 달성 및 수동 주문 단가 실시간 현재가 자동 동기화
+// 11. 2026-12-29 17:49, coordinator.regularClosePriceMap 연동으로 애프터마켓 '종' 배지 영구 보존 및 매도호가 우측(매수잔량 아래) 기준가·시가·고가·저가 미니 패널 배치
 // ============================================================================
 
 import SwiftUI
@@ -33,11 +36,9 @@ final class BasketHorizontalNavController: ObservableObject {
         keyMonitorToken = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self else { return event }
             
-            // 텍스트 입력창(단가, 수량, 종목 검색 등)에 커서가 있는 경우 일반 텍스트 편집 우선
             if let firstResponder = NSApp.keyWindow?.firstResponder, firstResponder is NSTextView {
                 return event
             }
-            // 모달 시트나 알림창이 열려 있는 동안에는 메인 바스켓 스크롤 가로채기 방지
             if NSApp.keyWindow?.sheetParent != nil {
                 return event
             }
@@ -45,16 +46,16 @@ final class BasketHorizontalNavController: ObservableObject {
             guard self.totalCount > 0 else { return event }
             
             switch event.keyCode {
-            case 123: // 왼쪽 화살표 (←): 카드 1장 이전
+            case 123:
                 self.moveBy(-1)
                 return nil
-            case 124: // 오른쪽 화살표 (→): 카드 1장 다음
+            case 124:
                 self.moveBy(1)
                 return nil
-            case 126: // 위쪽 화살표 (↑): 한 화면 표시 카드 개수만큼 이전
+            case 126:
                 self.moveBy(-max(1, self.pageStep))
                 return nil
-            case 125: // 아래쪽 화살표 (↓): 한 화면 표시 카드 개수만큼 다음
+            case 125:
                 self.moveBy(max(1, self.pageStep))
                 return nil
             default:
@@ -86,7 +87,7 @@ final class BasketHorizontalNavController: ObservableObject {
         focusedIndex = clamped
     }
 }
-// [LiveSymbolMetricsPanelView.swift - 블럭 2/8]
+// [LiveSymbolMetricsPanelView.swift - 블럭 2/9]
 /// 바스켓 종목별 실시간 전략 지표, 매매심리, 10호가 호가창 및 수동매매 가로 스크롤 패널 뷰 구조체
 struct LiveSymbolMetricsPanelView: View {
     @Environment(\.appFontScale) private var fontScale
@@ -254,7 +255,7 @@ struct LiveSymbolMetricsPanelView: View {
                 .foregroundColor(.accentColor)
         }
     }
-    // [LiveSymbolMetricsPanelView.swift - 블럭 3/8]
+    // [LiveSymbolMetricsPanelView.swift - 블럭 3/9]
     /// 개별 종목의 현재가·VWAP·매매심리·이평선 각도·10호가창·수동 주문 바를 렌더링하는 카드 뷰 메서드
     private func symbolMetricCard(symbol: String, index: Int) -> some View {
         let holding = coordinator.accountSummary.holdings.first { $0.symbol == symbol && $0.quantity > 0 }
@@ -264,7 +265,7 @@ struct LiveSymbolMetricsPanelView: View {
         let isMuted = coordinator.mutedSymbols.contains(symbol)
         let isHeld = holding != nil
         let isFocusedCard = (index == navController.focusedIndex)
-        let afterMarketMarkers = resolveAfterMarketOrderBookMarkers(for: symbol, currentPrice: metrics?.currentPrice ?? 0)
+        let ohlcMarkers = resolveIntradayOHLCOrderBookMarkers(for: symbol, metrics: metrics)
         
         let borderColor: Color = isHeld
         ? .accentColor
@@ -296,9 +297,10 @@ struct LiveSymbolMetricsPanelView: View {
                     OrderBook10LevelView(
                         metrics: m,
                         basePrice: basePrice,
-                        isAfterMarket: afterMarketMarkers.isAfterMarket,
-                        regularClosePrice: afterMarketMarkers.regularClosePrice,
-                        intradayLowPrice: afterMarketMarkers.intradayLowPrice,
+                        openPrice: ohlcMarkers.openPrice,
+                        highPrice: ohlcMarkers.highPrice,
+                        lowPrice: ohlcMarkers.lowPrice,
+                        regularClosePrice: ohlcMarkers.regularClosePrice,
                         fontScale: fontScale,
                         onSelectPrice: { clickedPrice in
                             navController.selectIndex(index)
@@ -336,11 +338,11 @@ struct LiveSymbolMetricsPanelView: View {
         }
     }
     
-    /// 애프터마켓 시간대(15:40~20:00 KST) 여부와 당일 1분봉 기준 정규장 종가('종') 및 당일 저가('저')를 산출하는 헬퍼 메서드
-    private func resolveAfterMarketOrderBookMarkers(
+    /// 키움 0B 실시간 공식 시가(16)·고가(17)·저가(18) 및 coordinator.regularClosePriceMap을 사용해 당일 시·고·저·종 호가 가격을 산출하는 헬퍼 메서드
+    private func resolveIntradayOHLCOrderBookMarkers(
         for symbol: String,
-        currentPrice: Int
-    ) -> (isAfterMarket: Bool, regularClosePrice: Int?, intradayLowPrice: Int?) {
+        metrics: SymbolLiveMetrics?
+    ) -> (openPrice: Int?, highPrice: Int?, lowPrice: Int?, regularClosePrice: Int?) {
         let seoulTZ = TimeZone(identifier: "Asia/Seoul")!
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = seoulTZ
@@ -353,12 +355,6 @@ struct LiveSymbolMetricsPanelView: View {
         let closeMinutes = customSchedule.map { $0.closeHour * 60 + $0.closeMinute }
         ?? (sys.marketCloseHour * 60 + sys.marketCloseMinute)
         
-        let afterMarketStart = max(closeMinutes + 10, 15 * 60 + 40)
-        let isAfterMarket = (nowMinutes >= afterMarketStart && nowMinutes < (20 * 60))
-        guard isAfterMarket else {
-            return (false, nil, nil)
-        }
-        
         let oneMinBars = coordinator.liveCandlesMap[symbol]?[.min1] ?? .init()
         let todayBars = oneMinBars.filter { bar in
             let barDate = Date(timeIntervalSince1970: TimeInterval(bar.bucketStartEpoch))
@@ -366,26 +362,40 @@ struct LiveSymbolMetricsPanelView: View {
             return bComps.year == comps.year && bComps.month == comps.month && bComps.day == comps.day
         }
         
-        // 정규장 마감 시각(예: 15:30) 이전 마지막 1분봉의 종가를 정규장 종가로 산출
-        let regularSessionBars = todayBars.filter { bar in
-            let barDate = Date(timeIntervalSince1970: TimeInterval(bar.bucketStartEpoch))
-            let bComps = cal.dateComponents([.hour, .minute], from: barDate)
-            let barMinutes = (bComps.hour ?? 0) * 60 + (bComps.minute ?? 0)
-            return barMinutes <= closeMinutes
-        }
-        let regularClose = regularSessionBars.last?.close
+        let officialOpen = (metrics?.intradayOpenPrice ?? 0) > 0 ? metrics?.intradayOpenPrice : nil
+        let officialHigh = (metrics?.intradayHighPrice ?? 0) > 0 ? metrics?.intradayHighPrice : nil
+        let officialLow = (metrics?.intradayLowPrice ?? 0) > 0 ? metrics?.intradayLowPrice : nil
         
-        // 당일 전체 1분봉 및 현재가 기준 당일 최저가 산출
-        var minLow = Int.max
-        for bar in todayBars where bar.low > 0 && bar.low < minLow {
-            minLow = bar.low
+        var fallbackHigh = 0
+        var fallbackLow = Int.max
+        for bar in todayBars {
+            if bar.high > fallbackHigh { fallbackHigh = bar.high }
+            if bar.low > 0 && bar.low < fallbackLow { fallbackLow = bar.low }
         }
-        if currentPrice > 0 && currentPrice < minLow {
-            minLow = currentPrice
-        }
-        let intradayLow = (minLow < Int.max) ? minLow : nil
+        let openPrice = officialOpen ?? todayBars.first(where: { $0.open > 0 })?.open
+        let highPrice = officialHigh ?? (fallbackHigh > 0 ? fallbackHigh : nil)
+        let lowPrice = officialLow ?? (fallbackLow < Int.max ? fallbackLow : nil)
         
-        return (true, regularClose, intradayLow)
+        let afterMarketStart = max(closeMinutes + 10, 15 * 60 + 40)
+        let isAfterMarketOrClosed = nowMinutes >= afterMarketStart
+        let regularClosePrice: Int?
+        if isAfterMarketOrClosed {
+            if let preservedClose = coordinator.regularClosePriceMap[symbol], preservedClose > 0 {
+                regularClosePrice = preservedClose
+            } else {
+                let regularSessionBars = todayBars.filter { bar in
+                    let barDate = Date(timeIntervalSince1970: TimeInterval(bar.bucketStartEpoch))
+                    let bComps = cal.dateComponents([.hour, .minute], from: barDate)
+                    let barMinutes = (bComps.hour ?? 0) * 60 + (bComps.minute ?? 0)
+                    return barMinutes <= closeMinutes
+                }
+                regularClosePrice = regularSessionBars.last?.close
+            }
+        } else {
+            regularClosePrice = nil
+        }
+        
+        return (openPrice, highPrice, lowPrice, regularClosePrice)
     }
     
     /// 실시간 지표 수신 전에도 로컬 DB 전일종가 또는 보유종목 단가로 즉시 초기 카드 스냅샷을 구성하는 헬퍼 메서드
@@ -403,6 +413,9 @@ struct LiveSymbolMetricsPanelView: View {
             symbol: symbol,
             lastUpdated: Date(),
             currentPrice: fallbackPrice,
+            intradayOpenPrice: 0,
+            intradayHighPrice: 0,
+            intradayLowPrice: 0,
             vwapPrice: fallbackPrice,
             vwapDeviationPercent: 0.0,
             angleMA3: 0.0,
@@ -421,7 +434,7 @@ struct LiveSymbolMetricsPanelView: View {
             recentTrades: .init()
         )
     }
-    // [LiveSymbolMetricsPanelView.swift - 블럭 4/8]
+    // [LiveSymbolMetricsPanelView.swift - 블럭 4/9]
     /// 종목명, 종목코드, 보유 수량 배지 및 매수 활성/일시중지 토글 버튼을 표시하는 카드 상단 타이틀 행
     private func cardTitleRow(symbol: String, stockName: String, isMuted: Bool, heldQuantity: Int?) -> some View {
         HStack(spacing: 6) {
@@ -531,7 +544,8 @@ struct LiveSymbolMetricsPanelView: View {
             }
         }
     }
-    // [LiveSymbolMetricsPanelView.swift - 블럭 5/8]
+    
+    // [LiveSymbolMetricsPanelView.swift - 블럭 5/9]
     /// 호가잔량비, 체결강도, 가격방어율, 허수취소율 4대 핵심 수급 지표를 한 행에 표시하는 뷰
     private func cardFilterMetricsRow(metrics: SymbolLiveMetrics?) -> some View {
         HStack(spacing: 12) {
@@ -654,8 +668,9 @@ struct LiveSymbolMetricsPanelView: View {
         return formatter.string(from: NSNumber(value: amount)) ?? String(amount)
     }
 }
-// [LiveSymbolMetricsPanelView.swift - 블럭 6/8]
-/// 개별 종목 카드 하단 수동 매수·매도(지정가/시장가 전환, 호가 클릭 가격 연동, 투입한도액 기반 기본 수량 및 빠른 비율 계산) 패널 뷰
+
+// [LiveSymbolMetricsPanelView.swift - 블럭 6/9]
+/// 개별 종목 카드 하단 수동 매수·매도(지정가/시장가 전환, 호가 클릭 가격 연동, 실시간 현재가 자동 동기화 및 투입한도액 기반 기본 수량 계산) 패널 뷰
 private struct SymbolManualOrderBar: View {
     let symbol: String
     let currentPrice: Int
@@ -667,6 +682,7 @@ private struct SymbolManualOrderBar: View {
     @State private var orderType: OrderRequest.OrderType = .limit
     @State private var priceText: String = ""
     @State private var quantityText: String = "1"
+    @State private var hasUserEditedPrice: Bool = false
     @State private var hasUserEditedQuantity: Bool = false
     @State private var isSubmitting: Bool = false
     
@@ -726,15 +742,19 @@ private struct SymbolManualOrderBar: View {
                         .textFieldStyle(.roundedBorder)
                         .multilineTextAlignment(.trailing)
                         .disabled(orderType == .market)
-                        .onChange(of: priceText) { _, newValue in
+                        .onChange(of: priceText) { oldVal, newValue in
                             let formatted = CurrencyFormatter.formatNumericString(newValue)
                             if formatted != newValue {
                                 priceText = formatted
+                            }
+                            if !oldVal.isEmpty && formatted != CurrencyFormatter.formatDecimal(currentPrice) {
+                                hasUserEditedPrice = true
                             }
                         }
                     
                     Button("현재가") {
                         orderType = .limit
+                        hasUserEditedPrice = false
                         priceText = CurrencyFormatter.formatDecimal(currentPrice)
                         if !hasUserEditedQuantity {
                             let defaultQty = computeDefaultBudgetQuantity(unitPrice: currentPrice)
@@ -782,7 +802,8 @@ private struct SymbolManualOrderBar: View {
                     .controlSize(.mini)
                 }
             }
-            // [LiveSymbolMetricsPanelView.swift - 블럭 7/8]
+            
+            // [LiveSymbolMetricsPanelView.swift - 블럭 7/9]
             HStack(spacing: 5) {
                 quickPresetButton(title: "매수25%") {
                     hasUserEditedQuantity = true
@@ -839,11 +860,21 @@ private struct SymbolManualOrderBar: View {
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .windowBackgroundColor).opacity(0.6)))
         .onAppear {
-            if priceText.isEmpty && currentPrice > 0 {
+            if !hasUserEditedPrice && currentPrice > 0 {
                 priceText = CurrencyFormatter.formatDecimal(currentPrice)
             }
             if !hasUserEditedQuantity && currentPrice > 0 {
                 let defaultQty = computeDefaultBudgetQuantity(unitPrice: currentPrice)
+                quantityText = CurrencyFormatter.formatDecimal(defaultQty)
+            }
+        }
+        .onChange(of: currentPrice) { _, newPrice in
+            guard newPrice > 0 else { return }
+            if !hasUserEditedPrice {
+                priceText = CurrencyFormatter.formatDecimal(newPrice)
+            }
+            if !hasUserEditedQuantity {
+                let defaultQty = computeDefaultBudgetQuantity(unitPrice: newPrice)
                 quantityText = CurrencyFormatter.formatDecimal(defaultQty)
             }
         }
@@ -856,6 +887,7 @@ private struct SymbolManualOrderBar: View {
         .onChange(of: selectedTickPrice) { _, newTick in
             if let tick = newTick, tick > 0 {
                 orderType = .limit
+                hasUserEditedPrice = true
                 priceText = CurrencyFormatter.formatDecimal(tick)
                 if !hasUserEditedQuantity {
                     let defaultQty = computeDefaultBudgetQuantity(unitPrice: tick)
@@ -902,14 +934,15 @@ private struct SymbolManualOrderBar: View {
         }
     }
 }
-// [LiveSymbolMetricsPanelView.swift - 블럭 8/8]
-/// 실시간 10단계 호가창(좌상단 매도잔량 · 중앙 호가·등락률 및 애프터마켓 '종'/'저' 배지 · 좌하단 실시간 체결 · 우하단 매수잔량) 전용 서브뷰
+// [LiveSymbolMetricsPanelView.swift - 블럭 8/9]
+/// 실시간 10단계 호가창(좌상단 매도잔량 · 우상단 기준가/시가/고가/저가 · 중앙 고정 칼럼 호가·배지 · 좌하단 체결 · 우하단 매수잔량) 전용 서브뷰
 private struct OrderBook10LevelView: View {
     let metrics: SymbolLiveMetrics
     let basePrice: Int
-    let isAfterMarket: Bool
+    let openPrice: Int?
+    let highPrice: Int?
+    let lowPrice: Int?
     let regularClosePrice: Int?
-    let intradayLowPrice: Int?
     let fontScale: CGFloat
     var onSelectPrice: ((Int) -> Void)? = nil
     
@@ -934,12 +967,27 @@ private struct OrderBook10LevelView: View {
             .scaledFont(size: 9, weight: .bold, scale: fontScale)
             .padding(.bottom, 2)
             
-            ForEach(asks) { level in
-                askRowView(level: level, maxVol: maxVol)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        onSelectPrice?(level.price)
+            ZStack(alignment: .bottomTrailing) {
+                VStack(spacing: 2) {
+                    ForEach(asks) { level in
+                        askRowView(level: level, maxVol: maxVol)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                onSelectPrice?(level.price)
+                            }
                     }
+                }
+                
+                HStack(spacing: 4) {
+                    Spacer()
+                        .frame(maxWidth: .infinity)
+                    
+                    Color.clear
+                        .frame(width: 142 * fontScale, height: 1)
+                    
+                    topRightOHLCSummaryBox()
+                        .frame(maxWidth: .infinity)
+                }
             }
             
             Divider()
@@ -971,6 +1019,49 @@ private struct OrderBook10LevelView: View {
         .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .windowBackgroundColor).opacity(0.65)))
     }
     
+    /// 매도 10호가 우측(매수잔량 아래) 빈 영역에 기준가·시가·고가·저가를 표시하는 요약 박스 뷰
+    private func topRightOHLCSummaryBox() -> some View {
+        VStack(spacing: 2.5) {
+            ohlcSummaryRow(label: "기준가", price: basePrice > 0 ? basePrice : nil, fixedColor: .secondary)
+            ohlcSummaryRow(label: "시가", price: openPrice, fixedColor: nil)
+            ohlcSummaryRow(label: "고가", price: highPrice, fixedColor: nil)
+            ohlcSummaryRow(label: "저가", price: lowPrice, fixedColor: nil)
+        }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 3).fill(Color.secondary.opacity(0.06)))
+    }
+    
+    /// 기준가·시가·고가·저가 개별 행을 렌더링하며 클릭 시 수동 주문 단가로 전달하는 헬퍼 뷰
+    private func ohlcSummaryRow(label: String, price: Int?, fixedColor: Color?) -> some View {
+        let resolvedColor: Color = {
+            if let fixed = fixedColor { return fixed }
+            guard let p = price, p > 0 else { return .secondary }
+            return priceColor(for: p, fallback: .primary)
+        }()
+        let valueText = (price ?? 0) > 0 ? LiveSymbolMetricsPanelView.formatCurrency(price!) : "-"
+        
+        return HStack(spacing: 2) {
+            Text(label)
+                .scaledFont(size: 8.5, weight: .medium, scale: fontScale)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+            
+            Spacer(minLength: 2)
+            
+            Text(valueText)
+                .scaledFont(size: 9, weight: .bold, design: .monospaced, scale: fontScale)
+                .foregroundColor(resolvedColor)
+                .lineLimit(1)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if let p = price, p > 0 {
+                onSelectPrice?(p)
+            }
+        }
+    }
+    
     /// 실시간 0D 호가가 있으면 그대로 사용하고, 장 마감/워밍업 직후 비어 있으면 현재가 기준 KRX 표준 10호가 그리드를 생성하는 헬퍼 메서드
     private func resolveDisplayOrderBook() -> (asks: [OrderBookLevel], bids: [OrderBookLevel]) {
         if !metrics.askLevels.isEmpty || !metrics.bidLevels.isEmpty {
@@ -989,7 +1080,7 @@ private struct OrderBook10LevelView: View {
         }
         return (fallbackAsks, fallbackBids)
     }
-    
+    // [LiveSymbolMetricsPanelView.swift - 블럭 9/9]
     /// 주가 가격대별 한국거래소(KRX) 표준 호가 단위를 반환하는 헬퍼 메서드
     private func krxTickUnit(for price: Int) -> Int {
         switch price {
@@ -1027,50 +1118,61 @@ private struct OrderBook10LevelView: View {
         return String(format: "%+.2f%%", rate)
     }
     
-    /// 호가창 중앙 컬럼의 호가 가격, 등락률 및 애프터마켓 '종'/'저' 배지를 렌더링하는 셀 뷰
+    /// 호가창 중앙 컬럼의 호가 가격, 등락률 및 정확한 호가단위에 매칭된 '시'·'고'·'저'·'종' 배지를 고정 슬롯으로 정렬하는 셀 뷰
     private func centerPriceAndRateCell(price: Int, fallbackColor: Color) -> some View {
         let pColor = priceColor(for: price, fallback: fallbackColor)
         let isCurrent = price == metrics.currentPrice
-        let isRegularClose = isAfterMarket && (regularClosePrice == price)
-        let isIntradayLow = isAfterMarket && (intradayLowPrice == price)
+        let isOpen = (openPrice == price)
+        let isHigh = (highPrice == price)
+        let isLow = (lowPrice == price)
+        let isRegularClose = (regularClosePrice == price)
         
-        return HStack(spacing: 2.5) {
+        return HStack(spacing: 2) {
             Text(LiveSymbolMetricsPanelView.formatCurrency(price))
                 .scaledFont(size: 10, weight: .bold, design: .monospaced, scale: fontScale)
                 .foregroundColor(pColor)
                 .lineLimit(1)
+                .frame(width: 58 * fontScale, alignment: .trailing)
             
             Text(formattedTickChangeRate(for: price))
                 .scaledFont(size: 8.5, weight: .medium, design: .monospaced, scale: fontScale)
                 .foregroundColor(pColor.opacity(0.9))
                 .lineLimit(1)
+                .frame(width: 44 * fontScale, alignment: .trailing)
             
-            if isRegularClose {
-                Text("종")
-                    .scaledFont(size: 7.5, weight: .bold, scale: fontScale)
-                    .padding(.horizontal, 3)
-                    .padding(.vertical, 0.5)
-                    .background(RoundedRectangle(cornerRadius: 2.5).fill(Color.orange.opacity(0.24)))
-                    .foregroundColor(.orange)
-                    .lineLimit(1)
+            HStack(spacing: 1) {
+                if isOpen {
+                    ohlcBadgeView(label: "시", color: .green)
+                }
+                if isHigh {
+                    ohlcBadgeView(label: "고", color: .red)
+                }
+                if isLow {
+                    ohlcBadgeView(label: "저", color: .blue)
+                }
+                if isRegularClose {
+                    ohlcBadgeView(label: "종", color: .orange)
+                }
             }
-            
-            if isIntradayLow {
-                Text("저")
-                    .scaledFont(size: 7.5, weight: .bold, scale: fontScale)
-                    .padding(.horizontal, 3)
-                    .padding(.vertical, 0.5)
-                    .background(RoundedRectangle(cornerRadius: 2.5).fill(Color.blue.opacity(0.24)))
-                    .foregroundColor(.blue)
-                    .lineLimit(1)
-            }
+            .frame(width: 28 * fontScale, alignment: .leading)
         }
         .padding(.horizontal, 3)
-        .frame(width: 132, alignment: .center)
+        .frame(width: 142 * fontScale, alignment: .center)
         .background(
             RoundedRectangle(cornerRadius: 3)
                 .stroke(isCurrent ? Color.accentColor : Color.clear, lineWidth: 1)
         )
+    }
+    
+    /// 개별 시('시')·고('고')·저('저')·종('종') 배지 알약을 생성하는 헬퍼 뷰
+    private func ohlcBadgeView(label: String, color: Color) -> some View {
+        Text(label)
+            .scaledFont(size: 7.5, weight: .bold, scale: fontScale)
+            .padding(.horizontal, 2.5)
+            .padding(.vertical, 0.5)
+            .background(RoundedRectangle(cornerRadius: 2.5).fill(color.opacity(0.22)))
+            .foregroundColor(color)
+            .lineLimit(1)
     }
     
     /// 상단 매도 10호가 개별 행(좌측 매도잔량 막대 · 중앙 호가)을 렌더링하는 헬퍼 뷰

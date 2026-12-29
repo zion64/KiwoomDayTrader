@@ -1,19 +1,23 @@
+// [MarketTickSnapshot.swift - 블럭 1/1]
 // ============================================================================
 // 파일명: MarketTickSnapshot.swift
-// 생성일시: 2026-12-26 01:38:00
-// 설명: 실시간 체결 틱 및 매도·매수 10호가 잔량(10-Level Order Book) 스냅샷을 담는 불변 값 타입 모델 모듈
+// 설명: 실시간 체결 틱, 당일 공식 시가·고가·저가(FID 16·17·18) 및 매도·매수 10호가 잔량 스냅샷 모델 모듈
+// 변경이력:
+// 1. 2026-12-26 01:38, 실시간 체결 틱 및 매도·매수 10호가 잔량 통합 스냅샷 모델 초기 구현
+// 2. 2026-12-29 17:22, 키움 실시간 체결(0B) FID 16(시가)·17(고가)·18(저가) 기반 당일 공식 OHLC 필드 추가
 // ============================================================================
 
 import Foundation
 
-/// 개별 호가 단계(가격 및 잔량) 모델
+/// 개별 호가 단계(가격 및 잔량) 모델 구조체
 nonisolated struct OrderBookLevel: Identifiable, Sendable, Equatable {
+    /// 호가 가격을 고유 식별자로 반환하는 계산 프로퍼티
     var id: Int { price }
     let price: Int
     let volume: Int
 }
 
-/// 실시간 체결 및 10단계 호가 잔량 통합 스냅샷 모델
+/// 실시간 체결, 당일 공식 시가·고가·저가 및 10단계 호가 잔량 통합 스냅샷 모델 구조체
 nonisolated struct MarketTickSnapshot: Sendable {
     let symbol: String
     let timestamp: Date
@@ -26,8 +30,11 @@ nonisolated struct MarketTickSnapshot: Sendable {
     let totalBidVolume: Int
     let askLevels: [OrderBookLevel]
     let bidLevels: [OrderBookLevel]
+    let intradayOpenPrice: Int
+    let intradayHighPrice: Int
+    let intradayLowPrice: Int
     
-    /// 표준 10호가 포함 생성자
+    /// 표준 10호가 및 당일 공식 시가·고가·저가 포함 생성자
     init(
         symbol: String,
         timestamp: Date = Date(),
@@ -39,7 +46,10 @@ nonisolated struct MarketTickSnapshot: Sendable {
         totalAskVolume: Int,
         totalBidVolume: Int,
         askLevels: [OrderBookLevel] = [],
-        bidLevels: [OrderBookLevel] = []
+        bidLevels: [OrderBookLevel] = [],
+        intradayOpenPrice: Int = 0,
+        intradayHighPrice: Int = 0,
+        intradayLowPrice: Int = 0
     ) {
         self.symbol = symbol
         self.timestamp = timestamp
@@ -50,6 +60,9 @@ nonisolated struct MarketTickSnapshot: Sendable {
         self.bestBidPrice = bestBidPrice
         self.totalAskVolume = totalAskVolume
         self.totalBidVolume = totalBidVolume
+        self.intradayOpenPrice = intradayOpenPrice
+        self.intradayHighPrice = intradayHighPrice
+        self.intradayLowPrice = intradayLowPrice
         
         if askLevels.isEmpty && bestAskPrice > 0 {
             self.askLevels = Self.buildSynthetic10AskLevels(

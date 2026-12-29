@@ -1,7 +1,7 @@
 // [KiwoomWebSocketClient.swift - 블럭 1/4]
 // ============================================================================
 // 파일명: KiwoomWebSocketClient.swift
-// 설명: 키움 실시간 WebSocket(0B·0D·0g·00·04·0J) 무중단 수신, LOGIN 승인 확인 후 초기 REG(refresh:0) 및 동일 grp_no:"1" 증분 추가(refresh:1)·해지(REMOVE) 모듈
+// 설명: 키움 실시간 WebSocket(0B·0D·0g·00·04·0J) 무중단 수신, LOGIN 승인 확인 후 초기 REG, 동일 grp_no:"1" 증분 추가 및 FID 16·17·18 공식 시고저 파싱 모듈
 // 변경이력:
 // 1. 2026-12-26 01:36, 키움 실시간 WebSocket(0B 체결 · 0D 10단계 호가잔량) 스트림 수신 및 10호가 파싱 구현
 // 2. 2026-12-27 09:58, 실시간 주문체결(00) 및 잔고(04) 통보 구독·파싱 및 executionNoticeStream() 추가
@@ -14,6 +14,7 @@
 // 9. 2026-12-29 08:50, 키움 서버 code:100013 방지를 위해 서버로부터 LOGIN 승인(return_code:0) 수신을 확인한 직후에 REG 구독 전문을 전송하도록 순서 엄격 보장
 // 10. 2026-12-29 09:05, 키움 실시간 주식종목정보(0g) 구독·파싱 및 symbolReferenceInfoStream()(기준가 307 · 상하한가 · 증거금율 · 종목정보) 연동 추가
 // 11. 2026-12-29 09:16, 초기 구독(grp_no:"1", refresh:"0") 후 바스켓 종목 추가 시 동일 grp_no:"1"에 refresh:"1"로 신규 종목만 증분 추가하여 기존 스트림 100% 보존
+// 12. 2026-12-29 17:22, 실시간 체결(0B) 패킷에서 당일 공식 시가(FID 16)·고가(FID 17)·저가(FID 18)를 파싱해 MarketTickSnapshot으로 전달하도록 추가
 // ============================================================================
 
 import Foundation
@@ -50,6 +51,9 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
     private var totalBidVolMap: [String: Int] = .init()
     private var askLevelsMap: [String: [OrderBookLevel]] = .init()
     private var bidLevelsMap: [String: [OrderBookLevel]] = .init()
+    private var intradayOpenMap: [String: Int] = .init()
+    private var intradayHighMap: [String: Int] = .init()
+    private var intradayLowMap: [String: Int] = .init()
     
     /// 모의/실전 여부와 인증 관리자를 주입받아 WebSocket 클라이언트를 초기화하는 생성자
     init(isMockTrading: Bool, authManager: AuthManagingProtocol) {
@@ -490,6 +494,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             }
         }
     }
+    
     // [KiwoomWebSocketClient.swift - 블럭 4/4]
     /// 키움 실시간 주식종목정보(0g) 패킷에서 기준가(307)·상한가(305)·하한가(306)·증거금율(382)·종목정보(370)를 파싱하는 메서드
     private func parseSymbolReferenceInfo(symbol: String, values: [String: Any]) -> SymbolReferenceInfoTick? {
@@ -638,11 +643,14 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             totalAskVolume: totalAskVolMap[symbol] ?? 1000,
             totalBidVolume: totalBidVolMap[symbol] ?? 1000,
             askLevels: askLevelsMap[symbol] ?? .init(),
-            bidLevels: bidLevelsMap[symbol] ?? .init()
+            bidLevels: bidLevelsMap[symbol] ?? .init(),
+            intradayOpenPrice: intradayOpenMap[symbol] ?? 0,
+            intradayHighPrice: intradayHighMap[symbol] ?? 0,
+            intradayLowPrice: intradayLowMap[symbol] ?? 0
         )
     }
     
-    /// 실시간 체결(0B) 패킷에서 체결량(15)의 +/- 부호로 매수·매도 체결을 정확히 판별해 MarketTickSnapshot을 생성하는 메서드
+    /// 실시간 체결(0B) 패킷에서 체결량(15) 부호 및 당일 공식 시가(16)·고가(17)·저가(18)를 파싱해 MarketTickSnapshot을 생성하는 메서드
     private func parseTradeTickValues(symbol: String, values: [String: Any]) -> MarketTickSnapshot? {
         let rawPrice = parseInt(values["10"])
         let currentPrice = abs(rawPrice)
@@ -650,13 +658,19 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         
         let rawVol = parseInt(values["15"])
         let volume = max(1, abs(rawVol))
-        // 키움 0B 체결 패킷의 필드 15(체결량)는 매수 체결 시 양수(+), 매도 체결 시 음수(-)로 전달됨
         let isBuyExecution: Bool
         if rawVol != 0 {
             isBuyExecution = (rawVol > 0)
         } else {
             isBuyExecution = (rawPrice > 0)
         }
+        
+        let openVal = abs(parseInt(values["16"]))
+        let highVal = abs(parseInt(values["17"]))
+        let lowVal = abs(parseInt(values["18"]))
+        if openVal > 0 { intradayOpenMap[symbol] = openVal }
+        if highVal > 0 { intradayHighMap[symbol] = highVal }
+        if lowVal > 0 { intradayLowMap[symbol] = lowVal }
         
         lastPriceMap[symbol] = currentPrice
         lastTradeBuySideMap[symbol] = isBuyExecution
@@ -678,7 +692,10 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             totalAskVolume: totalAsk,
             totalBidVolume: totalBid,
             askLevels: asks,
-            bidLevels: bids
+            bidLevels: bids,
+            intradayOpenPrice: intradayOpenMap[symbol] ?? openVal,
+            intradayHighPrice: intradayHighMap[symbol] ?? highVal,
+            intradayLowPrice: intradayLowMap[symbol] ?? lowVal
         )
     }
     
