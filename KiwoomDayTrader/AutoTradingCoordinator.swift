@@ -1,11 +1,12 @@
 // [AutoTradingCoordinator.swift - 블럭 1/3]
 // ============================================================================
 // 파일명: AutoTradingCoordinator.swift
-// 설명: 4개 전담 객체(JournalService · FeedProcessor · OrderOrchestrator · RiskGuardEvaluator)와 5대 WebSocket 스트림을 연결하는 경량 최상위 조율자
+// 설명: 4개 전담 객체(JournalService · FeedProcessor · OrderOrchestrator · RiskGuardEvaluator)와 5대 WebSocket 스트림·생존 워치독을 연결하는 경량 최상위 조율자
 // 변경이력:
 // 1. 2026-12-26 12:43, 실시간 시세 스트림 및 자동매매 주문 엔진 조율자 초기 구현
 // 2. 2026-12-29 19:01, 키움 WebSocket 0s(장시작시간·사이드카) 실시간 스트림 및 단일 MarketScheduler 상태 통합
-// 3. 2026-12-29 19:50, God Object 해소를 위해 로깅(TradingJournalAndAuditService)·시세버퍼(MarketFeedBatchProcessor)·주문집행(OrderExecutionOrchestrator)·리스크가드(TradeRiskGuardEvaluator)로 책임 분리 리팩토링 및 0g 실시간 종목정보 스트림 연결
+// 3. 2026-12-29 19:50, God Object 해소를 위해 로깅·시세버퍼·주문집행·리스크가드 4개 전담 객체로 책임 분리 리팩토링 및 0g 실시간 종목정보 스트림 연결
+// 4. 2026-12-29 20:09, 주 스트림 및 4개 보조 스트림(00/04·0J·0g·0s) 수신 태스크 예기치 종료 감지(15초 주기 워치독) 및 자동 파이프라인 복구 추가
 // ============================================================================
 
 import Foundation
@@ -52,7 +53,8 @@ final class AutoTradingCoordinator: ObservableObject {
     private var sectorTask: Task<Void, Never>?
     private var referenceInfoTask: Task<Void, Never>?
     private var sessionNoticeTask: Task<Void, Never>?
-    private var cancellables: Set<AnyCancellable> = .init()
+    private var streamHealthWatchdogTask: Task<Void, Never>?
+    private var activeWatchlistSnapshot: [String] = .init()
     
     private var maxBudgetPerSymbol: Int
     private var loggedRestrictedSymbols: Set<String> = .init()
@@ -158,6 +160,7 @@ final class AutoTradingCoordinator: ObservableObject {
     
     /// 감시 바스켓 변경 시 WebSocket 무중단 구독 갱신을 즉시 실행하고 과거 분봉 워밍업을 백그라운드로 위임하는 메서드
     func updateWatchlist(_ watchlist: [String]) async {
+        self.activeWatchlistSnapshot = watchlist
         let combinedSymbols = Array(Set(watchlist).union(orderOrchestrator.accountSummary.holdings.map { $0.symbol }))
         feedProcessor.pruneStaleSymbols(keeping: Set(combinedSymbols))
         await strategyEngine.updateWatchlist(combinedSymbols)
@@ -209,10 +212,11 @@ final class AutoTradingCoordinator: ObservableObject {
         journalService.revealLastJournalInFinder()
     }
     // [AutoTradingCoordinator.swift - 블럭 2/3]
-    /// 실시간 5대 스트림(시세·체결통보·업종지수·종목정보 0g·장시작시간 0s)을 개통하고 백그라운드 계좌·분봉 동기화를 시작하는 메서드
+    /// 실시간 5대 스트림(시세·체결통보·업종지수·종목정보 0g·장시작시간 0s)을 개통하고 생존 감시 워치독과 백그라운드 동기화를 시작하는 메서드
     func startMarketStreaming(watchlist: [String]) async {
         guard !isStreaming else { return }
         isStreaming = true
+        self.activeWatchlistSnapshot = watchlist
         
         let initialSymbols = Array(Set(watchlist).union(orderOrchestrator.accountSummary.holdings.map { $0.symbol }))
         await strategyEngine.updateWatchlist(initialSymbols)
@@ -225,6 +229,25 @@ final class AutoTradingCoordinator: ObservableObject {
             }
         }
         
+        await bindAllStreamConsumers(symbols: initialSymbols)
+        startStreamHealthWatchdog()
+        
+        Task { [weak self] in
+            guard let self = self else { return }
+            await self.refreshAccountSummary()
+            let mergedSymbols = Array(Set(watchlist).union(self.orderOrchestrator.accountSummary.holdings.map { $0.symbol }))
+            if mergedSymbols.count != initialSymbols.count {
+                await self.strategyEngine.updateWatchlist(mergedSymbols)
+                try? await self.marketStream.subscribe(symbols: mergedSymbols)
+            }
+            await self.warmupHistoricalCandles(for: mergedSymbols)
+        }
+    }
+    
+    /// 5대 실시간 스트림(00/04 · 0J · 0g · 0s · 0B/0D) 소비 루프를 일괄 연결하는 내부 헬퍼 메서드
+    private func bindAllStreamConsumers(symbols: [String]) async {
+        cancelAllConsumerTasks()
+        
         let noticeStream = await marketStream.executionNoticeStream()
         let sectorStream = await marketStream.sectorIndexStream()
         let refInfoStream = await marketStream.symbolReferenceInfoStream()
@@ -232,7 +255,7 @@ final class AutoTradingCoordinator: ObservableObject {
         let tickStream = await marketStream.connectAndStream()
         
         do {
-            try await marketStream.subscribe(symbols: initialSymbols)
+            try await marketStream.subscribe(symbols: symbols)
         } catch {
             journalService.appendLog(level: .error, message: "관심종목 시세 구독 실패: " + error.localizedDescription)
         }
@@ -271,17 +294,46 @@ final class AutoTradingCoordinator: ObservableObject {
                 await self.handleIncomingTick(tick)
             }
         }
-        
-        Task { [weak self] in
-            guard let self = self else { return }
-            await self.refreshAccountSummary()
-            let mergedSymbols = Array(Set(watchlist).union(self.orderOrchestrator.accountSummary.holdings.map { $0.symbol }))
-            if mergedSymbols.count != initialSymbols.count {
-                await self.strategyEngine.updateWatchlist(mergedSymbols)
-                try? await self.marketStream.subscribe(symbols: mergedSymbols)
+    }
+    
+    /// 15초 주기로 주 스트림 및 4개 보조 스트림 수신 태스크 생존 여부를 감시하고 예기치 종료 시 자동 복구하는 워치독 메서드
+    private func startStreamHealthWatchdog() {
+        streamHealthWatchdogTask?.cancel()
+        streamHealthWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard let self = self, !Task.isCancelled, self.isStreaming else { break }
+                
+                let anyTaskDead = (self.streamTask == nil || self.streamTask?.isCancelled == true)
+                || (self.noticeTask == nil || self.noticeTask?.isCancelled == true)
+                || (self.sectorTask == nil || self.sectorTask?.isCancelled == true)
+                || (self.referenceInfoTask == nil || self.referenceInfoTask?.isCancelled == true)
+                || (self.sessionNoticeTask == nil || self.sessionNoticeTask?.isCancelled == true)
+                
+                if anyTaskDead {
+                    self.journalService.appendLog(
+                        level: .warning,
+                        message: "🛡️ [스트림 생존 워치독] 보조/주 스트림 태스크 종료 감지 -> 5대 실시간 파이프라인 자동 복구 실행"
+                    )
+                    let recoverySymbols = Array(Set(self.activeWatchlistSnapshot).union(self.orderOrchestrator.accountSummary.holdings.map { $0.symbol }))
+                    await self.bindAllStreamConsumers(symbols: recoverySymbols)
+                }
             }
-            await self.warmupHistoricalCandles(for: mergedSymbols)
         }
+    }
+    
+    /// 5개 스트림 수신 소비자 태스크를 일괄 취소·정리하는 내부 헬퍼 메서드
+    private func cancelAllConsumerTasks() {
+        streamTask?.cancel()
+        streamTask = nil
+        noticeTask?.cancel()
+        noticeTask = nil
+        sectorTask?.cancel()
+        sectorTask = nil
+        referenceInfoTask?.cancel()
+        referenceInfoTask = nil
+        sessionNoticeTask?.cancel()
+        sessionNoticeTask = nil
     }
     
     /// 실시간 0s(장시작시간·사이드카) 이벤트 수신 시 스케줄러 상태 전환 및 정규장 종가 확정을 조율하는 메서드
@@ -301,28 +353,21 @@ final class AutoTradingCoordinator: ObservableObject {
         }
     }
     
-    /// 모든 실시간 스트림과 80ms 배치 플러시 루프를 안전하게 종료하는 메서드
+    /// 모든 실시간 스트림과 80ms 배치 플러시 루프 및 생존 워치독을 안전하게 종료하는 메서드
     func stopMarketStreaming() async {
         if isAutoTradingEnabled {
             await stopAutoTrading()
         }
         isStreaming = false
+        streamHealthWatchdogTask?.cancel()
+        streamHealthWatchdogTask = nil
         feedProcessor.stopUIBatchFlushLoop { [weak self] priceBatch in
             guard let self = self else { return }
             for (symbol, price) in priceBatch {
                 self.orderOrchestrator.accountSummary.updateLivePrice(symbol: symbol, newPrice: price)
             }
         }
-        streamTask?.cancel()
-        streamTask = nil
-        noticeTask?.cancel()
-        noticeTask = nil
-        sectorTask?.cancel()
-        sectorTask = nil
-        referenceInfoTask?.cancel()
-        referenceInfoTask = nil
-        sessionNoticeTask?.cancel()
-        sessionNoticeTask = nil
+        cancelAllConsumerTasks()
         orderOrchestrator.resetSessionFlags()
         await marketStream.disconnect()
         journalService.appendLog(level: .info, message: "실시간 시세 수신 종료 완료")

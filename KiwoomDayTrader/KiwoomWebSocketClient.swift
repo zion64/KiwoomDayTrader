@@ -1,7 +1,7 @@
 // [KiwoomWebSocketClient.swift - 블럭 1/4]
 // ============================================================================
 // 파일명: KiwoomWebSocketClient.swift
-// 설명: 키움 실시간 WebSocket(0B·0D·0g·00·04·0J·0s) 무중단 수신, LOGIN 승인 확인 후 초기 REG, 동일 grp_no:"1" 증분 추가 및 FID 16·17·18·215 파싱 모듈
+// 설명: 키움 실시간 WebSocket(0B·0D·0g·00·04·0J·0s) 24시간 무중단 수신, 야간 sendPing 헬스체크 및 LOGIN 오류 시 토큰 강제 재발급 모듈
 // 변경이력:
 // 1. 2026-12-26 01:36, 키움 실시간 WebSocket(0B 체결 · 0D 10단계 호가잔량) 스트림 수신 및 10호가 파싱 구현
 // 2. 2026-12-27 09:58, 실시간 주문체결(00) 및 잔고(04) 통보 구독·파싱 및 executionNoticeStream() 추가
@@ -16,11 +16,12 @@
 // 11. 2026-12-29 09:16, 초기 구독(grp_no:"1", refresh:"0") 후 바스켓 종목 추가 시 동일 grp_no:"1"에 refresh:"1"로 신규 종목만 증분 추가하여 기존 스트림 100% 보존
 // 12. 2026-12-29 17:22, 실시간 체결(0B) 패킷에서 당일 공식 시가(FID 16)·고가(FID 17)·저가(FID 18)를 파싱해 MarketTickSnapshot으로 전달하도록 추가
 // 13. 2026-12-29 18:59, 키움 실시간 장시작시간(0s: 장운영구분 215 · 체결시간 20 · 장시작예상잔여시간 214) 구독·파싱 및 marketSessionNoticeStream() 추가
+// 14. 2026-12-29 20:06, 보조 스트림 24시간 무중단 생존을 위해 야간·장외 60초 주기 sendPing 헬스체크 및 LOGIN 오류 시 토큰 강제 재발급(forceTokenRefresh) 추가
 // ============================================================================
 
 import Foundation
 
-/// 키움 REST WebSocket 실시간 시세·10호가·주식종목정보(0g)·주문체결통보·업종지수·장시작시간(0s) 무중단 수신 클라이언트 액터
+/// 키움 REST WebSocket 실시간 시세·10호가·주식종목정보(0g)·주문체결통보·업종지수·장시작시간(0s) 24시간 무중단 수신 클라이언트 액터
 actor KiwoomWebSocketClient: MarketStreamProtocol {
     typealias WebSocketLogCallback = @Sendable (_ symbol: String?, _ message: String, _ isError: Bool) -> Void
     
@@ -38,9 +39,11 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
     private var shouldMaintainConnection: Bool = false
     private var isSocketOpen: Bool = false
     private var isLoginAuthenticated: Bool = false
+    private var shouldForceTokenRefreshOnNextConnect: Bool = false
     private var subscribedSymbols: [String] = .init()
     private var activeRegisteredItems: Set<String> = .init()
     private var lastMessageTimestamp: Date = Date()
+    private var lastPingSentTimestamp: Date = Date()
     
     private let seoulTimeZone = TimeZone(identifier: "Asia/Seoul")!
     private let maxSessionSymbolLimit: Int = 195
@@ -112,6 +115,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         let (stream, cont) = AsyncStream<MarketTickSnapshot>.makeStream(bufferingPolicy: .unbounded)
         self.continuation = cont
         self.shouldMaintainConnection = true
+        self.shouldForceTokenRefreshOnNextConnect = false
         
         self.supervisorTask = Task { [weak self] in
             await self?.runConnectionSupervisorLoop()
@@ -166,9 +170,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             emitSocketLog("🔌 [WS 연결 종료] 실시간 WebSocket 세션 정상 종료됨")
         }
     }
-    
     // [KiwoomWebSocketClient.swift - 블럭 2/4]
-    /// 정기 단절 시간(07:50~07:55) 스마트 대기, 지수 백오프 재접속 및 LOGIN 인증 요청을 담당하는 감독 루프
+    /// 정기 단절 시간(07:50~07:55) 스마트 대기, 지수 백오프 재접속 및 LOGIN 인증(실패 시 강제 토큰 재발급)을 담당하는 감독 루프
     private func runConnectionSupervisorLoop() async {
         var backoffSeconds: Double = 1.0
         
@@ -180,7 +183,16 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 continue
             }
             
-            guard let token = try? await authManager.getValidToken(),
+            let resolvedToken: String?
+            if shouldForceTokenRefreshOnNextConnect {
+                shouldForceTokenRefreshOnNextConnect = false
+                emitSocketLog("🔄 [WS 토큰 강제 갱신] 이전 LOGIN 거절로 신규 OAuth 토큰 재발급 시도")
+                resolvedToken = try? await authManager.invalidateAndRefreshToken()
+            } else {
+                resolvedToken = try? await authManager.getValidToken()
+            }
+            
+            guard let token = resolvedToken,
                   let url = URL(string: KiwoomConfig.webSocketURL(isMockTrading: isMockTrading)) else {
                 emitSocketLog("⚠️ [WS 토큰/URL 오류] 유효한 토큰을 확보하지 못해 " + String(Int(backoffSeconds)) + "초 후 재시도", isError: true)
                 try? await Task.sleep(nanoseconds: UInt64(backoffSeconds * 1_000_000_000))
@@ -201,6 +213,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             self.isLoginAuthenticated = false
             self.activeRegisteredItems.removeAll()
             self.lastMessageTimestamp = Date()
+            self.lastPingSentTimestamp = Date()
             
             do {
                 try await sendJSON(["trnm": "LOGIN", "token": token], on: task)
@@ -233,7 +246,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         }
     }
     
-    /// 단일 WebSocket 세션에서 수신 루프와 장중 35초 무메시지(침묵) 감시 워치독을 병행 실행하는 메서드
+    /// 단일 WebSocket 세션에서 수신 루프, 장중 35초 침묵 감지 및 야간·장외 60초 주기 프로토콜 sendPing 헬스체크를 병행 실행하는 메서드
     private func runReceiveAndWatchdogLoop(task: URLSessionWebSocketTask) async {
         let watchdogTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -243,6 +256,9 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                     await self.emitSocketLog("⚠️ [WS 침묵 감지] 장중 35초 이상 패킷 무수신 - 소켓 강제 재연결 실행", isError: true)
                     task.cancel(with: .goingAway, reason: nil)
                     break
+                }
+                if await self.shouldSendOffHoursHealthPing() {
+                    await self.performProtocolPingHealthCheck(on: task)
                 }
             }
         }
@@ -271,12 +287,52 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         }
     }
     
-    /// 장 운영 시간대(프리마켓·정규장·애프터마켓)에 35초 이상 PING 포함 무메시지 침묵 시 죽은 연결로 판정하는 헬퍼 메서드
+    /// 장 운영 시간대(08:00~20:00)에 35초 이상 무메시지 침묵 시 죽은 연결로 판정하는 헬퍼 메서드
     private func shouldForceReconnectDueToSilence() -> Bool {
         guard isSocketOpen, isActiveTradingWindow(at: Date()) else { return false }
         return Date().timeIntervalSince(lastMessageTimestamp) >= 35.0
     }
     
+    /// 장외·야간 시간대에 60초마다 프로토콜 레벨 sendPing 헬스체크가 필요한지 판별하는 헬퍼 메서드
+    private func shouldSendOffHoursHealthPing() -> Bool {
+        guard isSocketOpen, !isActiveTradingWindow(at: Date()) else { return false }
+        let now = Date()
+        return now.timeIntervalSince(lastMessageTimestamp) >= 60.0
+        && now.timeIntervalSince(lastPingSentTimestamp) >= 60.0
+    }
+    
+    /// WebSocket 프로토콜 레벨 Ping을 전송하여 10초 내 Pong 응답이 없으면 반좀비(Half-Open) 소켓을 재연결하는 헬퍼 메서드
+    private func performProtocolPingHealthCheck(on task: URLSessionWebSocketTask) async {
+        self.lastPingSentTimestamp = Date()
+        let pongReceived = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            let lock = NSLock()
+            var finished = false
+            
+            task.sendPing { error in
+                lock.lock()
+                defer { lock.unlock() }
+                guard !finished else { return }
+                finished = true
+                cont.resume(returning: error == nil)
+            }
+            
+            Task {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                lock.lock()
+                defer { lock.unlock() }
+                guard !finished else { return }
+                finished = true
+                cont.resume(returning: false)
+            }
+        }
+        
+        if pongReceived {
+            self.lastMessageTimestamp = Date()
+        } else if shouldMaintainConnection {
+            emitSocketLog("⚠️ [WS 야간 Pong 타임아웃] 장외 소켓 무응답 감지 - 24시간 무중단 유지를 위해 재연결 실행", isError: true)
+            task.cancel(with: .goingAway, reason: nil)
+        }
+    }
     // [KiwoomWebSocketClient.swift - 블럭 3/4]
     /// 키움 정기 접속 단절 시간(월~토 07:50~07:55, 일요일 05:00~05:15 KST)인 경우 남은 대기 초를 반환하는 헬퍼 메서드
     private func remainingMaintenanceWindowSeconds(at date: Date) -> TimeInterval? {
@@ -444,12 +500,14 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             let returnCode = String(describing: json["return_code"] ?? "0")
             let returnMsg = (json["return_msg"] as? String) ?? ""
             if returnCode != "0" {
-                emitSocketLog("❌ [WS LOGIN 실패] code:" + returnCode + ", msg:" + returnMsg, isError: true)
+                emitSocketLog("❌ [WS LOGIN 실패] code:" + returnCode + ", msg:" + returnMsg + " -> 토큰 강제 재발급 예약", isError: true)
+                shouldForceTokenRefreshOnNextConnect = true
                 isSocketOpen = false
                 isLoginAuthenticated = false
                 task.cancel(with: .goingAway, reason: nil)
             } else {
                 isLoginAuthenticated = true
+                shouldForceTokenRefreshOnNextConnect = false
                 emitSocketLog("✅ [WS LOGIN 성공] 서버 실시간 인증 승인 완료 -> 초기 구독(REG) 전송 시작")
                 do {
                     try await sendInitialGroupSubscription(symbols: subscribedSymbols, on: task)
