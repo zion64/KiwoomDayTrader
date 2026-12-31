@@ -1,16 +1,42 @@
+// [KiwoomDayTraderApp.swift - 블럭 1/2]
 // ============================================================================
 // 파일명: KiwoomDayTraderApp.swift
-// 설명: 앱 진입점, 전역 글꼴 배율 단축키, 메뉴바 사용자 가이드 및 앱 최초 실행 시 하루 1회 천문연구원 휴장일 자동 동기화 모듈
+// 설명: 앱 진입점, 전역 글꼴 배율 단축키, 메뉴바 사용자 가이드, 휴장일 동기화 및 앱 종료 시 토큰 폐기(au10002) 델리게이트 모듈
 // 변경이력:
 // 1. 2026-12-26 00:42, 앱 진입점, 전역 글꼴 배율 단축키 및 메뉴바 사용자 가이드 연동
 // 2. 2026-12-27 12:25, 앱 최초 실행 시 하루 1회 한국천문연구원(KASI) 특일 정보 OpenAPI 자동 동기화 연결
+// 3. 2026-12-31 19:52, NSApplicationDelegateAdaptor 연동으로 앱 정상 종료 시 WebSocket 종료 및 OAuth 토큰 폐기(au10002) 완료 보장
 // ============================================================================
 
 import SwiftUI
+import AppKit
 
+/// macOS 앱 종료 생명주기(applicationWillTerminate)에서 OAuth 토큰 명시적 폐기(au10002)를 조율하는 델리게이트 클래스
+@MainActor
+final class KiwoomDayTraderAppDelegate: NSObject, NSApplicationDelegate {
+    weak var dependencyContainer: AppDependencyContainer?
+    
+    func applicationWillTerminate(_ notification: Notification) {
+        guard let container = dependencyContainer else { return }
+        let semaphore = DispatchSemaphore(value: 0)
+        
+        Task.detached(priority: .userInitiated) {
+            await container.performGracefulTerminationCleanup()
+            semaphore.signal()
+        }
+        
+        let deadline = Date().addingTimeInterval(2.5)
+        while semaphore.wait(timeout: .now()) == .timedOut && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+    }
+}
+
+// [KiwoomDayTraderApp.swift - 블럭 2/2]
 /// 키움 REST API 기반 국내주식 데이 트레이딩 macOS 앱 진입점 구조체
 @main
 struct KiwoomDayTraderApp: App {
+    @NSApplicationDelegateAdaptor(KiwoomDayTraderAppDelegate.self) private var appDelegate
     @StateObject private var container = AppDependencyContainer()
     @AppStorage("appFontScale") private var appFontScale: Double = 1.0
     @State private var showUserGuideSheet: Bool = false
@@ -24,6 +50,9 @@ struct KiwoomDayTraderApp: App {
             )
             .environment(\.appFontScale, appFontScale)
             .frame(minWidth: 1240, minHeight: 800)
+            .onAppear {
+                appDelegate.dependencyContainer = container
+            }
             .task {
                 await KRXHolidayStore.shared.syncFromKasiOpenApiIfNeeded(force: false)
             }
@@ -63,3 +92,4 @@ struct KiwoomDayTraderApp: App {
         }
     }
 }
+

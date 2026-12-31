@@ -1,27 +1,28 @@
 // [AuthManagingProtocol.swift - 블럭 1/1]
 // ============================================================================
 // 파일명: AuthManagingProtocol.swift
-// 설명: 증권사 API 접근 토큰의 발급, 유효성 관리 및 강제 재발급을 추상화한 인터페이스 프로토콜 모듈
+// 설명: 키움 REST API OAuth 인증 토큰 발급·갱신·폐기(au10001/au10002) 추상화 프로토콜 모듈
 // 변경이력:
-// 1. 2026-12-25 13:19, 증권사 API 접근 토큰의 발급 및 유효성 관리를 추상화한 인터페이스 프로토콜 초기 정의
-// 2. 2026-12-29 20:06, WebSocket LOGIN 만료 오류 시 캐시 토큰을 파기하고 강제 재발급하는 invalidateAndRefreshToken() 규약 추가
+// 1. 2026-12-25 14:15, OAuth 접근 토큰 발급 및 캐시 관리 프로토콜 초기 정의
+// 2. 2026-12-30 02:14, 만료/거절 시 강제 재발급 메서드(invalidateAndRefreshToken) 추가
+// 3. 2026-12-31 19:45, 앱 정상 종료 시 명시적 토큰 폐기(au10002, /oauth2/revoke)를 위한 revokeCurrentToken() 추가
 // ============================================================================
 
 import Foundation
 
-/// API 인증 토큰 관리 추상화 프로토콜
+/// 키움 REST API OAuth 토큰 관리 추상화 프로토콜
 protocol AuthManagingProtocol: Sendable {
-    /// 유효한 접근 토큰을 비동기로 반환하는 메서드
+    /// 유효한 접근 토큰을 반환하며 만료 임박 또는 미발급 시 신규 발급을 실행하는 메서드
     func getValidToken() async throws -> String
     
-    /// 캐시된 접근 토큰을 강제 파기하고 서버에서 신규 토큰을 재발급받는 메서드
+    /// 기존 캐시된 토큰을 무효화하고 새 토큰을 강제 재발급받는 메서드
     func invalidateAndRefreshToken() async throws -> String
+    
+    /// 현재 메모리에 보유 중인 유효 토큰을 키움 서버에 명시적으로 폐기(au10002) 요청하고 캐시를 초기화하는 메서드
+    func revokeCurrentToken() async
 }
 
-/// 시뮬레이션 등 별도 토큰 갱신이 불필요한 구현체를 위한 기본 프로토콜 확장
 extension AuthManagingProtocol {
-    /// 기본 구현으로 getValidToken()을 위임하는 헬퍼 메서드
-    func invalidateAndRefreshToken() async throws -> String {
-        return try await getValidToken()
-    }
+    /// 테스트·목(Mock) 구현체 호환을 위한 기본 무동작(No-Op) 구현
+    func revokeCurrentToken() async {}
 }

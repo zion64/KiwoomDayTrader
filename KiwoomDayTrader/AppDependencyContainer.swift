@@ -1,7 +1,7 @@
-// [AppDependencyContainer.swift - 블럭 1/4]
+// [AppDependencyContainer.swift - 블럭 1/6]
 // ============================================================================
 // 파일명: AppDependencyContainer.swift
-// 설명: Keychain 인증 정보, SwiftData 영구 바스켓 연동, 명시적 isSimulationMode 전달 및 SwiftData 저장 오류 표면화 DI 컨테이너 모듈
+// 설명: Keychain 인증 정보, SwiftData 영구 바스켓 연동, 앱 종료 시 토큰 폐기(au10002) 및 DI 조립 컨테이너 모듈
 // 변경이력:
 // 1. 2026-12-26 17:02, 시뮬레이션 실행 중 가상 예수금 변경 시 스트림·자동매매를 중단하지 않고 예수금만 즉시 갱신
 // 2. 2026-12-26 18:10, 시뮬레이션 모드 기본 예수금을 50,000,000원으로 설정하고 종목당 투입한도액을 예수금의 20%로 자동 세팅
@@ -12,6 +12,7 @@
 // 7. 2026-12-27 22:22, 하드코딩된 초기 바스켓 제거 및 AppPersistentSwiftDataStore.loadWatchlist() 동기화로 좌·우 바스켓 종목 100% 일치 보장
 // 8. 2026-12-29 08:22, KiwoomWebSocketClient 연결·로그인·증분구독·종료 수명주기 로그 콜백을 AutoTradingCoordinator 시스템 로그에 연결
 // 9. 2026-12-30 07:28, AutoTradingCoordinator에 명시적 isSimulationMode 파라미터 전달 및 SwiftData 저장 실패 오류 시스템 로그 표면화 연결
+// 10. 2026-12-31 19:52, 앱 종료 및 인증정보 교체 시 WebSocket 종료 후 명시적 토큰 폐기(au10002)를 수행하는 performGracefulTerminationCleanup() 추가
 // ============================================================================
 
 import Foundation
@@ -38,6 +39,7 @@ final class AppDependencyContainer: ObservableObject {
     private var activeSimulationEnvironment: SimulatedMarketEnvironment?
     private var savedBudgetPerSymbol: Int
     
+    // [AppDependencyContainer.swift - 블럭 2/6]
     init(
         credentialStore: CredentialStoringProtocol? = nil,
         initialWatchlist: [String]? = nil,
@@ -72,7 +74,17 @@ final class AppDependencyContainer: ObservableObject {
         self.activeSimulationEnvironment = built.simulationEnvironment
     }
     
-    // [AppDependencyContainer.swift - 블럭 2/4]
+    /// 앱 정상 종료 시 WebSocket 세션을 종료하고 보유 중인 OAuth 토큰을 키움 서버에 명시적으로 폐기(au10002)하는 메서드
+    func performGracefulTerminationCleanup() async {
+        if coordinator.isRunning {
+            await coordinator.stopTrading()
+        } else {
+            await marketStream.disconnect()
+        }
+        await authManager.revokeCurrentToken()
+    }
+    
+    // [AppDependencyContainer.swift - 블럭 3/6]
     /// 시황 지수 서비스(MarketOverviewIndexService)에 현재 파이프라인의 공유 토큰·유량제한·URL 로깅 콜백을 바인딩하는 메서드
     func bindMarketIndexService(_ indexService: MarketOverviewIndexService) {
         let activeCoordinator = self.coordinator
@@ -116,20 +128,29 @@ final class AppDependencyContainer: ObservableObject {
         }
     }
     
-    /// 새로운 API 인증 정보 및 실전/모의투자 설정을 Keychain에 저장하고 파이프라인과 전 종목 검색 사전을 갱신하는 메서드
+    /// 새로운 API 인증 정보 및 실전/모의투자 설정을 Keychain에 저장하고 기존 토큰 폐기 후 파이프라인을 갱신하는 메서드
     func applyNewCredentials(_ credentials: ApiCredentials) throws {
         try credentialStore.saveCredentials(credentials)
+        let previousAuth = self.authManager
+        Task {
+            await previousAuth.revokeCurrentToken()
+        }
         self.currentCredentials = credentials
         rebuildInternalPipeline()
     }
     
-    /// Keychain에 저장된 인증 정보를 삭제하고 빈 인증 상태로 파이프라인을 초기화하는 메서드
+    /// Keychain에 저장된 인증 정보를 삭제하고 기존 토큰 폐기 후 빈 인증 상태로 파이프라인을 초기화하는 메서드
     func clearSavedCredentials() throws {
         try credentialStore.deleteCredentials()
+        let previousAuth = self.authManager
+        Task {
+            await previousAuth.revokeCurrentToken()
+        }
         self.currentCredentials = .empty
         rebuildInternalPipeline()
     }
     
+    // [AppDependencyContainer.swift - 블럭 4/6]
     /// 현재 SwiftData 바스켓과 인증·시뮬레이션 설정을 바탕으로 하위 의존성 객체 그래프를 재구성하는 내부 메서드
     private func rebuildInternalPipeline() {
         let currentWatchlist = AppPersistentSwiftDataStore.loadWatchlist()
@@ -153,7 +174,6 @@ final class AppDependencyContainer: ObservableObject {
         self.activeSimulationEnvironment = built.simulationEnvironment
     }
     
-    // [AppDependencyContainer.swift - 블럭 3/4]
     /// 시뮬레이션 여부에 따라 가상 클라이언트 또는 키움 API 실제 클라이언트를 조립하는 정적 팩토리 메서드
     private static func buildPipeline(
         credentials: ApiCredentials,
@@ -182,6 +202,7 @@ final class AppDependencyContainer: ObservableObject {
         )
         let rateLimiter = ApiRateLimiter.forEnvironment(isMockTrading: credentials.isMockTrading)
         
+        // [AppDependencyContainer.swift - 블럭 5/6]
         let resolvedStream: MarketStreamProtocol
         let resolvedOrderExecutor: OrderExecutingProtocol
         let resolvedAccountClient: AccountQueryingProtocol
@@ -260,7 +281,7 @@ final class AppDependencyContainer: ObservableObject {
             )
         }
         
-        // [AppDependencyContainer.swift - 블럭 4/4]
+        // [AppDependencyContainer.swift - 블럭 6/6]
         let resolver = StockNameResolver(
             stockInfoClient: resolvedStockInfoClient,
             stockListClient: resolvedStockListClient,
@@ -360,4 +381,3 @@ final class AppDependencyContainer: ObservableObject {
         )
     }
 }
-
