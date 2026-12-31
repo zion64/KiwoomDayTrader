@@ -1,7 +1,7 @@
 // [MarketOverviewIndexService.swift - 블럭 1/5]
 // ============================================================================
 // 파일명: MarketOverviewIndexService.swift
-// 설명: SwiftData 설정 기반 KRX 접속매매(WebSocket 0J)·동시호가(REST ka20001) 및 미국 3대 지수(CME 활성 근월물 NQH27 자동 산출) 조회 모듈
+// 설명: SwiftData 설정 기반 KRX 접속매매·동시호가(WebSocket 0J 우선 · 미수신 시에만 REST ka20001 폴백) 및 미국 3대 지수 조회 모듈
 // 변경이력:
 // 1. 2026-12-26 15:52, 국내·미국 6대 핵심 지수 조회 및 코스피·코스닥 5단계 시장 국면(강세 상승장~급락 경계) 실시간 판별
 // 2. 2026-12-26 18:55, 종목 소속 시장(KOSPI/KOSDAQ)의 급락 경계 국면 여부를 판정하는 isMarketCrashGuardTriggered 메서드 추가
@@ -15,6 +15,7 @@
 // 10. 2026-12-28 22:25, 나스닥 100 선물(NQ=F)·나스닥 종합(^IXIC)·필라델피아 반도체(^SOX) 실시간 시세를 Yahoo Finance Chart API 1순위로 조회해 MTS 선물 시세와 동기화
 // 11. 2026-12-28 22:34, CME 나스닥 100 선물 분기 만기일 기반 활성 근월물(예: NQH27.CME) 자동 산출 및 우선 조회 적용으로 MTS 선물 가격 일치화
 // 12. 2026-12-29 19:09, SystemRuntimeSettings 중복 개장·마감 시각 프로퍼티 제거에 맞춰 KRX 공식 개장(09:00)·마감(15:30) 및 단축개장일 기준으로 통일
+// 13. 2026-12-31 12:30, 최근 45초 내 실시간 WS 0J 패킷이 수신 중인 경우 동시호가 구간에서도 ka20001 중복 REST 폴링을 생략하도록 최적화
 // ============================================================================
 
 import Foundation
@@ -137,6 +138,16 @@ final class MarketOverviewIndexService: ObservableObject {
         lastWebSocketSectorTickTime[targetId] = tick.timestamp
         self.lastUpdated = tick.timestamp
         self.isRealtimeWebSocketActive = true
+    }
+    
+    /// 특정 국내 지수(KOSPI/KOSDAQ/KPI200)가 최근 45초 이내에 실시간 WebSocket(0J)으로 갱신되었는지 판별하는 헬퍼 메서드
+    private func isWebSocketTickFresh(for id: String, at now: Date) -> Bool {
+        guard let lastTick = lastWebSocketSectorTickTime[id],
+              let quote = indices.first(where: { $0.id == id }),
+              quote.price > 0 else {
+            return false
+        }
+        return now.timeIntervalSince(lastTick) <= 45.0
     }
     
     /// 코스피("KOSPI") 또는 코스닥("KOSDAQ")의 현재 시장 국면과 등락률을 종합 판별해 반환하는 메서드
@@ -272,6 +283,13 @@ final class MarketOverviewIndexService: ObservableObject {
         var allDomesticSucceededThisCycle = true
         
         for item in domesticDefs {
+            // 실시간 WS 0J가 최근 45초 내 수신 중이면 정규장·동시호가 모두 ka20001 중복 REST 폴링 생략
+            if !forceDomestic, isWebSocketTickFresh(for: item.id, at: now),
+               let current = indices.first(where: { $0.id == item.id }) {
+                nextList.append(current)
+                continue
+            }
+            
             if sessionPhase == .krxRegularOpen && !forceDomestic {
                 if let current = indices.first(where: { $0.id == item.id }) {
                     nextList.append(current)
@@ -474,7 +492,7 @@ final class MarketOverviewIndexService: ObservableObject {
             "inds_cd": sectorCode
         ])
         
-        emitApiLogIfEnabled(
+        emitApiLog(
             symbol: id,
             message: "[REST 호출] POST \(sectUrl.absoluteString) | api-id:ka20001 | mrkt_tp:\(mrktTp), inds_cd:\(sectorCode)",
             isError: false
@@ -482,7 +500,7 @@ final class MarketOverviewIndexService: ObservableObject {
         
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let httpResp = resp as? HTTPURLResponse else {
-            emitApiLogIfEnabled(
+            emitApiLog(
                 symbol: id,
                 message: "[REST 응답] \(sectUrl.absoluteString) | api-id:ka20001 (\(id)) 네트워크 응답 오류",
                 isError: true
@@ -492,7 +510,7 @@ final class MarketOverviewIndexService: ObservableObject {
         
         guard httpResp.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            emitApiLogIfEnabled(
+            emitApiLog(
                 symbol: id,
                 message: "[REST 응답] \(sectUrl.absoluteString) | HTTP:\(httpResp.statusCode), api-id:ka20001 (\(id)) 실패",
                 isError: true
@@ -513,7 +531,7 @@ final class MarketOverviewIndexService: ObservableObject {
         let rawPrice = parseDouble(payloadDict["cur_prc"] ?? payloadDict["inds_cur_prc"])
         let price = normalizeIndexPointScale(abs(rawPrice))
         guard price > 0 else {
-            emitApiLogIfEnabled(
+            emitApiLog(
                 symbol: id,
                 message: "[REST 응답] \(sectUrl.absoluteString) | HTTP:\(httpResp.statusCode), 지수값 미수신(\(id))",
                 isError: true
@@ -534,7 +552,7 @@ final class MarketOverviewIndexService: ObservableObject {
             changePercent = abs(changePercent)
         }
         
-        emitApiLogIfEnabled(
+        emitApiLog(
             symbol: id,
             message: String(format: "[REST 응답] %@ | HTTP:%d, %@:%.2f (%+.2f%%)", sectUrl.absoluteString, httpResp.statusCode, id, price, changePercent),
             isError: false
@@ -557,8 +575,7 @@ final class MarketOverviewIndexService: ObservableObject {
         return value / 100.0
     }
     
-    private func emitApiLogIfEnabled(symbol: String, message: String, isError: Bool) {
-        guard SystemSettingsStore.current.enableApiCallLogging else { return }
+    private func emitApiLog(symbol: String, message: String, isError: Bool) {
         apiLogCallback?(symbol, message, isError)
     }
     // [MarketOverviewIndexService.swift - 블럭 5/5]
@@ -768,3 +785,4 @@ final class MarketOverviewIndexService: ObservableObject {
         return 0.0
     }
 }
+
