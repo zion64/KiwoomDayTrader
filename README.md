@@ -365,8 +365,345 @@ sequenceDiagram
 - Kiwoom/KASI/외부 시세 공급자의 실제 응답 의미·약관·운영 보장은 네트워크 실증이나 공식 명세 대조 없이는 확정할 수 없다. 특히 “주문 성공”의 체결 의미는 별도 확인 대상이다.
 - 본 산출물 작성 중 제품 코드와 설정은 변경하지 않았다. 문서 생성 자체에 대해 빌드/테스트는 실행하지 않았다.
 
-
-## 6. 현재까지 발견된 오류
+## 6. 현재까지의 발견된 문제점 및 보강 검토대상은 아래와 같다.
 
 2026-12-30 08:09:34, 바스켓에 종목을 추가 후 실시간시세 수신이 멈춤
 2026-12-30 08:10:26, 호가창 정보가 MTS와 상이함(현재가, 체결내역, 체결 틱정보 및 틱 빈도, 매수호가잔략, 매도호가잔략, 매도총잔량, 매수총잔량 등)
+
+- 17:35분경 애프터마켓에서 종목코드에 _AL접미사(SOR모드)를 붙여 요청하더라도 KRX 데이터만 응답받는다. Bruno에서도 확인했다.
+
+
+## 7. copilot과 대화하면서 기록
+
+1. 질문 : 현재 앱은 통합(SOR)으로 설정할 경우 어떤 로직 변화가 일어나나요?
+2. 답변
+
+통합 모드 관련 설정과 실제 분기 로직을 README 기준으로 확인하겠습니다.
+
+Search for `통합|SOR|집?합|합산|집계`
+
+Read , lines 1 to 372
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\README.md",
+  "view_range": [
+    1,
+    372
+  ]
+}
+
+Search for `SOR|_AL|exchangeOption|거래소|NXT`
+
+Search for `통합|SOR|_AL`
+
+Find files matching `**/*Exchange*.swift`
+
+Read 
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\TradingExchangeOption.swift"
+}
+
+Read , lines 390 to 410
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\KiwoomWebSocketClient.swift",
+  "view_range": [
+    390,
+    410
+  ]
+}
+
+Read , lines 68 to 82
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\KiwoomMinuteChartClient.swift",
+  "view_range": [
+    68,
+    82
+  ]
+}
+
+Read , lines 52 to 68
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\KiwoomStockInfoClient.swift",
+  "view_range": [
+    52,
+    68
+  ]
+}
+
+Read , lines 48 to 58
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\KiwoomAccountClient.swift",
+  "view_range": [
+    48,
+    58
+  ]
+}
+
+Read , lines 394 to 430
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\KiwoomWebSocketClient.swift",
+  "view_range": [
+    394,
+    430
+  ]
+}
+
+Search for `kiwoomExchangeParam|exchangeOption|nxtEnable|_AL|SOR`
+
+Search for `exchange:|exchangeOption|effectiveRoundTripCostRate|SOR`
+
+Search for `formatChartSymbol`
+
+Read , lines 13 to 38
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\TradeCostCalculator.swift",
+  "view_range": [
+    13,
+    38
+  ]
+}
+
+Read , lines 52 to 105
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\KiwoomOrderClient.swift",
+  "view_range": [
+    52,
+    105
+  ]
+}
+
+Read , lines 130 to 175
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\KiwoomOrderClient.swift",
+  "view_range": [
+    130,
+    175
+  ]
+}
+
+Read , lines 352 to 372
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\README.md",
+  "view_range": [
+    352,
+    372
+  ]
+}
+
+주문·시세·계좌·비용 계산 경로가 서로 다른 처리 규칙을 쓰는지 추가로 확인해 전체 영향 범위를 정리하겠습니다.
+
+Search for `exchangeOption ==|case \.sor|\.sor|NXTEnabled|nxtEnable`
+
+Search for `exchangeOption`
+
+Search for `isNXTEnabled|nxtEnable`
+
+Read , lines 100 to 145
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\TradeRiskGuardEvaluator.swift",
+  "view_range": [
+    100,
+    145
+  ]
+}
+
+Read , lines 338 to 355
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\MarketScheduler.swift",
+  "view_range": [
+    338,
+    355
+  ]
+}
+
+Read , lines 650 to 730
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\SystemSettingsSheetView.swift",
+  "view_range": [
+    650,
+    730
+  ]
+}
+
+Read , lines 306 to 320
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\DashboardHeaderBarView.swift",
+  "view_range": [
+    306,
+    320
+  ]
+}
+
+Search for `SOR \(최선집행\)|TradingExchangeOption|exchangeOption`
+
+Read , lines 289 to 304
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\SystemSettingsSheetView.swift",
+  "view_range": [
+    289,
+    304
+  ]
+}
+
+핵심 차이는 확인됐습니다. 최종 답변에서는 실제 분기와 현재 구현상 주의점을 분리해 설명하겠습니다.
+
+Search for `exchangeOption:|isNXTExtendedSession|forceLimitOrder|symbol:`
+
+Read , lines 1 to 40
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\OrderRequest.swift",
+  "view_range": [
+    1,
+    40
+  ]
+}
+
+Read , lines 211 to 240
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\SystemSettingsSheetView.swift",
+  "view_range": [
+    211,
+    240
+  ]
+}
+
+Read , lines 120 to 135
+Completed with input: {
+  "path": "C:\\Users\\zion6\\OneDrive\\Documents\\bruno\\KiwoomDayTrader\\KiwoomDayTrader\\MarketScheduler.swift",
+  "view_range": [
+    120,
+    135
+  ]
+}
+
+## 결론
+
+통합(SOR)을 선택하면 앱이 **실제 거래소를 직접 분기하는 방식이 아니라**, 키움 API에 `dmst_stex_tp = "SOR"`로 전달하여 **키움의 최선집행 라우팅을 사용**합니다.
+
+아울러 로컬 종목 마스터의 `nxtEnable == "Y"`를 기준으로 통합 대상 종목에 `_AL` 접미사를 붙입니다.
+
+## 로직 변화
+
+- **주문 요청**
+  - 매수·매도·정정·취소에 모두 `SOR` 거래소 구분을 전달합니다.
+  - 예: 주문 API의 `dmst_stex_tp: "SOR"`  
+    → `KiwoomOrderClient.swift`
+  - 실제 어느 시장(KRX 또는 NXT)으로 체결될지는 키움 SOR이 결정합니다.
+
+- **실시간 시세**
+  - NXT 지원 종목은 실시간 시세 종목코드를 `005930_AL` 형식으로 구독합니다.
+  - 미지원 종목은 원래 종목코드(`005930`)를 그대로 사용합니다.
+  - → `KiwoomWebSocketClient.swift`
+
+- **분봉 및 주식 호가**
+  - 분봉 조회와 주식 호가/체결 조회에서도 NXT 지원 종목은 `_AL`을 붙입니다.
+  - 미지원 종목은 접미사 없이 조회합니다.
+  - → `KiwoomMinuteChartClient.swift`
+  - → `KiwoomStockInfoClient.swift`
+
+- **프리마켓·애프터마켓**
+  - SOR 모드에서도 NXT 프리마켓 설정을 사용할 수 있습니다.
+  - 프리마켓 구간의 자동매수는 시장가가 아니라 최우선 호가 기반 지정가로 전환될 수 있습니다.
+  - → `SystemSettingsSheetView.swift`
+  - → `MarketScheduler.swift`
+
+- **거래비용 추정**
+  - SOR에서는 KRX 요율과 NXT 요율 중 더 낮은 요율을 선택해 추정 왕복 비용을 계산합니다.
+  - 실제 체결 시장에 따른 비용이 아니라 **최저 비용 추정치**입니다.
+  - → `TradeCostCalculator.swift`
+
+- **계좌 조회**
+  - 계좌평가 API는 SOR 모드에서도 내부적으로 `KRX` 조회 파라미터를 사용합니다.
+  - → `TradingExchangeOption.swift`
+  - → `KiwoomAccountClient.swift`
+
+## 구현상 주의점
+
+- SOR 모드의 NXT 지원 종목 가드가 완전하지 않습니다.
+  - 현재 매수 차단 가드는 `거래소가 NXT 또는 연장 세션인 경우`에만 동작합니다.
+  - 일반 정규장에서 SOR를 선택해도 NXT 미지원 종목 차단은 적용되지 않습니다.
+  - → `TradeRiskGuardEvaluator.swift`
+
+- 애프터마켓에서 `_AL`을 붙여 조회해도 실제로는 KRX 데이터만 수신된 사례가 확인됐습니다.
+  - → `README.md`
+
+따라서 현재 구현의 SOR는 **키움 API에 통합 주문을 요청하고 통합 시세 종목코드를 우선 사용하는 모드**이며, 앱 내부가 직접 가장 유리한 거래소를 계산해 분할 주문하는 구조는 아닙니다.
+
+질문: bruno로 확인한 바에 따르면 boby json에는 그냥 6자리 종목코드를 넣고 url의 query pamameter에 통합 SOR(종목코드_AL)을(예를 들면 url/stk_cd=005630_AL)을 하면 NXT+KRX 합산정보가 나옵니다. 앱 알고리즘에는 구현되지 않았네요
+답변:
+맞습니다. 현재 앱의 `ka10004` 구현은 Bruno에서 확인된 방식과 다릅니다.
+
+## 현재 앱
+
+- JSON 바디: `"stk_cd": "005930_AL"`
+- URL: `/api/dostk/mrkcond`
+- `_AL` 접미사가 바디에만 전달됨
+
+## Bruno에서 확인된 방식
+
+- URL query parameter:
+  ```text
+  /api/dostk/mrkcond?stk_cd=005930_AL
+  ```
+- JSON 바디:
+  ```json
+  {
+    "stk_cd": "005930"
+  }
+  ```
+
+현재 구현은 별도 바꾸지 않고 `_AL`을 응답 종목 식별자로 사용한 형태라, 통합 호가 대신 KRX 또는 불완전한 정보만 받을 가능성이 있습니다.
+
+## 필요한 수정 방향
+
+현재 `fetchOrderBookSnapshot`의 요청 구성을 다음과 같이 분리해야 합니다.
+
+```swift
+let resolved = await resolveExchangeQualifiedSymbol(symbol)
+let cleanSymbol = resolved.clean
+let apiSymbol = resolved.apiSymbol
+```
+
+`ka10004` 호출 시:
+
+```swift
+var components = URLComponents(
+    url: baseURL + "/api/dostk/mrkcond",
+    resolvingAgainstBaseURL: false
+)!
+
+components.queryItems = [
+    URLQueryItem(name: "stk_cd", value: apiSymbol)
+]
+
+var req = URLRequest(url: components.url!)
+req.httpMethod = "POST"
+req.setValue("application/json;charset=UTF-8",
+             forHTTPHeaderField: "Content-Type")
+req.setValue("Bearer \(token)",
+             forHTTPHeaderField: "authorization")
+req.setValue("ka10004", forHTTPHeaderField: "api-id")
+req.setValue("N", forHTTPHeaderField: "cont-yn")
+req.setValue("", forHTTPHeaderField: "next-key")
+
+req.httpBody = try? JSONSerialization.data(
+    withJSONObject: ["stk_cd": cleanSymbol]
+)
+```
+
+즉:
+
+- `cleanSymbol`: 바디의 기본 6자리 종목코드
+- `apiSymbol`: URL의 `_AL` 또는 `_NX` 통합 종목코드
+- SOR에서는 `?stk_cd=005930_AL`, 바디는 `{"stk_cd":"005930"}`
+- NXT에서는 `?stk_cd=005930_NX`, 바디는 `{"stk_cd":"005930"}`
+- KRX에서는 query와 바디 모두 `005930`
+
+또한 현재 장중 호출 생략 로직도 확인이 필요합니다.
+
+```swift
+평일 08:00~20:00이면 ka10004 호출 생략
+```
+
+이 시간대에는 `0D`가 통합 호가를 제공할 수 있으므로, Bruno로 확인한 query parameter 방식은 주로 장외 호가 복원용 `ka10004` 호출에 적용되지만 실시간 모드의 `0D` 처리와도 통합 규칙을 맞춰야 합니다.
+
+핵심은 명확합니다. 현재 앱에는 `_AL`의 통합 SOR를 `URL query parameter`와 `JSON 바디의 6자리 코드`로 분리해서 전달하는 로직이 구현되지 않았습니다.
