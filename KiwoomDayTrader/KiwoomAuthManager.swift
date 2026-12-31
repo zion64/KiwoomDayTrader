@@ -1,11 +1,12 @@
 // [KiwoomAuthManager.swift - 블럭 1/3]
 // ============================================================================
 // 파일명: KiwoomAuthManager.swift
-// 설명: 키움 REST API OAuth 접근 토큰 발급(au10001) 응답 파싱, 동시 요청 합류(In-Flight Coalescing · 429 차단) 및 로그 기록 모듈
+// 설명: 키움 REST API OAuth 접근 토큰 발급(au10001) 응답 파싱, 동시 요청 합류(In-Flight Coalescing · 429 차단) 및 기본 로그 기록 모듈
 // 변경이력:
 // 1. 2026-12-25 19:40, 키움 REST API OAuth 접근 토큰 발급(au10001) 응답 파싱 및 HTML 점검 응답 안내
 // 2. 2026-12-26 23:05, API 호출기록 로깅 스위치 활성 시 토큰 발급 최종 URL(baseURL + endpoint) 및 응답 로그 기록 추가
 // 3. 2026-12-30 02:14, actor 재진입으로 인한 동시 au10001 중복 호출(HTTP 429) 원천 차단을 위해 inFlightRefreshTask 합류 및 1.2초 최소 호출 간격 가드 추가
+// 4. 2026-12-31 10:45, 디버깅 스위치 ON/OFF 무관하게 au10001 토큰 발급 호출·응답을 기본 로깅 대상으로 항상 전달하도록 개선
 // ============================================================================
 
 import Foundation
@@ -111,7 +112,7 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         ]
         urlRequest.httpBody = try JSONSerialization.data(withJSONObject: payload)
         
-        emitApiLogIfEnabled(
+        emitTokenCallLog(
             message: "[REST 호출] POST \(url.absoluteString) | api-id:au10001 | grant_type:client_credentials",
             isError: false
         )
@@ -124,7 +125,7 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             let rawText = String(data: data, encoding: .utf8) ?? "비정형 응답"
             let htmlTitle = extractHTMLTitle(from: rawText) ?? String(rawText.prefix(100))
-            emitApiLogIfEnabled(
+            emitTokenCallLog(
                 message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode) 비정형/HTML 응답 [\(htmlTitle)]",
                 isError: true
             )
@@ -139,7 +140,7 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         let returnMsg = (json["return_msg"] as? String) ?? ""
         if returnCode != 0 {
             let errMsg = returnMsg.isEmpty ? "인증 오류 코드 \(returnCode)" : returnMsg
-            emitApiLogIfEnabled(
+            emitTokenCallLog(
                 message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), code:\(returnCode), msg:\(errMsg)",
                 isError: true
             )
@@ -152,7 +153,7 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         
         guard let accessToken = json["token"] as? String, !accessToken.isEmpty else {
             let errMsg = returnMsg.isEmpty ? "응답에 token 필드가 없습니다" : returnMsg
-            emitApiLogIfEnabled(
+            emitTokenCallLog(
                 message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), token 누락: \(errMsg)",
                 isError: true
             )
@@ -164,7 +165,7 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         }
         
         let expiresDt = (json["expires_dt"] as? String) ?? "-"
-        emitApiLogIfEnabled(
+        emitTokenCallLog(
             message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), code:0, 만료:\(expiresDt)",
             isError: false
         )
@@ -174,11 +175,11 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         return accessToken
     }
     
-    private func emitApiLogIfEnabled(message: String, isError: Bool) {
-        guard SystemSettingsStore.current.enableApiCallLogging else { return }
+    /// 디버깅 스위치 ON/OFF 무관하게 au10001 토큰 발급 로그를 기본 로깅 대상으로 항상 전달하는 헬퍼 메서드
+    private func emitTokenCallLog(message: String, isError: Bool) {
         apiLogCallback?(nil, message, isError)
     }
-      
+    
     private func extractHTMLTitle(from html: String) -> String? {
         guard let startRange = html.range(of: "<title>", options: .caseInsensitive),
               let endRange = html.range(of: "</title>", options: .caseInsensitive, range: startRange.upperBound..<html.endIndex) else {

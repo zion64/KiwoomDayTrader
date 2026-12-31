@@ -1,12 +1,13 @@
 // [OrderExecutionOrchestrator.swift - 블럭 1/14]
 // ============================================================================
 // 파일명: OrderExecutionOrchestrator.swift
-// 설명: 원자적 주문 잠금, REST 주문 접수 vs 실시간 체결통보(00/04) 분리, 호가 기반 미체결 매수 취소(kt10003)·손절 1호가 정정(kt10002) 전담 오케스트레이터 모듈
+// 설명: 원자적 주문 잠금, REST 주문 접수 vs 실시간 체결통보(00/04) 분리, 호가 기반 미체결 매수 취소(kt10003)·손절 1호가 정정(kt10002) 및 영구 감사 로깅 전담 모듈
 // 변경이력:
 // 1. 2026-12-29 19:45, AutoTradingCoordinator에서 주문 집행·잔고 동기화·세후손익 계산·중복발주 방지 책임을 독립 객체로 분리
 // 2. 2026-12-29 23:28, 주문 접수(OrderResult)와 실제 체결(00/04) 분리, 원자적 tryAcquireOrderLock 적용 및 00 통보 기반 매매일지·손익 확정으로 결함 수정
 // 3. 2026-12-29 23:37, OrderResult.orderNumber 옵셔널 언래핑(result.orderNumber ?? "") 적용
 // 4. 2026-12-30 01:48, 시간 경과 변수 배제 — 지정가 매수 2호가 이상 상승 이탈 시 즉시 취소(kt10003), 손익분기점 아래 지정가 손절매도 미체결 시 즉시 현재가 1호가 아래 정정(kt10002) 추가
+// 5. 2026-12-31 10:32, 2계층 로깅 정책 반영 — 모든 주문요청·정정·취소·거부·오류 및 체결응답 로그에 persistToAudit: true 명시
 // ============================================================================
 
 import Foundation
@@ -54,7 +55,6 @@ final class OrderExecutionOrchestrator: ObservableObject {
         self.scheduler = scheduler
         self.isSimulationMode = isSimulationMode
     }
-    
     // [OrderExecutionOrchestrator.swift - 블럭 2/14]
     /// 매도 체결 완료 시 상위 일일 손실 한도 평가를 호출하기 위한 콜백을 등록하는 메서드
     func setOnSellCompletedCallback(_ callback: (() async -> Void)?) {
@@ -87,10 +87,9 @@ final class OrderExecutionOrchestrator: ObservableObject {
             nameResolver.registerKnownNames(discoveredNames)
             await stateActor.syncHoldings(from: summary.holdings)
         } catch {
-            journalService.appendLog(level: .error, message: "계좌 평가현황 조회 실패: " + error.localizedDescription)
+            journalService.appendLog(level: .error, message: "계좌 평가현황 조회 실패: " + error.localizedDescription, persistToAudit: false)
         }
     }
-    
     // [OrderExecutionOrchestrator.swift - 블럭 3/14]
     /// WebSocket 실시간 주문체결(00)·잔고(04) 통보 수신 시 실제 체결 델타만큼 매매일지·손익·알림·잔고를 확정하는 메서드
     func handleExecutionNotice(_ notice: OrderExecutionNotice) async {
@@ -131,7 +130,8 @@ final class OrderExecutionOrchestrator: ObservableObject {
                     journalService.appendLog(
                         level: .trade,
                         symbol: notice.symbol,
-                        message: "⚡️ [WS 매수 체결 확정] " + qtyText + "주 @ " + priceText + (fillResult.isFullyFilled ? " (전량체결)" : " (부분체결)")
+                        message: "⚡️ [WS 매수 체결 확정] " + qtyText + "주 @ " + priceText + (fillResult.isFullyFilled ? " (전량체결)" : " (부분체결)"),
+                        persistToAudit: true
                     )
                     TradeNotificationService.shared.notify(
                         category: .buyExecuted,
@@ -154,7 +154,8 @@ final class OrderExecutionOrchestrator: ObservableObject {
                     journalService.appendLog(
                         level: .trade,
                         symbol: notice.symbol,
-                        message: "⚡️ [WS 매도 체결 확정] " + qtyText + "주 @ " + priceText + ", 세후 " + pnlText + (fillResult.isFullyFilled ? " (전량체결)" : " (부분체결)")
+                        message: "⚡️ [WS 매도 체결 확정] " + qtyText + "주 @ " + priceText + ", 세후 " + pnlText + (fillResult.isFullyFilled ? " (전량체결)" : " (부분체결)"),
+                        persistToAudit: true
                     )
                     TradeNotificationService.shared.notify(
                         category: netPnL >= 0 ? .sellProfitExecuted : .sellLossExecuted,
@@ -168,7 +169,6 @@ final class OrderExecutionOrchestrator: ObservableObject {
                 recentOrderDispatchTimestamp.removeValue(forKey: notice.symbol)
             }
         }
-        
         // [OrderExecutionOrchestrator.swift - 블럭 4/14]
         var updatedHoldings = accountSummary.holdings
         let currentPrice = feedProcessor.latestKnownPrice(for: notice.symbol)
@@ -210,7 +210,6 @@ final class OrderExecutionOrchestrator: ObservableObject {
         )
         await stateActor.syncHoldings(from: updatedHoldings)
     }
-    
     // [OrderExecutionOrchestrator.swift - 블럭 5/14]
     /// 실시간 틱 수신 시 미체결 지정가 주문의 호가 위치를 검사하여 매수 2호가 이탈 취소(kt10003) 및 손익분기점 아래 손절 1호가 정정(kt10002)을 실행하는 메서드
     func manageOpenOrderOnTickPrice(symbol: String, currentPrice: Int) async {
@@ -235,7 +234,8 @@ final class OrderExecutionOrchestrator: ObservableObject {
                 journalService.appendLog(
                     level: .trade,
                     symbol: symbol,
-                    message: "🚫 [매수 2호가 이탈 즉시취소(kt10003)] 주문가 " + ordPriceText + " → 현재가 " + curPriceText + " (잔량 " + CurrencyFormatter.formatDecimal(cancelQty) + "주 취소)"
+                    message: "🚫 [매수 2호가 이탈 즉시취소(kt10003)] 주문가 " + ordPriceText + " → 현재가 " + curPriceText + " (잔량 " + CurrencyFormatter.formatDecimal(cancelQty) + "주 취소)",
+                    persistToAudit: true
                 )
                 do {
                     let canceled = try await orderExecutor.cancelOrder(
@@ -246,13 +246,13 @@ final class OrderExecutionOrchestrator: ObservableObject {
                     if canceled {
                         await stateActor.completeOrderCancellation(for: symbol)
                         recentOrderDispatchTimestamp.removeValue(forKey: symbol)
-                        journalService.appendLog(level: .trade, symbol: symbol, message: "✔️ 미체결 매수주문 취소 완료 (주문번호:" + locked.orderNumber + ")")
+                        journalService.appendLog(level: .trade, symbol: symbol, message: "✔️ 미체결 매수주문 취소 완료 (주문번호:" + locked.orderNumber + ")", persistToAudit: true)
                     } else {
                         await stateActor.releaseOrderLock(for: symbol)
                     }
                 } catch {
                     await stateActor.releaseOrderLock(for: symbol)
-                    journalService.appendLog(level: .error, symbol: symbol, message: "미체결 매수주문 취소 오류: " + error.localizedDescription)
+                    journalService.appendLog(level: .error, symbol: symbol, message: "미체결 매수주문 취소 오류: " + error.localizedDescription, persistToAudit: true)
                 }
             }
             // [OrderExecutionOrchestrator.swift - 블럭 6/14]
@@ -279,7 +279,8 @@ final class OrderExecutionOrchestrator: ObservableObject {
             journalService.appendLog(
                 level: .trade,
                 symbol: symbol,
-                message: "⚡️ [손절 1호가 추격정정(kt10002)] 손익분기(" + beText + ") 하회 · " + oldText + " → " + newText + " (" + CurrencyFormatter.formatDecimal(modQty) + "주)"
+                message: "⚡️ [손절 1호가 추격정정(kt10002)] 손익분기(" + beText + ") 하회 · " + oldText + " → " + newText + " (" + CurrencyFormatter.formatDecimal(modQty) + "주)",
+                persistToAudit: true
             )
             do {
                 if let newOrderNo = try await orderExecutor.modifyOrder(
@@ -293,13 +294,13 @@ final class OrderExecutionOrchestrator: ObservableObject {
                         newOrderNumber: newOrderNo,
                         newPrice: targetModifyPrice
                     )
-                    journalService.appendLog(level: .trade, symbol: symbol, message: "✔️ 손절 지정가 정정 완료 (" + newText + ", 주문번호:" + newOrderNo + ")")
+                    journalService.appendLog(level: .trade, symbol: symbol, message: "✔️ 손절 지정가 정정 완료 (" + newText + ", 주문번호:" + newOrderNo + ")", persistToAudit: true)
                 } else {
                     await stateActor.releaseOrderLock(for: symbol)
                 }
             } catch {
                 await stateActor.releaseOrderLock(for: symbol)
-                journalService.appendLog(level: .error, symbol: symbol, message: "손절 지정가 정정 오류: " + error.localizedDescription)
+                journalService.appendLog(level: .error, symbol: symbol, message: "손절 지정가 정정 오류: " + error.localizedDescription, persistToAudit: true)
             }
         }
     }
@@ -316,6 +317,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
         default: return 1_000
         }
     }
+    
     // [OrderExecutionOrchestrator.swift - 블럭 7/14]
     /// 검증된 자동매매 매수 시그널에 대해 원자적 잠금 후 주문 접수(실전) 또는 즉시 체결(시뮬레이션)을 실행하는 메서드
     func executeAutoBuySignal(
@@ -357,7 +359,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
                     return
                 }
                 throttledGuardLogTime[symbol] = now
-                journalService.appendLog(level: .warning, symbol: symbol, message: blockReason)
+                journalService.appendLog(level: .warning, symbol: symbol, message: blockReason, persistToAudit: false)
             }
             return
             
@@ -372,21 +374,23 @@ final class OrderExecutionOrchestrator: ObservableObject {
             )
             guard let request = built.request else {
                 if let msg = built.rejectionMessage {
-                    journalService.appendLog(level: .warning, symbol: symbol, message: msg)
+                    journalService.appendLog(level: .warning, symbol: symbol, message: msg, persistToAudit: false)
                 }
                 return
             }
             
             guard await stateActor.tryAcquireOrderLock(for: symbol) else { return }
             recentOrderDispatchTimestamp[symbol] = Date()
-            journalService.appendLog(level: .signal, symbol: symbol, message: "매수 시그널 포착: " + reason)
+            journalService.appendLog(level: .signal, symbol: symbol, message: "매수 시그널 포착: " + reason, persistToAudit: false)
+            
             // [OrderExecutionOrchestrator.swift - 블럭 8/14]
             let priceText = CurrencyFormatter.formatKRW(price)
             let qtyText = CurrencyFormatter.formatDecimal(quantity)
             journalService.appendLog(
                 level: .trade,
                 symbol: symbol,
-                message: "📤 매수 주문 전송 (지정가 " + qtyText + "주 @ " + priceText + ", " + request.exchangeOption.rawValue + ")"
+                message: "📤 매수 주문 전송 (지정가 " + qtyText + "주 @ " + priceText + ", " + request.exchangeOption.rawValue + ")",
+                persistToAudit: true
             )
             
             do {
@@ -409,7 +413,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
                             reason: reason
                         )
                         journalService.appendExecutionRecord(record)
-                        journalService.appendLog(level: .trade, symbol: symbol, message: "매수 주문 체결 성공 (" + qtyText + "주 @ " + priceText + ")")
+                        journalService.appendLog(level: .trade, symbol: symbol, message: "매수 주문 체결 성공 (" + qtyText + "주 @ " + priceText + ")", persistToAudit: true)
                         TradeNotificationService.shared.notify(
                             category: .buyExecuted,
                             title: "📈 매수 체결: " + stockTitle,
@@ -437,21 +441,23 @@ final class OrderExecutionOrchestrator: ObservableObject {
                         journalService.appendLog(
                             level: .trade,
                             symbol: symbol,
-                            message: "📩 매수 주문 접수 완료 (" + qtyText + "주 @ " + priceText + ordNoTag + ") - WS 체결통보(00) 대기중"
+                            message: "📩 매수 주문 접수 완료 (" + qtyText + "주 @ " + priceText + ordNoTag + ") - WS 체결통보(00) 대기중",
+                            persistToAudit: true
                         )
                     }
                 } else {
                     recentOrderDispatchTimestamp.removeValue(forKey: symbol)
                     await stateActor.releaseOrderLock(for: symbol)
-                    journalService.appendLog(level: .error, symbol: symbol, message: "매수 주문 거부: " + result.message)
+                    journalService.appendLog(level: .error, symbol: symbol, message: "매수 주문 거부: " + result.message, persistToAudit: true)
                 }
             } catch {
                 recentOrderDispatchTimestamp.removeValue(forKey: symbol)
                 await stateActor.releaseOrderLock(for: symbol)
-                journalService.appendLog(level: .error, symbol: symbol, message: "매수 주문 오류: " + error.localizedDescription)
+                journalService.appendLog(level: .error, symbol: symbol, message: "매수 주문 오류: " + error.localizedDescription, persistToAudit: true)
             }
         }
     }
+    
     // [OrderExecutionOrchestrator.swift - 블럭 9/14]
     /// 검증된 자동매매 매도 시그널에 대해 원자적 잠금 후 주문 접수(실전) 또는 즉시 체결(시뮬레이션)을 실행하는 메서드
     func executeAutoSellSignal(
@@ -476,14 +482,15 @@ final class OrderExecutionOrchestrator: ObservableObject {
         guard await stateActor.tryAcquireOrderLock(for: symbol) else { return }
         
         let avgBuyPrice = accountSummary.holdings.first { $0.symbol == symbol }?.averageBuyPrice ?? price
-        journalService.appendLog(level: .signal, symbol: symbol, message: "매도 시그널 포착: " + reason)
+        journalService.appendLog(level: .signal, symbol: symbol, message: "매도 시그널 포착: " + reason, persistToAudit: false)
         
         let priceText = CurrencyFormatter.formatKRW(price)
         let qtyText = CurrencyFormatter.formatDecimal(currentQty)
         journalService.appendLog(
             level: .trade,
             symbol: symbol,
-            message: "📤 매도 주문 전송 (지정가 " + qtyText + "주 @ " + priceText + ", " + request.exchangeOption.rawValue + ")"
+            message: "📤 매도 주문 전송 (지정가 " + qtyText + "주 @ " + priceText + ", " + request.exchangeOption.rawValue + ")",
+            persistToAudit: true
         )
         
         do {
@@ -502,7 +509,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
                     )
                     let stockTitle = nameResolver.displayName(for: symbol)
                     let pnlText = CurrencyFormatter.formatSignedKRW(netPnL)
-                    journalService.appendLog(level: .trade, symbol: symbol, message: "매도 주문 체결 성공 (" + qtyText + "주 @ " + priceText + ", 세후 " + pnlText + ")")
+                    journalService.appendLog(level: .trade, symbol: symbol, message: "매도 주문 체결 성공 (" + qtyText + "주 @ " + priceText + ", 세후 " + pnlText + ")", persistToAudit: true)
                     TradeNotificationService.shared.notify(
                         category: netPnL >= 0 ? .sellProfitExecuted : .sellLossExecuted,
                         title: netPnL >= 0 ? "💰 익절 매도 체결: " + stockTitle : "📉 손절/청산 체결: " + stockTitle,
@@ -531,18 +538,20 @@ final class OrderExecutionOrchestrator: ObservableObject {
                     journalService.appendLog(
                         level: .trade,
                         symbol: symbol,
-                        message: "📩 매도 주문 접수 완료 (" + qtyText + "주 @ " + priceText + ordNoTag + ") - WS 체결통보(00) 대기중"
+                        message: "📩 매도 주문 접수 완료 (" + qtyText + "주 @ " + priceText + ordNoTag + ") - WS 체결통보(00) 대기중",
+                        persistToAudit: true
                     )
                 }
             } else {
                 await stateActor.releaseOrderLock(for: symbol)
-                journalService.appendLog(level: .error, symbol: symbol, message: "매도 주문 거부: " + result.message)
+                journalService.appendLog(level: .error, symbol: symbol, message: "매도 주문 거부: " + result.message, persistToAudit: true)
             }
         } catch {
             await stateActor.releaseOrderLock(for: symbol)
-            journalService.appendLog(level: .error, symbol: symbol, message: "매도 주문 오류: " + error.localizedDescription)
+            journalService.appendLog(level: .error, symbol: symbol, message: "매도 주문 오류: " + error.localizedDescription, persistToAudit: true)
         }
     }
+    
     // [OrderExecutionOrchestrator.swift - 블럭 10/14]
     /// 개별 종목 카드에서 지정가 또는 시장가 수동 매수·매도 주문을 원자적 잠금 후 실행하는 메서드
     func placeManualOrder(
@@ -555,14 +564,14 @@ final class OrderExecutionOrchestrator: ObservableObject {
         onSellCompleted: () async -> Void
     ) async {
         guard quantity > 0 else {
-            journalService.appendLog(level: .warning, symbol: symbol, message: "수동 주문 거부: 주문 수량은 1주 이상이어야 합니다.")
+            journalService.appendLog(level: .warning, symbol: symbol, message: "수동 주문 거부: 주문 수량은 1주 이상이어야 합니다.", persistToAudit: false)
             return
         }
         
         let currentPrice = feedProcessor.latestKnownPrice(for: symbol) ?? price
         let effectivePrice = (orderType == .market) ? currentPrice : price
         guard effectivePrice > 0 else {
-            journalService.appendLog(level: .warning, symbol: symbol, message: "수동 주문 거부: 유효한 주문 단가가 없습니다.")
+            journalService.appendLog(level: .warning, symbol: symbol, message: "수동 주문 거부: 유효한 주문 단가가 없습니다.", persistToAudit: false)
             return
         }
         
@@ -575,13 +584,13 @@ final class OrderExecutionOrchestrator: ObservableObject {
                 if requiredAmount > accountSummary.depositAmount {
                     let reqText = CurrencyFormatter.formatKRW(requiredAmount)
                     let depText = CurrencyFormatter.formatKRW(accountSummary.depositAmount)
-                    journalService.appendLog(level: .warning, symbol: symbol, message: "수동 매수 거부 (미수차단): 주문금액 " + reqText + " > 주문가능 예수금 " + depText)
+                    journalService.appendLog(level: .warning, symbol: symbol, message: "수동 매수 거부 (미수차단): 주문금액 " + reqText + " > 주문가능 예수금 " + depText, persistToAudit: false)
                     return
                 }
             }
         } else {
             guard currentQty >= quantity else {
-                journalService.appendLog(level: .warning, symbol: symbol, message: "수동 매도 거부: 매도 가능 보유수량(" + CurrencyFormatter.formatDecimal(currentQty) + "주) 부족")
+                journalService.appendLog(level: .warning, symbol: symbol, message: "수동 매도 거부: 매도 가능 보유수량(" + CurrencyFormatter.formatDecimal(currentQty) + "주) 부족", persistToAudit: false)
                 return
             }
         }
@@ -596,13 +605,13 @@ final class OrderExecutionOrchestrator: ObservableObject {
         )
         guard let request = built.request else {
             if let msg = built.rejectionMessage {
-                journalService.appendLog(level: .warning, symbol: symbol, message: msg)
+                journalService.appendLog(level: .warning, symbol: symbol, message: msg, persistToAudit: false)
             }
             return
         }
         
         guard await stateActor.tryAcquireOrderLock(for: symbol) else {
-            journalService.appendLog(level: .warning, symbol: symbol, message: "수동 주문 보류: 이미 처리 중이거나 미체결 주문이 대기 중입니다.")
+            journalService.appendLog(level: .warning, symbol: symbol, message: "수동 주문 보류: 이미 처리 중이거나 미체결 주문이 대기 중입니다.", persistToAudit: false)
             return
         }
         
@@ -619,7 +628,8 @@ final class OrderExecutionOrchestrator: ObservableObject {
         journalService.appendLog(
             level: .trade,
             symbol: symbol,
-            message: "📤 수동 " + sideTag + " 주문 전송 (" + typeTag + " " + qtyStr + "주 @ " + priceStr + ", " + request.exchangeOption.rawValue + ")"
+            message: "📤 수동 " + sideTag + " 주문 전송 (" + typeTag + " " + qtyStr + "주 @ " + priceStr + ", " + request.exchangeOption.rawValue + ")",
+            persistToAudit: true
         )
         
         do {
@@ -644,7 +654,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
                             reason: reasonText
                         )
                         journalService.appendExecutionRecord(record)
-                        journalService.appendLog(level: .trade, symbol: symbol, message: "👆 수동 매수 체결 (" + typeTag + " " + qtyText + "주 @ " + priceText + ")")
+                        journalService.appendLog(level: .trade, symbol: symbol, message: "👆 수동 매수 체결 (" + typeTag + " " + qtyText + "주 @ " + priceText + ")", persistToAudit: true)
                         TradeNotificationService.shared.notify(
                             category: .buyExecuted,
                             title: "📈 수동 매수 체결: " + stockTitle,
@@ -662,7 +672,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
                             chartCandleTimestamp: candleTime
                         )
                         let pnlText = CurrencyFormatter.formatSignedKRW(netPnL)
-                        journalService.appendLog(level: .trade, symbol: symbol, message: "👆 수동 매도 체결 (" + typeTag + " " + qtyText + "주 @ " + priceText + ", 세후 " + pnlText + ")")
+                        journalService.appendLog(level: .trade, symbol: symbol, message: "👆 수동 매도 체결 (" + typeTag + " " + qtyText + "주 @ " + priceText + ", 세후 " + pnlText + ")", persistToAudit: true)
                         TradeNotificationService.shared.notify(
                             category: netPnL >= 0 ? .sellProfitExecuted : .sellLossExecuted,
                             title: netPnL >= 0 ? "💰 수동 매도 익절: " + stockTitle : "📉 수동 매도 청산: " + stockTitle,
@@ -673,7 +683,6 @@ final class OrderExecutionOrchestrator: ObservableObject {
                     if side == .sell {
                         await onSellCompleted()
                     }
-                    
                     // [OrderExecutionOrchestrator.swift - 블럭 12/14]
                 } else {
                     let resolvedOrderNo = result.orderNumber ?? ""
@@ -696,23 +705,23 @@ final class OrderExecutionOrchestrator: ObservableObject {
                     journalService.appendLog(
                         level: .trade,
                         symbol: symbol,
-                        message: "📩 수동 " + sideTag + " 주문 접수 완료 (" + typeTag + " " + qtyStr + "주 @ " + priceStr + ordNoTag + ") - WS 체결통보(00) 대기중"
+                        message: "📩 수동 " + sideTag + " 주문 접수 완료 (" + typeTag + " " + qtyStr + "주 @ " + priceStr + ordNoTag + ") - WS 체결통보(00) 대기중",
+                        persistToAudit: true
                     )
                 }
             } else {
                 await stateActor.releaseOrderLock(for: symbol)
-                journalService.appendLog(level: .error, symbol: symbol, message: "수동 주문 거부: " + result.message)
+                journalService.appendLog(level: .error, symbol: symbol, message: "수동 주문 거부: " + result.message, persistToAudit: true)
             }
         } catch {
             await stateActor.releaseOrderLock(for: symbol)
-            journalService.appendLog(level: .error, symbol: symbol, message: "수동 주문 오류: " + error.localizedDescription)
+            journalService.appendLog(level: .error, symbol: symbol, message: "수동 주문 오류: " + error.localizedDescription, persistToAudit: true)
         }
     }
-    
     // [OrderExecutionOrchestrator.swift - 블럭 13/14]
     /// 현재 보유 중인 모든 포지션을 시장가 일괄 매도 청산하는 메서드
     func liquidateAllPositions() async {
-        journalService.appendLog(level: .warning, message: "보유 종목 일괄 시장가 청산 시작")
+        journalService.appendLog(level: .warning, message: "보유 종목 일괄 시장가 청산 시작", persistToAudit: true)
         let holdings = await stateActor.getAllHoldings()
         let exchangeOpt = SystemSettingsStore.current.exchangeOption
         for (symbol, quantity) in holdings where quantity > 0 {
@@ -733,7 +742,8 @@ final class OrderExecutionOrchestrator: ObservableObject {
             journalService.appendLog(
                 level: .trade,
                 symbol: symbol,
-                message: "📤 일괄 청산 매도 주문 전송 (시장가 " + CurrencyFormatter.formatDecimal(quantity) + "주, " + exchangeOpt.rawValue + ")"
+                message: "📤 일괄 청산 매도 주문 전송 (시장가 " + CurrencyFormatter.formatDecimal(quantity) + "주, " + exchangeOpt.rawValue + ")",
+                persistToAudit: true
             )
             do {
                 let result = try await orderExecutor.placeOrder(request)
@@ -750,7 +760,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
                             chartCandleTimestamp: candleTime
                         )
                         await refreshAccountSummary()
-                        journalService.appendLog(level: .trade, symbol: symbol, message: "일괄 청산 체결 완료 (" + CurrencyFormatter.formatDecimal(quantity) + "주)")
+                        journalService.appendLog(level: .trade, symbol: symbol, message: "일괄 청산 체결 완료 (" + CurrencyFormatter.formatDecimal(quantity) + "주)", persistToAudit: true)
                     } else {
                         let resolvedOrderNo = result.orderNumber ?? ""
                         let openOrder = PendingAcceptedOrder(
@@ -769,19 +779,18 @@ final class OrderExecutionOrchestrator: ObservableObject {
                         )
                         await stateActor.registerAcceptedOpenOrder(openOrder)
                         let ordNoTag = resolvedOrderNo.isEmpty ? "" : " · 주문번호:" + resolvedOrderNo
-                        journalService.appendLog(level: .trade, symbol: symbol, message: "📩 일괄 청산 주문 접수 완료" + ordNoTag + " - WS 체결통보(00) 대기중")
+                        journalService.appendLog(level: .trade, symbol: symbol, message: "📩 일괄 청산 주문 접수 완료" + ordNoTag + " - WS 체결통보(00) 대기중", persistToAudit: true)
                     }
                 } else {
                     await stateActor.releaseOrderLock(for: symbol)
-                    journalService.appendLog(level: .error, symbol: symbol, message: "일괄 청산 실패: " + result.message)
+                    journalService.appendLog(level: .error, symbol: symbol, message: "일괄 청산 실패: " + result.message, persistToAudit: true)
                 }
             } catch {
                 await stateActor.releaseOrderLock(for: symbol)
-                journalService.appendLog(level: .error, symbol: symbol, message: "일괄 청산 통신 오류: " + error.localizedDescription)
+                journalService.appendLog(level: .error, symbol: symbol, message: "일괄 청산 통신 오류: " + error.localizedDescription, persistToAudit: true)
             }
         }
     }
-    
     // [OrderExecutionOrchestrator.swift - 블럭 14/14]
     /// 매도 체결 건의 세후 실현손익과 수익률을 계산하여 매매 기록에 추가하는 헬퍼 메서드
     @discardableResult
@@ -829,4 +838,3 @@ final class OrderExecutionOrchestrator: ObservableObject {
         )
     }
 }
-
