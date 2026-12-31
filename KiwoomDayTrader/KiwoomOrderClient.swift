@@ -126,7 +126,7 @@ actor KiwoomOrderClient: OrderExecutingProtocol {
         )
     }
     // [KiwoomOrderClient.swift - 블럭 3/3]
-    /// 미체결 지정가 주문을 새 단가로 정정하는 메서드 (kt10002) - 성공 시 새 주문번호 반환
+    ///정정주문: 미체결 지정가 주문을 새 단가로 정정하는 메서드 (kt10002) - 성공 시 새 주문번호 반환
     func modifyOrder(orderNumber: String, symbol: String, quantity: Int, newPrice: Int) async throws -> String? {
         let token = try await authManager.getValidToken()
         let baseURL = KiwoomConfig.baseURL(isMockTrading: isMockTrading)
