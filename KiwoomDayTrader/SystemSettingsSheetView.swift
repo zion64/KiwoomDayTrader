@@ -1,7 +1,7 @@
-// [SystemSettingsSheetView.swift - 블럭 1/6]
+// [SystemSettingsSheetView.swift - 블럭 1/8]
 // ============================================================================
 // 파일명: SystemSettingsSheetView.swift
-// 설명: 5개 기능별 탭(거래소·NXT 프리/애프터마켓 / 키움 API / 청산정책·휴장일 / KRX·NXT 거래비용 / 백업·복원) 설정 시트 모듈
+// 설명: 5개 기능별 탭(거래소·NXT / 키움 API 서버·동적 1:N 엔드포인트:TR 관리 / 청산정책·휴장일 / 거래비용 / 백업·복원) 설정 시트 모듈
 // 변경이력:
 // 1. 2026-12-26 00:48, 거래소(KRX/NXT/SOR), NXT 프리마켓(08:00~08:50) 옵션, 서버 URL 및 전체 백업·복원 지원
 // 2. 2026-12-26 21:58, 'API 호출기록 로깅' 스위치 UI 추가 (조립된 전체 URL 및 요청·응답 시스템 로그 기록 제어)
@@ -14,6 +14,7 @@
 // 9. 2026-12-27 13:58, macOS .sheet NSWindow에 .resizable 스타일 마스크를 직접 부여하는 ResizableSheetWindowAccessor 적용
 // 10. 2026-12-27 15:30, NXT 애프터마켓(15:40~20:00) 설정 스위치 및 KRX / NXT(메이커 지정가 vs 테이커 시장가) 별도 왕복 거래비용률 입력 UI 추가
 // 11. 2026-12-29 18:53, 거래소 개장·마감 시각은 키움 WebSocket 0s(장시작시간) 실시간 스트림으로 자동 동기화하고 설정 UI에는 사용자 청산 정책만 유지
+// 12. 2026-12-31 17:24, 고정 5개 엔드포인트 필드를 KiwoomEndpoints.json 기반 1:N(엔드포인트:TR, 단일 TR 유일 소속 보장) 동적 레코드 추가·수정·삭제 UI로 개편
 // ============================================================================
 
 import SwiftUI
@@ -76,7 +77,7 @@ private enum SystemSettingsTab: String, CaseIterable, Identifiable {
         }
     }
 }
-// [SystemSettingsSheetView.swift - 블럭 2/6]
+// [SystemSettingsSheetView.swift - 블럭 2/8]
 /// 시스템 런타임 환경설정 모달 시트 뷰 구조체
 struct SystemSettingsSheetView: View {
     @Environment(\.dismiss) private var dismiss
@@ -88,6 +89,11 @@ struct SystemSettingsSheetView: View {
     
     @State private var selectedTab: SystemSettingsTab = .exchange
     @State private var settings: SystemRuntimeSettings = SystemSettingsStore.current
+    @State private var endpointRecords: [KiwoomEndpointRecord] = KiwoomEndpointStore.loadRecords()
+    @State private var newEndpointCategory: String = ""
+    @State private var newEndpointPath: String = ""
+    @State private var newEndpointTRsText: String = ""
+    @State private var newTRInputByEndpointID: [UUID: String] = .init()
     @State private var statusMessage: String?
     @State private var isErrorMessage: Bool = false
     @State private var showHolidayManagerSheet: Bool = false
@@ -118,8 +124,9 @@ struct SystemSettingsSheetView: View {
                 Button("기본값 복원") {
                     SystemSettingsStore.resetToDefault()
                     settings = .default
+                    endpointRecords = KiwoomEndpointStore.loadRecords()
                     isErrorMessage = false
-                    statusMessage = "모든 항목이 초기 기본값으로 복원되었습니다."
+                    statusMessage = "모든 항목 및 KiwoomEndpoints.json이 초기 기본값으로 복원되었습니다."
                 }
                 .scaledFont(size: 11, scale: fontScale)
                 .buttonStyle(.bordered)
@@ -178,35 +185,43 @@ struct SystemSettingsSheetView: View {
                 .buttonStyle(.bordered)
                 
                 Button("설정 저장 및 즉시 적용") {
-                    SystemSettingsStore.save(settings)
-                    Task {
-                        await KRXHolidayStore.shared.syncFromKasiOpenApiIfNeeded(force: false)
+                    switch KiwoomEndpointStore.saveRecords(endpointRecords) {
+                    case .success(let savedEndpoints):
+                        endpointRecords = savedEndpoints
+                        SystemSettingsStore.save(settings)
+                        Task {
+                            await KRXHolidayStore.shared.syncFromKasiOpenApiIfNeeded(force: false)
+                        }
+                        onSettingsSaved?()
+                        dismiss()
+                    case .failure(let err):
+                        isErrorMessage = true
+                        statusMessage = err.localizedDescription
                     }
-                    onSettingsSaved?()
-                    dismiss()
                 }
                 .buttonStyle(.borderedProminent)
             }
         }
         .padding(22)
         .frame(
-            minWidth: 760,
-            idealWidth: 880,
+            minWidth: 780,
+            idealWidth: 920,
             maxWidth: .infinity,
-            minHeight: 640,
-            idealHeight: 760,
+            minHeight: 660,
+            idealHeight: 780,
             maxHeight: .infinity
         )
-        .background(ResizableSheetWindowAccessor(minSize: NSSize(width: 760, height: 640)))
+        .background(ResizableSheetWindowAccessor(minSize: NSSize(width: 780, height: 660)))
         .onAppear {
             self.settings = SystemSettingsStore.current
+            self.endpointRecords = KiwoomEndpointStore.loadRecords()
         }
         .sheet(isPresented: $showHolidayManagerSheet) {
             KRXHolidayManagerSheetView()
                 .environment(\.appFontScale, fontScale)
         }
     }
-    // [SystemSettingsSheetView.swift - 블럭 3/6]
+    // [SystemSettingsSheetView.swift - 블럭 3/8]
     /// 대상 거래소(KRX/NXT/SOR) 및 NXT 프리·애프터마켓 참여·청산 옵션을 설정하는 섹션 뷰
     private var exchangeSection: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -297,7 +312,7 @@ struct SystemSettingsSheetView: View {
             return "스마트 최선집행(SOR): 계좌·시세는 통합(_AL) 기준을 사용하고, 매수·매도 주문은 유리한 시장으로 자동 배분합니다."
         }
     }
-    // [SystemSettingsSheetView.swift - 블럭 4/6]
+    // [SystemSettingsSheetView.swift - 블럭 4/8]
     /// 실전·모의 REST 및 WebSocket 서버 도메인 URL 설정 섹션 뷰
     private var serverUrlSection: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -315,37 +330,181 @@ struct SystemSettingsSheetView: View {
         }
     }
     
-    /// REST API 세부 엔드포인트 경로 및 API 호출 로깅 토글 섹션 뷰
+    /// JSON 파일(KiwoomEndpoints.json) 기반 1:N(엔드포인트:TR, 단일 TR 유일 소속) 동적 레코드 관리 섹션 뷰
     private var endpointSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("REST API 세부 엔드포인트 경로 및 호출 로깅")
-                .scaledFont(size: 14, weight: .bold, scale: fontScale)
-            
-            VStack(spacing: 8) {
-                labeledTextField(title: "토큰 발급 (au10001)", text: $settings.tokenEndpoint)
-                labeledTextField(title: "주식 주문 (kt10000/1)", text: $settings.orderEndpoint)
-                labeledTextField(title: "계좌 잔고 (kt00004)", text: $settings.accountEndpoint)
-                labeledTextField(title: "분봉 차트 (ka10080)", text: $settings.chartEndpoint)
-                labeledTextField(title: "종목 정보 (ka10001/99)", text: $settings.stockInfoEndpoint)
-            }
-            .padding(12)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
-            
-            Toggle(isOn: $settings.enableApiCallLogging) {
+            HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("API 호출기록 로깅")
-                        .scaledFont(size: 12.5, weight: .semibold, scale: fontScale)
-                    Text("활성화 시 REST API 호출에 사용된 전체 URL(baseURL + endpoint)과 요청·응답 내역을 실시간 시스템 로그에 기록합니다.")
+                    Text("REST API 엔드포인트 · TR 매핑 관리 (1:N · KiwoomEndpoints.json)")
+                        .scaledFont(size: 14, weight: .bold, scale: fontScale)
+                    Text("하나의 엔드포인트는 여러 TR을 가질 수 있으며, 하나의 TR은 오직 하나의 엔드포인트에만 소속됩니다.")
                         .scaledFont(size: 10.5, scale: fontScale)
                         .foregroundColor(.secondary)
                 }
+                Spacer()
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([KiwoomEndpointStore.jsonFileURL])
+                } label: {
+                    Label("JSON 파일 보기", systemImage: "doc.text")
+                        .scaledFont(size: 11, weight: .medium, scale: fontScale)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            .toggleStyle(.switch)
+            
+            VStack(spacing: 10) {
+                ForEach($endpointRecords) { $record in
+                    endpointRecordCard(record: $record)
+                }
+            }
+            
+            VStack(alignment: .leading, spacing: 8) {
+                Text("새 엔드포인트 추가")
+                    .scaledFont(size: 12, weight: .bold, scale: fontScale)
+                HStack(spacing: 8) {
+                    TextField("카테고리명 (예: 순위정보)", text: $newEndpointCategory)
+                        .scaledFont(size: 11.5, scale: fontScale)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 155)
+                    TextField("경로 (예: /api/dostk/rkinfo)", text: $newEndpointPath)
+                        .scaledFont(size: 11.5, design: .monospaced, scale: fontScale)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("초기 TR (쉼표 구분, 예: ka00190, ka00198)", text: $newEndpointTRsText)
+                        .scaledFont(size: 11.5, design: .monospaced, scale: fontScale)
+                        .textFieldStyle(.roundedBorder)
+                    Button("추가") {
+                        addNewEndpointRecord()
+                    }
+                    .scaledFont(size: 11.5, weight: .semibold, scale: fontScale)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
         }
     }
+    // [SystemSettingsSheetView.swift - 블럭 5/8]
+    /// 개별 엔드포인트 레코드 카드(카테고리명·경로 편집, 레코드 삭제, 소속 TR 태그 추가/삭제) 뷰
+    private func endpointRecordCard(record: Binding<KiwoomEndpointRecord>) -> some View {
+        let recID = record.wrappedValue.id
+        let trInputBinding = Binding<String>(
+            get: { newTRInputByEndpointID[recID] ?? "" },
+            set: { newTRInputByEndpointID[recID] = $0 }
+        )
+        
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                TextField("카테고리명", text: record.categoryName)
+                    .scaledFont(size: 12, weight: .bold, scale: fontScale)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 140)
+                
+                TextField("경로 (/api/...)", text: record.path)
+                    .scaledFont(size: 12, design: .monospaced, scale: fontScale)
+                    .textFieldStyle(.roundedBorder)
+                
+                Button(role: .destructive) {
+                    endpointRecords.removeAll { $0.id == recID }
+                    newTRInputByEndpointID.removeValue(forKey: recID)
+                } label: {
+                    Image(systemName: "trash")
+                        .scaledFont(size: 11, scale: fontScale)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("이 엔드포인트 레코드 삭제")
+            }
+            
+            HStack(spacing: 6) {
+                Text("소속 TR:")
+                    .scaledFont(size: 11, weight: .semibold, scale: fontScale)
+                    .foregroundColor(.secondary)
+                
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(record.wrappedValue.trCodes, id: \.self) { trCode in
+                            HStack(spacing: 4) {
+                                Text(trCode)
+                                    .scaledFont(size: 11, weight: .semibold, design: .monospaced, scale: fontScale)
+                                Button {
+                                    record.wrappedValue.trCodes.removeAll { $0 == trCode }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .scaledFont(size: 10, scale: fontScale)
+                                        .foregroundColor(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                        }
+                    }
+                }
+                
+                TextField("TR 추가 (예: ka10004)", text: trInputBinding)
+                    .scaledFont(size: 11, design: .monospaced, scale: fontScale)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 145)
+                    .onSubmit {
+                        appendTRCode(to: recID)
+                    }
+                
+                Button("TR 추가") {
+                    appendTRCode(to: recID)
+                }
+                .scaledFont(size: 10.5, weight: .semibold, scale: fontScale)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+    }
     
+    /// 특정 엔드포인트에 새 TR 코드를 추가하면서 전체 레코드 내 1:N 유일 소속 규칙을 검증하는 헬퍼 메서드
+    private func appendTRCode(to endpointID: UUID) {
+        let raw = (newTRInputByEndpointID[endpointID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !raw.isEmpty else { return }
+        if let owner = endpointRecords.first(where: { $0.trCodes.contains(raw) }) {
+            isErrorMessage = true
+            statusMessage = "중복 TR 차단: '\(raw)' 코드는 이미 '[\(owner.categoryName)]' 엔드포인트에 소속되어 있습니다."
+            return
+        }
+        guard let idx = endpointRecords.firstIndex(where: { $0.id == endpointID }) else { return }
+        endpointRecords[idx].trCodes.append(raw)
+        newTRInputByEndpointID[endpointID] = ""
+        isErrorMessage = false
+        statusMessage = "'\(raw)' TR이 '[\(endpointRecords[idx].categoryName)]' 엔드포인트에 추가되었습니다."
+    }
+    
+    /// 새 엔드포인트 레코드를 추가하면서 카테고리명·경로·TR 유일 소속 규칙을 검증하는 헬퍼 메서드
+    private func addNewEndpointRecord() {
+        let cat = newEndpointCategory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawPath = newEndpointPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cat.isEmpty, !rawPath.isEmpty else {
+            isErrorMessage = true
+            statusMessage = "새 엔드포인트의 카테고리명과 경로를 모두 입력해 주세요."
+            return
+        }
+        let path = rawPath.hasPrefix("/") ? rawPath : "/" + rawPath
+        let parsedTRs = KiwoomEndpointRecord.normalizeTRList(newEndpointTRsText.components(separatedBy: ","))
+        for tr in parsedTRs {
+            if let owner = endpointRecords.first(where: { $0.trCodes.contains(tr) }) {
+                isErrorMessage = true
+                statusMessage = "중복 TR 차단: '\(tr)' 코드는 이미 '[\(owner.categoryName)]' 엔드포인트에 소속되어 있습니다."
+                return
+            }
+        }
+        endpointRecords.append(KiwoomEndpointRecord(categoryName: cat, path: path, trCodes: parsedTRs))
+        newEndpointCategory = ""
+        newEndpointPath = ""
+        newEndpointTRsText = ""
+        isErrorMessage = false
+        statusMessage = "새 엔드포인트 '[\(cat)]' (\(path)) 레코드가 추가되었습니다."
+    }
+    // [SystemSettingsSheetView.swift - 블럭 6/8]
     /// 천문연구원 특일 API 및 정규장 마감 전 자동 일괄 청산 정책 섹션 뷰 (개장·마감 시각은 WebSocket 0s 실시간 동기화)
     private var scheduleAndHolidaySection: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -446,8 +605,7 @@ struct SystemSettingsSheetView: View {
             }
         }
     }
-    
-    // [SystemSettingsSheetView.swift - 블럭 5/6]
+    // [SystemSettingsSheetView.swift - 블럭 7/8]
     /// 거래소별 왕복 거래비용률(KRX 단일, NXT 메이커/테이커 차등) 및 안전 마진 설정 섹션 뷰
     private var tradingCostSection: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -564,8 +722,7 @@ struct SystemSettingsSheetView: View {
             .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
         }
     }
-    
-    // [SystemSettingsSheetView.swift - 블럭 6/6]
+    // [SystemSettingsSheetView.swift - 블럭 8/8]
     /// 전체 환경설정(API키·관심종목·전략프리셋·시스템설정)을 JSON 파일로 저장하는 핸들러 메서드
     private func handleExportJSON() {
         let creds = container.currentCredentials

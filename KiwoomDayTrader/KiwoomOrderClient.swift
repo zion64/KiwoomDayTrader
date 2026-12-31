@@ -10,6 +10,7 @@
 // 5. 2026-12-30 01:45, 손절 지정가 1호가 추격 정정을 위한 키움 주식 정정주문(kt10002) 구현 추가
 // 6. 2026-12-30 01:51, placeOrder 응답 로깅 emitApiLogIfEnabled 호출에 isError: 인자 라벨 보완
 // 7. 2026-12-31 10:30, 2계층 로깅 정책 반영 — 키움 주문요청·응답(kt10000~kt10003)은 디버깅 스위치 ON/OFF 무관하게 항상 영구 감사 로깅으로 전달
+// 8. 2026-12-31 18:10, 주문·정정·취소 접속 URL 조립을 KiwoomConfig.getURL(_:isMockTrading:) 단일 호출로 일원화
 // ============================================================================
 
 import Foundation
@@ -54,13 +55,11 @@ actor KiwoomOrderClient: OrderExecutingProtocol {
     /// 매수 또는 매도 주문 요청을 키움 REST API(kt10000/kt10001)로 전송하는 메서드
     func placeOrder(_ request: OrderRequest) async throws -> OrderResult {
         let token = try await authManager.getValidToken()
-        let baseURL = KiwoomConfig.baseURL(isMockTrading: isMockTrading)
-        guard let url = URL(string: baseURL + KiwoomConfig.orderEndpoint) else {
-            throw URLError(.badURL)
-        }
-        
         let exchangeCode = request.exchangeOption.kiwoomExchangeParam
         let apiId = (request.side == .buy) ? "kt10000" : "kt10001"
+        guard let url = URL(string: KiwoomConfig.getURL(apiId, isMockTrading: isMockTrading)) else {
+            throw URLError(.badURL)
+        }
         
         let useLimitOrder = (request.orderType == .limit || request.forceLimitOrder) && request.price > 0
         let tradeType = useLimitOrder ? "0" : "3"
@@ -129,8 +128,7 @@ actor KiwoomOrderClient: OrderExecutingProtocol {
     ///정정주문: 미체결 지정가 주문을 새 단가로 정정하는 메서드 (kt10002) - 성공 시 새 주문번호 반환
     func modifyOrder(orderNumber: String, symbol: String, quantity: Int, newPrice: Int) async throws -> String? {
         let token = try await authManager.getValidToken()
-        let baseURL = KiwoomConfig.baseURL(isMockTrading: isMockTrading)
-        guard let url = URL(string: baseURL + KiwoomConfig.orderEndpoint) else {
+        guard let url = URL(string: KiwoomConfig.getURL("kt10002", isMockTrading: isMockTrading)) else {
             throw URLError(.badURL)
         }
         
@@ -187,8 +185,7 @@ actor KiwoomOrderClient: OrderExecutingProtocol {
     /// 미체결 주문을 취소하는 메서드 (kt10003) - 현재 설정된 거래소(KRX/NXT/SOR) 반영
     func cancelOrder(orderNumber: String, symbol: String, quantity: Int) async throws -> Bool {
         let token = try await authManager.getValidToken()
-        let baseURL = KiwoomConfig.baseURL(isMockTrading: isMockTrading)
-        guard let url = URL(string: baseURL + KiwoomConfig.orderEndpoint) else {
+        guard let url = URL(string: KiwoomConfig.getURL("kt10003", isMockTrading: isMockTrading)) else {
             throw URLError(.badURL)
         }
         

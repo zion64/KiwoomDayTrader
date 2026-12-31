@@ -7,6 +7,7 @@
 // 2. 2026-12-26 23:05, API 호출기록 로깅 스위치 활성 시 토큰 발급 최종 URL(baseURL + endpoint) 및 응답 로그 기록 추가
 // 3. 2026-12-30 02:14, actor 재진입으로 인한 동시 au10001 중복 호출(HTTP 429) 원천 차단을 위해 inFlightRefreshTask 합류 및 1.2초 최소 호출 간격 가드 추가
 // 4. 2026-12-31 10:45, 디버깅 스위치 ON/OFF 무관하게 au10001 토큰 발급 호출·응답을 기본 로깅 대상으로 항상 전달하도록 개선
+// 5. 2026-12-31 18:25, KiwoomConfig 캡슐화에 맞춰 KiwoomConfig.getURL("au10001", isMockTrading:) 단일 호출만 사용하도록 정리
 // ============================================================================
 
 import Foundation
@@ -94,8 +95,7 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         }
         lastTokenRequestTimestamp = Date()
         
-        let baseURL = KiwoomConfig.baseURL(isMockTrading: isMockTrading)
-        guard let url = URL(string: baseURL + KiwoomConfig.tokenEndpoint) else {
+        guard let url = URL(string: KiwoomConfig.getURL("au10001", isMockTrading: isMockTrading)) else {
             throw URLError(.badURL)
         }
         
@@ -125,6 +125,7 @@ actor KiwoomAuthManager: AuthManagingProtocol {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             let rawText = String(data: data, encoding: .utf8) ?? "비정형 응답"
             let htmlTitle = extractHTMLTitle(from: rawText) ?? String(rawText.prefix(100))
+            let hostLabel = url.host ?? "kiwoom.com"
             emitTokenCallLog(
                 message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode) 비정형/HTML 응답 [\(htmlTitle)]",
                 isError: true
@@ -132,7 +133,7 @@ actor KiwoomAuthManager: AuthManagingProtocol {
             throw NSError(
                 domain: "KiwoomAuthManager",
                 code: httpResponse.statusCode,
-                userInfo: [NSLocalizedDescriptionKey: "서버 HTML 응답(\(baseURL)) - 안내 제목: [\(htmlTitle)]"]
+                userInfo: [NSLocalizedDescriptionKey: "서버 HTML 응답(\(hostLabel)) - 안내 제목: [\(htmlTitle)]"]
             )
         }
         // [KiwoomAuthManager.swift - 블럭 3/3]

@@ -1,9 +1,11 @@
+// [KiwoomAccountClient.swift - 블럭 1/3]
 // ============================================================================
 // 파일명: KiwoomAccountClient.swift
 // 설명: 계좌평가현황요청(kt00004) 허용 거래소 구분(KRX/NXT) 반영 및 호출 URL 시스템 로그 기록 구현체 모듈
 // 변경이력:
 // 1. 2026-12-25 21:00, 계좌평가현황요청(kt00004) 허용 거래소 구분(KRX/NXT)을 반영하여 예수금 및 보유 종목 조회·파싱
 // 2. 2026-12-26 23:05, API 호출기록 로깅 스위치 활성 시 계좌 조회 최종 URL(baseURL + endpoint) 및 응답 로그 기록 추가
+// 3. 2026-12-31 18:12, 계좌평가현황요청(kt00004) 접속 URL 조립을 KiwoomConfig.getURL("kt00004", isMockTrading:) 단일 호출로 일원화
 // ============================================================================
 
 import Foundation
@@ -36,8 +38,7 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
     /// 키움 계좌평가현황요청(kt00004) API를 호출하여 예수금 및 보유 종목 리스트를 반환하는 메서드
     func fetchAccountSummary() async throws -> AccountSummary {
         let token = try await authManager.getValidToken()
-        let baseURL = KiwoomConfig.baseURL(isMockTrading: isMockTrading)
-        guard let url = URL(string: baseURL + KiwoomConfig.accountEndpoint) else {
+        guard let url = URL(string: KiwoomConfig.getURL("kt00004", isMockTrading: isMockTrading)) else {
             throw URLError(.badURL)
         }
         
@@ -48,7 +49,7 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
         urlRequest.setValue("kt00004", forHTTPHeaderField: "api-id")
         urlRequest.setValue("N", forHTTPHeaderField: "cont-yn")
         urlRequest.setValue("", forHTTPHeaderField: "next-key")
-        
+        // [KiwoomAccountClient.swift - 블럭 2/3]
         let exchangeParam = SystemSettingsStore.current.exchangeOption.kiwoomAccountExchangeParam
         let payload: [String: String] = [
             "qry_tp": "0",
@@ -97,7 +98,7 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
         let ordAbleAmt = parseInt(json["ord_alow_amt"])
         let entrAmt = parseInt(json["entr"])
         let deposit = ordAbleAmt > 0 ? ordAbleAmt : entrAmt
-        
+        // [KiwoomAccountClient.swift - 블럭 3/3]
         let totalPurchase = parseInt(json["tot_pur_amt"])
         let totalEval = parseInt(json["tot_evlt_amt"])
         let totalPnl = parseInt(json["tot_evlt_pl"])

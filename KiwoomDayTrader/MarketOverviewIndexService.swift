@@ -16,6 +16,7 @@
 // 11. 2026-12-28 22:34, CME 나스닥 100 선물 분기 만기일 기반 활성 근월물(예: NQH27.CME) 자동 산출 및 우선 조회 적용으로 MTS 선물 가격 일치화
 // 12. 2026-12-29 19:09, SystemRuntimeSettings 중복 개장·마감 시각 프로퍼티 제거에 맞춰 KRX 공식 개장(09:00)·마감(15:30) 및 단축개장일 기준으로 통일
 // 13. 2026-12-31 12:30, 최근 45초 내 실시간 WS 0J 패킷이 수신 중인 경우 동시호가 구간에서도 ka20001 중복 REST 폴링을 생략하도록 최적화
+// 14. 2026-12-31 18:15, 업종현재가요청(ka20001) 접속 URL 조립을 KiwoomConfig.getURL("ka20001", isMockTrading:) 단일 호출로 일원화
 // ============================================================================
 
 import Foundation
@@ -74,6 +75,7 @@ nonisolated struct MarketIndexQuote: Identifiable, Sendable, Equatable {
         return String(format: "%@%.2f (%@%.2f%%)", sign, change, sign, changePercent)
     }
 }
+
 // [MarketOverviewIndexService.swift - 블럭 2/5]
 /// 6대 국내·해외 주요 지수 조회 및 코스피·코스닥 시장 국면 실시간 판별 클래스
 @MainActor
@@ -232,6 +234,7 @@ final class MarketOverviewIndexService: ObservableObject {
         pollingTask?.cancel()
         pollingTask = nil
     }
+    
     // [MarketOverviewIndexService.swift - 블럭 3/5]
     private enum DomesticSessionPhase: String {
         case krxRegularOpen = "OPEN"
@@ -445,6 +448,7 @@ final class MarketOverviewIndexService: ObservableObject {
         formatter.timeZone = seoulTimeZone
         return formatter.string(from: date)
     }
+    
     // [MarketOverviewIndexService.swift - 블럭 4/5]
     private func fetchDomesticIndexFromKiwoom(
         id: String,
@@ -457,8 +461,7 @@ final class MarketOverviewIndexService: ObservableObject {
             return nil
         }
         
-        let baseURL = KiwoomConfig.baseURL(isMockTrading: creds.isMockTrading)
-        guard let sectUrl = URL(string: baseURL + "/api/dostk/sect") else {
+        guard let sectUrl = URL(string: KiwoomConfig.getURL("ka20001", isMockTrading: creds.isMockTrading)) else {
             return nil
         }
         
@@ -578,6 +581,7 @@ final class MarketOverviewIndexService: ObservableObject {
     private func emitApiLog(symbol: String, message: String, isError: Bool) {
         apiLogCallback?(symbol, message, isError)
     }
+    
     // [MarketOverviewIndexService.swift - 블럭 5/5]
     /// Yahoo Finance 실시간 Chart 메타데이터 API를 통해 활성 CME 근월물(예: NQH27.CME) 및 주요 지수를 순차 조회하는 메서드
     private func fetchFromYahooRealtimeChart(id: String, name: String, region: String, symbols: [String]) async -> MarketIndexQuote? {

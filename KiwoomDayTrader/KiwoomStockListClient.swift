@@ -1,9 +1,11 @@
+// [KiwoomStockListClient.swift - 블럭 1/3]
 // ============================================================================
 // 파일명: KiwoomStockListClient.swift
 // 설명: ka10099 전체 메타데이터 파싱, 시장별 시가총액 순위 산출 및 호출 URL 시스템 로그 기록 클라이언트 모듈
 // 변경이력:
 // 1. 2026-12-25 23:42, ka10099 전체 메타데이터 파싱 및 코스피·코스닥 각 시장 내 시가총액·시가총액순위를 산출
 // 2. 2026-12-26 23:05, API 호출기록 로깅 스위치 활성 시 전종목 조회 최종 URL(baseURL + endpoint) 및 응답 로그 기록 추가
+// 3. 2026-12-31 18:12, 전종목코드리스트요청(ka10099) 접속 URL 조립을 KiwoomConfig.getURL("ka10099", isMockTrading:) 단일 호출로 일원화
 // ============================================================================
 
 import Foundation
@@ -44,9 +46,8 @@ actor KiwoomStockListClient {
         for (mrktTp, marketLabel) in marketCodes {
             try await rateLimiter.acquireSlot()
             let token = try await authManager.getValidToken()
-            let baseURL = KiwoomConfig.baseURL(isMockTrading: isMockTrading)
-            guard let url = URL(string: baseURL + KiwoomConfig.stockInfoEndpoint) else { continue }
-            
+            guard let url = URL(string: KiwoomConfig.getURL("ka10099", isMockTrading: isMockTrading)) else { continue }
+            // [KiwoomStockListClient.swift - 블럭 2/3]
             var urlRequest = URLRequest(url: url)
             urlRequest.httpMethod = "POST"
             urlRequest.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
@@ -74,8 +75,8 @@ actor KiwoomStockListClient {
             }
             
             let list = (json["list"] as? [[String: Any]])
-                ?? (json["stk_list"] as? [[String: Any]])
-                ?? []
+            ?? (json["stk_list"] as? [[String: Any]])
+            ?? []
             
             emitApiLogIfEnabled(
                 message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), 시장:\(marketLabel), 수신:\(list.count)종목",
@@ -93,7 +94,7 @@ actor KiwoomStockListClient {
                 let lastPrice = abs(parseInt(item["lastPrice"]))
                 let listCount = abs(parseInt(item["listCount"]))
                 let (marketCap, _) = lastPrice.multipliedReportingOverflow(by: listCount)
-                
+                // [KiwoomStockListClient.swift - 블럭 3/3]
                 let parsedItem = StockSearchItem(
                     symbol: rawCode,
                     name: name,
@@ -116,7 +117,6 @@ actor KiwoomStockListClient {
                 rawMarketItems.append(parsedItem)
             }
             
-            // 해당 시장(KOSPI 또는 KOSDAQ) 내에서 시가총액 내림차순 정렬 후 1위부터 순위 부여
             let sortedByCap = rawMarketItems.sorted { lhs, rhs in
                 if lhs.marketCap != rhs.marketCap {
                     return lhs.marketCap > rhs.marketCap

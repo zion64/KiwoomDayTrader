@@ -10,6 +10,7 @@
 // 5. 2026-12-29 22:52, ka10004 최우선 1차 호가·잔량 공식 키(sel_fpr_bid/sel_fpr_req, buy_fpr_bid/buy_fpr_req) 우선 파싱 적용으로 10단계 전체 완성
 // 6. 2026-12-29 22:55, 장 마감 후 호가창 좌하단 최근 10건 체결내역 및 체결강도 복원을 위해 ka10003(/api/dostk/stkinfo) 조회 추가
 // 7. 2026-12-30 07:19, 장중(평일 08:00~20:00 KST) 실시간 0B·0D 유입 구간에서는 ka10004·ka10003 워밍업을 생략해 초기 로딩 속도 2배 단축
+// 8. 2026-12-31 18:25, ka10001·ka10004·ka10003 접속 URL 조립만 KiwoomConfig.getURL(_:isMockTrading:) 단일 호출로 일원화 (파라미터 구성은 기존 유지)
 // ============================================================================
 
 import Foundation
@@ -87,8 +88,7 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         
         try await rateLimiter.acquireSlot()
         let token = try await authManager.getValidToken()
-        let baseURL = KiwoomConfig.baseURL(isMockTrading: isMockTrading)
-        guard let url = URL(string: baseURL + KiwoomConfig.stockInfoEndpoint) else {
+        guard let url = URL(string: KiwoomConfig.getURL("ka10001", isMockTrading: isMockTrading)) else {
             throw URLError(.badURL)
         }
         
@@ -138,7 +138,6 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         let highPrice = abs(parsePriceInt(json["high_pric"]))
         let lowPrice = abs(parsePriceInt(json["low_pric"]))
         
-        // 장중(평일 08:00~20:00)에는 실시간 WS 0B·0D가 즉시 유입되므로 ka10004·ka10003 REST 호출을 생략해 로딩 속도 2배 단축
         if isActiveRealtimeMarketWindow() {
             return OfficialStockQuoteSnapshot(
                 symbol: cleanSymbol,
@@ -160,13 +159,11 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         let orderBook = await fetchOrderBookSnapshot(
             apiSymbol: apiSymbol,
             cleanSymbol: cleanSymbol,
-            baseURL: baseURL,
             token: token
         )
         let tradeInfo = await fetchRecentTradesSnapshot(
             apiSymbol: apiSymbol,
             cleanSymbol: cleanSymbol,
-            baseURL: baseURL,
             token: token
         )
         
@@ -187,14 +184,13 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         )
     }
     // [KiwoomStockInfoClient.swift - 블럭 4/4]
-    /// 키움 주식호가요청(ka10004, /api/dostk/mrkcond)을 호출해 최우선 1차(sel_fpr_bid/buy_fpr_bid) 포함 10단계 호가·잔량을 조회하는 내부 메서드
+    /// 키움 주식호가요청(ka10004)을 호출해 최우선 1차(sel_fpr_bid/buy_fpr_bid) 포함 10단계 호가·잔량을 조회하는 내부 메서드
     private func fetchOrderBookSnapshot(
         apiSymbol: String,
         cleanSymbol: String,
-        baseURL: String,
         token: String
     ) async -> (asks: [OrderBookLevel], bids: [OrderBookLevel], totalAsk: Int, totalBid: Int) {
-        guard let url = URL(string: baseURL + "/api/dostk/mrkcond") else {
+        guard let url = URL(string: KiwoomConfig.getURL("ka10004", isMockTrading: isMockTrading)) else {
             return (.init(), .init(), 0, 0)
         }
         try? await rateLimiter.acquireSlot()
@@ -247,14 +243,13 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         return (asksFrom1To10.reversed(), bidsFrom1To10, totalAsk, totalBid)
     }
     
-    /// 키움 주식체결정보요청(ka10003, /api/dostk/stkinfo)을 호출해 최근 10건 체결가·체결량 및 체결강도를 조회하는 내부 메서드
+    /// 키움 주식체결정보요청(ka10003)을 호출해 최근 10건 체결가·체결량 및 체결강도를 조회하는 내부 메서드
     private func fetchRecentTradesSnapshot(
         apiSymbol: String,
         cleanSymbol: String,
-        baseURL: String,
         token: String
     ) async -> (trades: [RecentTradeTickRecord], buyPressure: Double) {
-        guard let url = URL(string: baseURL + KiwoomConfig.stockInfoEndpoint) else {
+        guard let url = URL(string: KiwoomConfig.getURL("ka10003", isMockTrading: isMockTrading)) else {
             return (.init(), 0.0)
         }
         try? await rateLimiter.acquireSlot()

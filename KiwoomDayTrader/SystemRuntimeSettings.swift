@@ -12,6 +12,7 @@
 // 7. 2026-12-27 20:52, 클린 빌드·재빌드 후에도 시스템 환경설정이 보존되도록 SwiftData(AppPersistentSwiftDataStore) 영구 저장 및 스레드 안전 캐시 연동
 // 8. 2026-12-29 18:46, 거래소 개장·마감 시각은 키움 WebSocket 0s(장운영구분) 실시간 스트림으로 단일화하고 사용자 설정은 청산 정책만 유지하도록 정비
 // 9. 2026-12-31 09:30, 상단 헤더바 디버깅 온/오프 스위치 연동을 위한 enableDebugMode 필드 및 setDebugModeEnabled(_:) 헬퍼 추가
+// 10. 2026-12-31 17:20, REST 엔드포인트를 KiwoomEndpoints.json 기반 동적 1:N 레코드(KiwoomEndpointStore)로 이관하고 기본값 복원 시 함께 초기화 연동
 // ============================================================================
 
 import Foundation
@@ -31,7 +32,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
     var productionWebSocketURL: String
     var mockWebSocketURL: String
     
-    // 2. REST API 세부 엔드포인트 및 호출·디버깅 로깅
+    // 2. 하위 호환용 엔드포인트 경로 및 호출·디버깅 로깅
     var tokenEndpoint: String
     var orderEndpoint: String
     var accountEndpoint: String
@@ -97,11 +98,11 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         mockRestBaseURL: String,
         productionWebSocketURL: String,
         mockWebSocketURL: String,
-        tokenEndpoint: String,
-        orderEndpoint: String,
-        accountEndpoint: String,
-        chartEndpoint: String,
-        stockInfoEndpoint: String,
+        tokenEndpoint: String = "/oauth2/token",
+        orderEndpoint: String = "/api/dostk/ordr",
+        accountEndpoint: String = "/api/dostk/acnt",
+        chartEndpoint: String = "/api/dostk/chart",
+        stockInfoEndpoint: String = "/api/dostk/stkinfo",
         enableApiCallLogging: Bool = true,
         enableDebugMode: Bool = false,
         kasiHolidayEndpointURL: String = Self.defaultKasiEndpointURL,
@@ -168,11 +169,11 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         mockRestBaseURL = try container.decode(String.self, forKey: .mockRestBaseURL)
         productionWebSocketURL = try container.decode(String.self, forKey: .productionWebSocketURL)
         mockWebSocketURL = try container.decode(String.self, forKey: .mockWebSocketURL)
-        tokenEndpoint = try container.decode(String.self, forKey: .tokenEndpoint)
-        orderEndpoint = try container.decode(String.self, forKey: .orderEndpoint)
-        accountEndpoint = try container.decode(String.self, forKey: .accountEndpoint)
-        chartEndpoint = try container.decode(String.self, forKey: .chartEndpoint)
-        stockInfoEndpoint = try container.decode(String.self, forKey: .stockInfoEndpoint)
+        tokenEndpoint = try container.decodeIfPresent(String.self, forKey: .tokenEndpoint) ?? "/oauth2/token"
+        orderEndpoint = try container.decodeIfPresent(String.self, forKey: .orderEndpoint) ?? "/api/dostk/ordr"
+        accountEndpoint = try container.decodeIfPresent(String.self, forKey: .accountEndpoint) ?? "/api/dostk/acnt"
+        chartEndpoint = try container.decodeIfPresent(String.self, forKey: .chartEndpoint) ?? "/api/dostk/chart"
+        stockInfoEndpoint = try container.decodeIfPresent(String.self, forKey: .stockInfoEndpoint) ?? "/api/dostk/stkinfo"
         enableApiCallLogging = try container.decodeIfPresent(Bool.self, forKey: .enableApiCallLogging) ?? true
         enableDebugMode = try container.decodeIfPresent(Bool.self, forKey: .enableDebugMode) ?? false
         kasiHolidayEndpointURL = try container.decodeIfPresent(String.self, forKey: .kasiHolidayEndpointURL) ?? Self.defaultKasiEndpointURL
@@ -302,9 +303,10 @@ nonisolated enum SystemSettingsStore {
         }
     }
     
-    /// 모든 시스템 환경설정을 초기 기본값으로 초기화하는 메서드
+    /// 모든 시스템 환경설정 및 KiwoomEndpoints.json을 초기 기본값으로 초기화하는 메서드
     static func resetToDefault() {
         keychain.saveKasiHolidayApiKey("")
+        _ = KiwoomEndpointStore.resetToDefault()
         
         systemSettingsLock.lock()
         cachedSystemSettings = .default
