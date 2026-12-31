@@ -5,6 +5,7 @@
 // 변경이력:
 // 1. 2026-12-27 23:38, 핵심 감사 이벤트 선별 저장용 SwiftData 엔티티(TradingAuditLogEntity) 및 백그라운드 @ModelActor 구현
 // 2. 2026-12-30 07:28, 컨테이너 초기화 시 try! 크래시 제거 및 저장 오류 OSLog 기록 보강
+// 3. 2026-12-31 11:50, 복원 로그 조회 시 원래 이벤트 발생일시(item.timestamp)를 TradingLogEntry.timestamp에 직접 전달하도록 통일
 // ============================================================================
 
 import Foundation
@@ -81,7 +82,6 @@ actor TradingAuditLogStoreActor {
             .appendingPathComponent("KiwoomDayTrader", isDirectory: true)
             .appendingPathComponent("TradingAuditLogsV1.store")
     }
-    
     // [TradingAuditLogStore.swift - 블럭 2/2]
     /// 핵심 감사 로그 1건을 백그라운드 컨텍스트에 영구 저장하는 메서드
     func appendAuditLog(
@@ -112,7 +112,7 @@ actor TradingAuditLogStoreActor {
         }
     }
     
-    /// 저장된 최근 핵심 감사 로그를 최신순으로 조회하는 메서드
+    /// 저장된 최근 핵심 감사 로그를 최신순으로 조회하며 원래 발생일시(item.timestamp)를 그대로 복원하는 메서드
     func fetchRecentAuditLogs(limit: Int = 300) -> [TradingLogEntry] {
         var descriptor = FetchDescriptor<TradingAuditLogEntity>(
             sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
@@ -123,11 +123,14 @@ actor TradingAuditLogStoreActor {
         return entities.map { item in
             let level = TradingLogEntry.Level(rawValue: item.levelRaw) ?? .info
             let sym: String? = (item.symbol == "-" || item.symbol.isEmpty) ? nil : item.symbol
-            let timePrefix = Self.formatKSTDateTime(item.timestamp)
+            let restoredUUID = UUID(uuidString: item.logIDString) ?? UUID()
             return TradingLogEntry(
+                id: restoredUUID,
+                timestamp: item.timestamp,
                 level: level,
                 symbol: sym,
-                message: "[\(timePrefix) 복원] \(item.message)"
+                message: "[복원] \(item.message)",
+                isRestoredAuditLog: true
             )
         }
     }
@@ -156,12 +159,4 @@ actor TradingAuditLogStoreActor {
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter.string(from: date)
     }
-    
-    private static func formatKSTDateTime(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.timeZone = TimeZone(identifier: "Asia/Seoul")
-        formatter.dateFormat = "MM-dd HH:mm:ss"
-        return formatter.string(from: date)
-    }
 }
-

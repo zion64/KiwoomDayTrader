@@ -1,10 +1,11 @@
 // [TradingLogViewerView.swift - 블럭 1/3]
 // ============================================================================
 // 파일명: TradingLogViewerView.swift
-// 설명: 실시간 시그널·주문 체결 로그 표시, 복원 로그 숨기기(오늘 로그만 보기) 필터 및 당일 매매 일지 CSV 내보내기·Finder 열기 모듈
+// 설명: 실시간 시그널·주문 체결 로그 표시, 복원 로그 숨기기 필터 및 맨 좌측 이벤트 발생일시(MM-dd HH:mm:ss.SSS) 통일 뷰어 모듈
 // 변경이력:
 // 1. 2026-12-25 15:46, 실시간 시그널·주문 체결 로그 표시 및 당일 매매 일지 CSV 내보내기·Finder 열기 구현
 // 2. 2026-12-30 07:47, SwiftData 과거 복원 로그를 클릭 한 번으로 숨기고 오늘 실시간 로그만 표시하는 '복원 로그 숨기기' 필터 버튼 UI 추가
+// 3. 2026-12-31 11:50, 맨 좌측 타임스탬프를 모든 로그의 실제 이벤트 발생일시(MM-dd HH:mm:ss.SSS KST)로 통일
 // ============================================================================
 
 import SwiftUI
@@ -17,6 +18,13 @@ struct TradingLogViewerView: View {
     let isSimulationMode: Bool
     
     @State private var hideRestoredLogs: Bool = false
+    
+    private static let kstTimestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.timeZone = TimeZone(identifier: "Asia/Seoul")
+        formatter.dateFormat = "MM-dd HH:mm:ss.SSS"
+        return formatter
+    }()
     
     /// SwiftData에서 복원된 과거 감사 로그 건수를 계산하는 프로퍼티
     private var restoredLogCount: Int {
@@ -159,10 +167,8 @@ struct TradingLogViewerView: View {
         }
     }
     
-    /// 로그 발생 시각을 시:분:초.밀리초 문자열로 포맷팅하는 헬퍼 메서드
+    /// 로그 이벤트 발생일시를 MM-dd HH:mm:ss.SSS (KST) 문자열로 포맷팅하는 헬퍼 메서드
     private func formatTimestamp(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss.SSS"
-        return formatter.string(from: date)
+        return Self.kstTimestampFormatter.string(from: date)
     }
 }

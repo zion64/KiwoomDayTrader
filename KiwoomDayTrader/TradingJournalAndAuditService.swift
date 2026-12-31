@@ -1,12 +1,13 @@
 // [TradingJournalAndAuditService.swift - 블럭 1/3]
 // ============================================================================
 // 파일명: TradingJournalAndAuditService.swift
-// 설명: 2계층 로깅(1. 주문요청·체결응답 영구 SwiftData 감사 로깅 vs 2. 디버깅 모드 ON 전용 휘발성 UI 로깅), TR 한글명칭 병기 및 CSV 매매일지 전담 서비스
+// 설명: 2계층 로깅(1. 매매·체결 영구 SwiftData 감사 로깅 vs 2. 모든 REST 호출·응답 및 디버깅 전용 휘발성 UI 로깅), TR 한글명칭 병기 전담 서비스
 // 변경이력:
 // 1. 2026-12-29 19:40, AutoTradingCoordinator에서 로깅·SwiftData 감사저장·CSV 일지 출력 책임을 독립 전담 객체로 분리
 // 2. 2026-12-31 10:30, persistToAudit 파라미터 도입 — 주문요청·체결응답은 디버깅 ON/OFF 무관하게 영구 저장하고 일반/디버깅 로그는 enableDebugMode ON 시에만 UI 기록
 // 3. 2026-12-31 10:45, 디버깅 스위치가 OFF 상태라도 접근토큰 발급(au10001 · /oauth2/token) 호출·응답은 항상 기본 로깅 대상으로 표시하도록 보강
 // 4. 2026-12-31 11:02, REST API 로깅 시 모든 TR 코드 옆에 공식 한글명칭(예: api-id:au10001(접근토큰발급)) 자동 병기 추가
+// 5. 2026-12-31 11:12, 모든 REST 호출([REST 호출])과 응답([REST 응답])은 예외 없이 디버깅 모드(enableDebugMode) ON일 때만 로깅하도록 통일
 // ============================================================================
 
 import Foundation
@@ -61,26 +62,16 @@ final class TradingJournalAndAuditService: ObservableObject {
             }
         }
     }
-    
     // [TradingJournalAndAuditService.swift - 블럭 2/3]
-    /// REST API 요청·응답 로그를 기록하는 메서드 (TR 코드에 한글명칭 병기, 주문·체결 영구 저장, au10001 기본 UI 로깅)
+    /// 모든 REST API 호출·응답 로그를 디버깅 모드(enableDebugMode) ON일 때만 기록하는 메서드 (TR 코드 한글명칭 병기)
     func recordApiCallLog(symbol: String, message: String, isError: Bool, persistToAudit: Bool = false) {
-        let isOrderAudit = persistToAudit || isOrderExecutionApiMessage(message)
-        let isTokenAuth = isTokenAuthApiMessage(message)
-        
-        if !isOrderAudit && !isTokenAuth {
-            guard SystemSettingsStore.current.enableApiCallLogging else { return }
-        }
-        
-        let shouldPersist = isOrderAudit || (isTokenAuth && isError)
-        let forceDisplay = isTokenAuth
+        guard SystemSettingsStore.current.enableDebugMode else { return }
         
         appendLog(
-            level: isError ? .error : (isOrderAudit ? .trade : .info),
+            level: isError ? .error : .info,
             symbol: symbol,
             message: message,
-            persistToAudit: shouldPersist,
-            forceDisplayWhenDebugOff: forceDisplay
+            persistToAudit: false
         )
     }
     
@@ -118,18 +109,16 @@ final class TradingJournalAndAuditService: ObservableObject {
         guard let url = lastExportedJournalURL else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
-    
     // [TradingJournalAndAuditService.swift - 블럭 3/3]
-    /// 1) 영구 감사 로그(persistToAudit)는 항상 UI+SwiftData 저장, 2) 기본 표시(forceDisplayWhenDebugOff)는 디버깅 OFF에서도 UI 표시, 3) 일반 로그는 디버깅 ON 시에만 UI 표시
+    /// 1) 영구 감사 로그(persistToAudit)는 항상 UI+SwiftData 저장, 2) 일반/디버깅 로그는 디버깅 모드 ON 시에만 UI 표시(미저장)
     func appendLog(
         level: TradingLogEntry.Level,
         symbol: String? = nil,
         message: String,
-        persistToAudit: Bool = false,
-        forceDisplayWhenDebugOff: Bool = false
+        persistToAudit: Bool = false
     ) {
         let shouldPersist = persistToAudit || isCriticalEmergencyMessage(message)
-        let shouldDisplay = shouldPersist || forceDisplayWhenDebugOff || isTokenAuthApiMessage(message) || SystemSettingsStore.current.enableDebugMode
+        let shouldDisplay = shouldPersist || SystemSettingsStore.current.enableDebugMode
         guard shouldDisplay else { return }
         
         let enrichedMessage = enrichMessageWithTRKoreanName(message)
@@ -184,24 +173,9 @@ final class TradingJournalAndAuditService: ObservableObject {
         return result
     }
     
-    /// REST API 메시지가 키움 주식 주문(kt10000 매수 · kt10001 매도 · kt10002 정정 · kt10003 취소) 요청·응답인지 판별하는 헬퍼 메서드
-    private func isOrderExecutionApiMessage(_ message: String) -> Bool {
-        return message.contains("api-id:kt10000")
-        || message.contains("api-id:kt10001")
-        || message.contains("api-id:kt10002")
-        || message.contains("api-id:kt10003")
-        || message.contains("/api/dostk/ordr")
-    }
-    
-    /// REST API 메시지가 키움 OAuth 접근토큰 발급(au10001 · /oauth2/token) 요청·응답인지 판별하는 헬퍼 메서드
-    private func isTokenAuthApiMessage(_ message: String) -> Bool {
-        return message.contains("api-id:au10001") || message.contains("/oauth2/token")
-    }
-    
     /// 긴급 정지(Kill Switch) 및 일일 손실 한도 도달 등 최상위 안전 차단 로그 여부를 판별하는 헬퍼 메서드
     private func isCriticalEmergencyMessage(_ message: String) -> Bool {
         return message.contains("긴급 정지(Kill Switch)")
         || message.contains("일일 최대 손실 한도 도달")
     }
 }
-

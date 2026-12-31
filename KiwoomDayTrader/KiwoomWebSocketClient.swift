@@ -1,7 +1,7 @@
 // [KiwoomWebSocketClient.swift - 블럭 1/9]
 // ============================================================================
 // 파일명: KiwoomWebSocketClient.swift
-// 설명: 키움 실시간 WebSocket(0B·0D·0g·00·04·0J·0s) 24시간 무중단 수신, 일일 점검(06:50/07:50) 스마트 대기 및 07:55 선제 토큰 갱신 모듈
+// 설명: 키움 실시간 WebSocket(0B·0D·0g·00·04·0J·0s) 24시간 무중단 수신, 서버 PING 즉시 반송 및 일일 점검(06:50/07:50) 스마트 대기 모듈
 // 변경이력:
 // 1. 2026-12-26 01:36, 키움 실시간 WebSocket(0B 체결 · 0D 10단계 호가잔량) 스트림 수신 및 10호가 파싱 구현
 // 2. 2026-12-27 09:58, 실시간 주문체결(00) 및 잔고(04) 통보 구독·파싱 및 executionNoticeStream() 추가
@@ -19,9 +19,12 @@
 // 14. 2026-12-29 20:06, 야간·장외 60초 주기 sendPing 헬스체크 및 LOGIN 오류 시 토큰 강제 재발급 추가
 // 15. 2026-12-29 20:31, connectAndStream() 호출 시 보조 스트림 continuation 보존을 위한 resetSocketSessionOnly() 분리 적용
 // 16. 2026-12-30 00:52, 월~토 06:50~06:55 정기 점검 구간 추가 및 07:50~07:55 점검 직후 프리마켓 개장 전 선제적 신규 토큰 발급 재연결 적용
+// 17. 2026-12-31 11:42, 정상 연결을 스스로 끊던 35초 무수신 강제 종료 제거 — 서버 PING 수신 시 원문 그대로 반송(Echo)하여 무중단 유지
+// 18. 2026-12-31 12:15, Swift 6 비동기 컨텍스트 호환을 위해 NSLock.lock()/unlock()을 OSAllocatedUnfairLock.withLock으로 교체
 // ============================================================================
 
 import Foundation
+import os
 
 /// 키움 REST WebSocket 실시간 시세·10호가·주식종목정보(0g)·주문체결통보·업종지수·장시작시간(0s) 24시간 무중단 수신 클라이언트 액터
 actor KiwoomWebSocketClient: MarketStreamProtocol {
@@ -259,17 +262,12 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         }
     }
     // [KiwoomWebSocketClient.swift - 블럭 5/9]
-    /// 단일 WebSocket 세션에서 수신 루프, 장중 35초 침묵 감지 및 야간·장외 60초 주기 프로토콜 sendPing 헬스체크를 병행 실행하는 메서드
+    /// 단일 WebSocket 세션에서 실시간 수신 루프 및 장외·야간 반좀비 소켓 방지용 60초 프로토콜 sendPing만 병행 실행하는 메서드
     private func runReceiveAndWatchdogLoop(task: URLSessionWebSocketTask) async {
         let watchdogTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
                 guard let self = self else { break }
-                if await self.shouldForceReconnectDueToSilence() {
-                    await self.emitSocketLog("⚠️ [WS 침묵 감지] 장중 35초 이상 패킷 무수신 - 소켓 강제 재연결 실행", isError: true)
-                    task.cancel(with: .goingAway, reason: nil)
-                    break
-                }
                 if await self.shouldSendOffHoursHealthPing() {
                     await self.performProtocolPingHealthCheck(on: task)
                 }
@@ -300,12 +298,6 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         }
     }
     
-    /// 장 운영 시간대(08:00~20:00)에 35초 이상 무메시지 침묵 시 죽은 연결로 판정하는 헬퍼 메서드
-    private func shouldForceReconnectDueToSilence() -> Bool {
-        guard isSocketOpen, isActiveTradingWindow(at: Date()) else { return false }
-        return Date().timeIntervalSince(lastMessageTimestamp) >= 35.0
-    }
-    
     /// 장외·야간 시간대에 60초마다 프로토콜 레벨 sendPing 헬스체크가 필요한지 판별하는 헬퍼 메서드
     private func shouldSendOffHoursHealthPing() -> Bool {
         guard isSocketOpen, !isActiveTradingWindow(at: Date()) else { return false }
@@ -318,24 +310,29 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
     private func performProtocolPingHealthCheck(on task: URLSessionWebSocketTask) async {
         self.lastPingSentTimestamp = Date()
         let pongReceived = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-            let lock = NSLock()
-            var finished = false
+            let completedState = OSAllocatedUnfairLock(initialState: false)
             
             task.sendPing { error in
-                lock.lock()
-                defer { lock.unlock() }
-                guard !finished else { return }
-                finished = true
-                cont.resume(returning: error == nil)
+                let shouldResume = completedState.withLock { finished -> Bool in
+                    guard !finished else { return false }
+                    finished = true
+                    return true
+                }
+                if shouldResume {
+                    cont.resume(returning: error == nil)
+                }
             }
             
             Task {
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
-                lock.lock()
-                defer { lock.unlock() }
-                guard !finished else { return }
-                finished = true
-                cont.resume(returning: false)
+                let shouldResume = completedState.withLock { finished -> Bool in
+                    guard !finished else { return false }
+                    finished = true
+                    return true
+                }
+                if shouldResume {
+                    cont.resume(returning: false)
+                }
             }
         }
         
@@ -416,6 +413,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         }
         return formattedSymbols
     }
+    
     // [KiwoomWebSocketClient.swift - 블럭 7/9]
     /// LOGIN 승인 완료 직후 최초 1회 전체 항목(0B·0D·0g + 0J + 00·04·0s)을 grp_no:"1", refresh:"0"으로 일괄 등록하는 메서드
     private func sendInitialGroupSubscription(symbols: [String], on task: URLSessionWebSocketTask) async throws {

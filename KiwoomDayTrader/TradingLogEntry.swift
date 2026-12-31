@@ -1,10 +1,11 @@
 // [TradingLogEntry.swift - 블럭 1/1]
 // ============================================================================
 // 파일명: TradingLogEntry.swift
-// 설명: 자동매매 시스템의 시그널 발생, 주문 실행, 오류 내역을 UI 및 파일에 기록하기 위한 로그 모델 모듈
+// 설명: 자동매매 시스템의 시그널 발생, 주문 실행, 오류 내역을 실제 이벤트 발생일시(timestamp)와 함께 기록하는 로그 모델 모듈
 // 변경이력:
 // 1. 2026-12-25 13:30, 자동매매 시스템 시그널·주문·오류 로그 모델 초기 정의
 // 2. 2026-12-30 07:47, SwiftData 영속 저장소 복원 로그 여부 판별용 isRestoredAuditLog 계산 프로퍼티 추가
+// 3. 2026-12-31 11:50, 복원 로그와 실시간 로그 모두 맨 좌측에 실제 이벤트 발생일시(timestamp)를 표시하도록 생성자 확장
 // ============================================================================
 
 import Foundation
@@ -24,17 +25,21 @@ struct TradingLogEntry: Identifiable, Sendable {
     let level: Level
     let symbol: String?
     let message: String
+    let isRestoredAuditLog: Bool
     
-    /// SwiftData 영속 저장소에서 부팅 시 복원된 과거 감사 로그인지 여부를 반환하는 계산 프로퍼티
-    var isRestoredAuditLog: Bool {
-        return message.hasPrefix("[") && message.contains(" 복원]")
-    }
-    
-    init(level: Level, symbol: String? = nil, message: String) {
-        self.id = UUID()
-        self.timestamp = Date()
+    init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        level: Level,
+        symbol: String? = nil,
+        message: String,
+        isRestoredAuditLog: Bool = false
+    ) {
+        self.id = id
+        self.timestamp = timestamp
         self.level = level
         self.symbol = symbol
         self.message = message
+        self.isRestoredAuditLog = isRestoredAuditLog || (message.hasPrefix("[") && message.contains("복원]"))
     }
 }
