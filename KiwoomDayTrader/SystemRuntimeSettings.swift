@@ -1,7 +1,7 @@
-// [SystemRuntimeSettings.swift - 블럭 1/3]
+// [SystemRuntimeSettings.swift - 블럭 1/5]
 // ============================================================================
 // 파일명: SystemRuntimeSettings.swift
-// 설명: 대상 거래소, NXT 프리·애프터마켓 참여 옵션, 마감 전 자동청산 시각, 차등 거래비용 및 SwiftData 영구 저장소 연동 모듈
+// 설명: 대상 거래소, NXT 프리·애프터마켓 참여 옵션, 마감 전 자동청산 시각, 디버깅 모드, 차등 거래비용 및 SwiftData 영구 저장소 연동 모듈
 // 변경이력:
 // 1. 2026-12-26 00:48, 대상 거래소(KRX/NXT/SOR), NXT 프리마켓 허용 옵션 및 공식 API 엔드포인트 설정
 // 2. 2026-12-26 21:58, 시스템 설정 내 API 호출기록 로깅 토글(enableApiCallLogging) 옵션 추가
@@ -11,6 +11,7 @@
 // 6. 2026-12-27 15:30, NXT 애프터마켓 허용·자동청산 옵션 및 KRX·NXT(메이커/테이커) 별도 왕복 거래비용률 필드 추가
 // 7. 2026-12-27 20:52, 클린 빌드·재빌드 후에도 시스템 환경설정이 보존되도록 SwiftData(AppPersistentSwiftDataStore) 영구 저장 및 스레드 안전 캐시 연동
 // 8. 2026-12-29 18:46, 거래소 개장·마감 시각은 키움 WebSocket 0s(장운영구분) 실시간 스트림으로 단일화하고 사용자 설정은 청산 정책만 유지하도록 정비
+// 9. 2026-12-31 09:30, 상단 헤더바 디버깅 온/오프 스위치 연동을 위한 enableDebugMode 필드 및 setDebugModeEnabled(_:) 헬퍼 추가
 // ============================================================================
 
 import Foundation
@@ -30,13 +31,14 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
     var productionWebSocketURL: String
     var mockWebSocketURL: String
     
-    // 2. REST API 세부 엔드포인트 및 호출 로깅
+    // 2. REST API 세부 엔드포인트 및 호출·디버깅 로깅
     var tokenEndpoint: String
     var orderEndpoint: String
     var accountEndpoint: String
     var chartEndpoint: String
     var stockInfoEndpoint: String
     var enableApiCallLogging: Bool
+    var enableDebugMode: Bool
     
     // 2-1. 한국천문연구원(KASI) 특일 정보 OpenAPI 엔드포인트, 인증키 및 조회 연도(solYear)
     var kasiHolidayEndpointURL: String
@@ -53,7 +55,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
     var enableAutoLiquidateBeforeClose: Bool
     var autoLiquidateHour: Int
     var autoLiquidateMinute: Int
-    // [SystemRuntimeSettings.swift - 블럭 2/3]
+    // [SystemRuntimeSettings.swift - 블럭 2/5]
     /// 구버전 JSON 백업 파일과 호환되는 CodingKeys 정의 열거형
     private enum CodingKeys: String, CodingKey {
         case exchangeOption
@@ -71,6 +73,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         case chartEndpoint
         case stockInfoEndpoint
         case enableApiCallLogging
+        case enableDebugMode
         case kasiHolidayEndpointURL
         case kasiHolidayApiKey
         case kasiHolidayTargetYear
@@ -100,6 +103,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         chartEndpoint: String,
         stockInfoEndpoint: String,
         enableApiCallLogging: Bool = true,
+        enableDebugMode: Bool = false,
         kasiHolidayEndpointURL: String = Self.defaultKasiEndpointURL,
         kasiHolidayApiKey: String = "",
         kasiHolidayTargetYear: Int = Self.currentKSTYear(),
@@ -126,6 +130,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         self.chartEndpoint = chartEndpoint
         self.stockInfoEndpoint = stockInfoEndpoint
         self.enableApiCallLogging = enableApiCallLogging
+        self.enableDebugMode = enableDebugMode
         self.kasiHolidayEndpointURL = kasiHolidayEndpointURL
         self.kasiHolidayApiKey = kasiHolidayApiKey
         self.kasiHolidayTargetYear = kasiHolidayTargetYear
@@ -137,7 +142,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         self.autoLiquidateHour = autoLiquidateHour
         self.autoLiquidateMinute = autoLiquidateMinute
     }
-    
+    // [SystemRuntimeSettings.swift - 블럭 3/5]
     /// 현재 서울 시간(KST) 기준 연도를 반환하는 정적 헬퍼 메서드
     static func currentKSTYear() -> Int {
         var cal = Calendar(identifier: .gregorian)
@@ -151,7 +156,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         return "https://" + host + "/B090041/openapi/service/SpcdeInfoService/getRestDeInfo"
     }()
     
-    /// 구버전 JSON 백업 파일에서 신규 필드가 누락되거나 구버전 개장·마감 필드가 포함된 경우에도 안전하게 디코딩하는 생성자
+    /// 구버전 JSON 백업 파일에서 신규 필드가 누락된 경우에도 안전하게 디코딩하는 생성자
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         exchangeOption = try container.decode(TradingExchangeOption.self, forKey: .exchangeOption)
@@ -169,6 +174,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         chartEndpoint = try container.decode(String.self, forKey: .chartEndpoint)
         stockInfoEndpoint = try container.decode(String.self, forKey: .stockInfoEndpoint)
         enableApiCallLogging = try container.decodeIfPresent(Bool.self, forKey: .enableApiCallLogging) ?? true
+        enableDebugMode = try container.decodeIfPresent(Bool.self, forKey: .enableDebugMode) ?? false
         kasiHolidayEndpointURL = try container.decodeIfPresent(String.self, forKey: .kasiHolidayEndpointURL) ?? Self.defaultKasiEndpointURL
         kasiHolidayApiKey = try container.decodeIfPresent(String.self, forKey: .kasiHolidayApiKey) ?? ""
         kasiHolidayTargetYear = try container.decodeIfPresent(Int.self, forKey: .kasiHolidayTargetYear) ?? Self.currentKSTYear()
@@ -180,7 +186,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         autoLiquidateHour = try container.decodeIfPresent(Int.self, forKey: .autoLiquidateHour) ?? 15
         autoLiquidateMinute = try container.decodeIfPresent(Int.self, forKey: .autoLiquidateMinute) ?? 20
     }
-    // [SystemRuntimeSettings.swift - 블럭 3/3]
+    // [SystemRuntimeSettings.swift - 블럭 4/5]
     /// 초기 기본 시스템 런타임 환경설정 상수
     static let `default`: SystemRuntimeSettings = {
         let prodHost = "api" + ".kiwoom.com"
@@ -201,6 +207,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
             chartEndpoint: "/api/dostk/chart",
             stockInfoEndpoint: "/api/dostk/stkinfo",
             enableApiCallLogging: true,
+            enableDebugMode: false,
             kasiHolidayEndpointURL: defaultKasiEndpointURL,
             kasiHolidayApiKey: "",
             kasiHolidayTargetYear: currentKSTYear(),
@@ -233,14 +240,10 @@ nonisolated enum SystemSettingsStore {
         
         var resolved: SystemRuntimeSettings?
         if Thread.isMainThread {
-            resolved = MainActor.assumeIsolated {
-                loadFromSwiftData()
-            }
+            resolved = MainActor.assumeIsolated { loadFromSwiftData() }
         } else {
             resolved = DispatchQueue.main.sync {
-                MainActor.assumeIsolated {
-                    loadFromSwiftData()
-                }
+                MainActor.assumeIsolated { loadFromSwiftData() }
             }
         }
         
@@ -260,6 +263,14 @@ nonisolated enum SystemSettingsStore {
         cachedSystemSettings = finalSettings
         systemSettingsLock.unlock()
         return finalSettings
+    }
+    // [SystemRuntimeSettings.swift - 블럭 5/5]
+    /// 상단 헤더바 디버깅 온/오프 스위치 상태를 즉시 반영하고 SwiftData에 영구 저장하는 헬퍼 메서드
+    static func setDebugModeEnabled(_ enabled: Bool) {
+        var updated = current
+        guard updated.enableDebugMode != enabled else { return }
+        updated.enableDebugMode = enabled
+        save(updated)
     }
     
     /// 변경된 시스템 설정을 메모리 캐시·SwiftData·Keychain에 영구 저장하는 메서드
