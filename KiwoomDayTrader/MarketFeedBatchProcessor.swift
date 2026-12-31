@@ -161,15 +161,20 @@ final class MarketFeedBatchProcessor: ObservableObject {
     }
     
     // [MarketFeedBatchProcessor.swift - 블럭 3/3]
-    /// ka10001 공식 일간 시고저·기준가, ka10004 10호가 잔량 및 ka10003 최근 체결내역을 확보하고 1분봉을 워밍업하는 메서드
+    /// ka10001·ka10004·ka10003 스냅샷과 1분봉을 병렬 조회하고, 완료되는 종목마다 즉시 UI(liveMetricsMap)에 건별 반영하는 메서드
     func warmupHistoricalCandles(for symbols: [String], isAfterRegularClose: Bool) async -> Int {
         guard !symbols.isEmpty else { return 0 }
-        await nameResolver.resolveSymbols(symbols)
+        await nameResolver.loadFromLocalDatabase(forceReload: false)
         await strategyEngine.updateWatchlist(symbols)
         
-        let fetchedQuotes = await nameResolver.fetchOfficialQuoteSnapshots(for: symbols)
-        for (sym, quote) in fetchedQuotes {
-            officialQuoteMap[sym] = quote
+        let fetchedQuotes = await nameResolver.streamOfficialQuoteSnapshots(for: symbols) { [weak self] sym, quote in
+            guard let self = self else { return }
+            self.officialQuoteMap[sym] = quote
+            if let existing = self.liveMetricsMap[sym] {
+                self.liveMetricsMap[sym] = self.enrichMetricsWithOfficialQuote(existing)
+            } else {
+                self.liveMetricsMap[sym] = self.buildFallbackSeedMetrics(symbol: sym, official: quote)
+            }
         }
         
         guard let chartClient = minuteChartClient else { return fetchedQuotes.count }
@@ -218,35 +223,39 @@ final class MarketFeedBatchProcessor: ObservableObject {
                 lastCandleSyncTime[symbol] = Date()
                 warmedCount += 1
             } else if let official = official {
-                let fallbackSeed = SymbolLiveMetrics(
-                    symbol: symbol,
-                    lastUpdated: Date(),
-                    currentPrice: official.currentPrice,
-                    intradayOpenPrice: official.openPrice,
-                    intradayHighPrice: official.highPrice,
-                    intradayLowPrice: official.lowPrice,
-                    vwapPrice: official.currentPrice,
-                    vwapDeviationPercent: 0.0,
-                    angleMA3: 0.0,
-                    angleMA5: 0.0,
-                    angleMA20: 0.0,
-                    bidAskRatio: official.totalAskVolume > 0 ? Double(official.totalBidVolume) / Double(official.totalAskVolume) : 0.0,
-                    buyPressure: official.buyPressure,
-                    defenseRatio: 1.0,
-                    cancellationRate: 0.0,
-                    sentimentScore: 50,
-                    sentimentRegime: .neutral,
-                    totalAskVolume: official.totalAskVolume,
-                    totalBidVolume: official.totalBidVolume,
-                    askLevels: official.askLevels,
-                    bidLevels: official.bidLevels,
-                    recentTrades: official.recentTrades
-                )
-                liveMetricsMap[symbol] = fallbackSeed
+                liveMetricsMap[symbol] = buildFallbackSeedMetrics(symbol: symbol, official: official)
                 warmedCount += 1
             }
         }
         return warmedCount
+    }
+    
+    /// 공식 스냅샷(ka10001+ka10004+ka10003)만으로 초기 SymbolLiveMetrics를 조립해 즉시 호가창을 표시하는 헬퍼 메서드
+    private func buildFallbackSeedMetrics(symbol: String, official: OfficialStockQuoteSnapshot) -> SymbolLiveMetrics {
+        return SymbolLiveMetrics(
+            symbol: symbol,
+            lastUpdated: Date(),
+            currentPrice: official.currentPrice,
+            intradayOpenPrice: official.openPrice,
+            intradayHighPrice: official.highPrice,
+            intradayLowPrice: official.lowPrice,
+            vwapPrice: official.currentPrice,
+            vwapDeviationPercent: 0.0,
+            angleMA3: 0.0,
+            angleMA5: 0.0,
+            angleMA20: 0.0,
+            bidAskRatio: official.totalAskVolume > 0 ? Double(official.totalBidVolume) / Double(official.totalAskVolume) : 0.0,
+            buyPressure: official.buyPressure,
+            defenseRatio: 1.0,
+            cancellationRate: 0.0,
+            sentimentScore: 50,
+            sentimentRegime: .neutral,
+            totalAskVolume: official.totalAskVolume,
+            totalBidVolume: official.totalBidVolume,
+            askLevels: official.askLevels,
+            bidLevels: official.bidLevels,
+            recentTrades: official.recentTrades
+        )
     }
     
     /// 실시간 0B/0D 데이터가 없을 때 ka10001 공식 시고저, ka10004 10호가 잔량 및 ka10003 체결내역을 보강하는 헬퍼 메서드
@@ -312,4 +321,3 @@ final class MarketFeedBatchProcessor: ObservableObject {
         return regularBars.last?.close
     }
 }
-

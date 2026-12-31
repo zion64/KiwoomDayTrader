@@ -1,13 +1,14 @@
 // [StockNameResolver.swift - 블럭 1/3]
 // ============================================================================
 // 파일명: StockNameResolver.swift
-// 설명: 전체 메타데이터·시가총액·시장 내 시가총액 순위 기반 전 종목 검색, 로컬 DB 비동기 지연 적재, 위험·스팩 차단 및 공식 시고저 스냅샷 조회 리졸버 모듈
+// 설명: 전체 메타데이터·시가총액·시장 내 시가총액 순위 기반 전 종목 검색, 로컬 DB 우선 조회, 위험·스팩 차단 및 공식 시고저 스냅샷 리졸버 모듈
 // 변경이력:
 // 1. 2026-12-25 23:42, 전체 메타데이터·시가총액·시장 내 시가총액 순위 기반 전 종목 검색 및 로컬 DB 동기화
 // 2. 2026-12-26 18:45, 자동매매 신규 진입 차단 대상(관리·투자위험·스팩) 판별 메서드(autoTradeBlockReason) 추가
 // 3. 2026-12-27 00:02, 시뮬레이션 모드 중에도 API 키와 listClient가 연결되어 있으면 DB 갱신(ka10099) REST 호출 허용
-// 4. 2026-12-29 01:28, 앱 부팅 시 수초간 UI 프리징 방지를 위해 첫 화면 렌더링 이후 지연 적재(0.35초) 및 일괄 딕셔너리 대입(단일 objectWillChange) 최적화 적용
-// 5. 2026-12-29 21:42, 키움 주식기본정보요청(ka10001) 공식 일간 시가·고가·저가·기준가 스냅샷 일괄 조회(fetchOfficialQuoteSnapshots) 추가
+// 4. 2026-12-29 01:28, 앱 부팅 시 수초간 UI 프리징 방지를 위해 첫 화면 렌더링 이후 지연 적재(0.35초) 및 일괄 딕셔너리 대입 최적화 적용
+// 5. 2026-12-29 21:42, 키움 주식기본정보요청(ka10001) 공식 일간 시가·고가·저가·기준가 스냅샷 조회 추가
+// 6. 2026-12-31 23:25, 로컬 DB 우선 조회 보장, 구버전 A 접두사 치환 제거 및 병렬·건별 스트리밍 스냅샷 조회(streamOfficialQuoteSnapshots) 추가
 // ============================================================================
 
 import Foundation
@@ -116,7 +117,7 @@ final class StockNameResolver: ObservableObject {
         var nextMap = symbolToItemMap
         var didChange = false
         for (symbol, name) in mapping {
-            let cleanSymbol = symbol.replacingOccurrences(of: "A", with: "").trimmingCharacters(in: .whitespaces)
+            let cleanSymbol = symbol.trimmingCharacters(in: .whitespaces)
             let cleanName = name.trimmingCharacters(in: .whitespaces)
             guard !cleanSymbol.isEmpty, !cleanName.isEmpty else { continue }
             
@@ -194,8 +195,9 @@ final class StockNameResolver: ObservableObject {
         }
     }
     // [StockNameResolver.swift - 블럭 3/3]
-    /// 미등록 종목코드 목록에 대해 키움 API로 실제 종목명을 비동기 조회하여 메모리 사전을 갱신하는 메서드
+    /// 로컬 전 종목 DB를 최우선 적재·조회한 뒤, DB에도 없는 신규 상장 종목만 예외적으로 API 조회하는 메서드
     func resolveSymbols(_ symbols: [String]) async {
+        await loadFromLocalDatabase(forceReload: false)
         guard let client = stockInfoClient else { return }
         for symbol in symbols {
             if let existing = symbolToItemMap[symbol], existing.name != symbol {
@@ -207,24 +209,37 @@ final class StockNameResolver: ObservableObject {
         }
     }
     
-    /// 지정된 종목 목록에 대해 키움 주식기본정보요청(ka10001) 공식 일간 시가·고가·저가·기준가 스냅샷을 조회해 반환하는 메서드
-    func fetchOfficialQuoteSnapshots(for symbols: [String]) async -> [String: OfficialStockQuoteSnapshot] {
+    /// 지정된 종목 목록에 대해 공식 시고저·10호가·체결내역 스냅샷을 병렬 조회하고 완료되는 종목마다 즉시 콜백으로 전달하는 메서드
+    func streamOfficialQuoteSnapshots(
+        for symbols: [String],
+        onSymbolResolved: @escaping @MainActor (String, OfficialStockQuoteSnapshot) -> Void
+    ) async -> [String: OfficialStockQuoteSnapshot] {
+        await loadFromLocalDatabase(forceReload: false)
         guard let client = stockInfoClient else { return .init() }
+        
+        let cleanSymbols = symbols.map {
+            $0.replacingOccurrences(of: "_NX", with: "")
+                .replacingOccurrences(of: "_AL", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty }
+        
         var result: [String: OfficialStockQuoteSnapshot] = .init()
         var discoveredNames: [String: String] = .init()
         
-        for symbol in symbols {
-            let clean = symbol
-                .replacingOccurrences(of: "_NX", with: "")
-                .replacingOccurrences(of: "_AL", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty else { continue }
-            
-            if let snapshot = try? await client.fetchOfficialQuoteSnapshot(symbol: clean) {
-                result[clean] = snapshot
-                if !snapshot.stockName.isEmpty {
-                    discoveredNames[clean] = snapshot.stockName
+        await withTaskGroup(of: (String, OfficialStockQuoteSnapshot?).self) { group in
+            for sym in cleanSymbols {
+                group.addTask {
+                    let snap = try? await client.fetchOfficialQuoteSnapshot(symbol: sym)
+                    return (sym, snap)
                 }
+            }
+            for await (sym, snap) in group {
+                guard let snapshot = snap else { continue }
+                result[sym] = snapshot
+                if !snapshot.stockName.isEmpty {
+                    discoveredNames[sym] = snapshot.stockName
+                }
+                onSymbolResolved(sym, snapshot)
             }
         }
         
@@ -239,7 +254,7 @@ final class StockNameResolver: ObservableObject {
         var nextMap = symbolToItemMap
         nextMap.reserveCapacity(max(nextMap.count, items.count))
         for item in items {
-            let cleanSymbol = item.symbol.replacingOccurrences(of: "A", with: "").trimmingCharacters(in: .whitespaces)
+            let cleanSymbol = item.symbol.trimmingCharacters(in: .whitespaces)
             guard !cleanSymbol.isEmpty, !item.name.isEmpty else { continue }
             nextMap[cleanSymbol] = item
         }
