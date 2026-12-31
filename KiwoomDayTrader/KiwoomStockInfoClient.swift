@@ -10,7 +10,8 @@
 // 5. 2026-12-29 22:52, ka10004 최우선 1차 호가·잔량 공식 키(sel_fpr_bid/sel_fpr_req, buy_fpr_bid/buy_fpr_req) 우선 파싱 적용으로 10단계 전체 완성
 // 6. 2026-12-29 22:55, 장 마감 후 호가창 좌하단 최근 10건 체결내역 및 체결강도 복원을 위해 ka10003(/api/dostk/stkinfo) 조회 추가
 // 7. 2026-12-30 07:19, 장중(평일 08:00~20:00 KST) 실시간 0B·0D 유입 구간에서는 ka10004·ka10003 워밍업을 생략해 초기 로딩 속도 2배 단축
-// 8. 2026-12-31 18:25, ka10001·ka10004·ka10003 접속 URL 조립만 KiwoomConfig.getURL(_:isMockTrading:) 단일 호출로 일원화 (파라미터 구성은 기존 유지)
+// 8. 2026-12-31 18:25, ka10001·ka10004·ka10003 접속 URL 조립만 KiwoomConfig.getURL(_:isMockTrading:) 단일 호출로 일원화
+// 9. 2026-12-31 21:37, Postman 공식 스펙 검증 결과에 따라 비공식 추측성 키(sel_1th_pre_bid, mac_pric, pred_close_pric, trde_qty 등) 전부 제거 및 공식 필드만 사용하도록 정리
 // ============================================================================
 
 import Foundation
@@ -132,7 +133,7 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         let signedCurrent = parsePriceInt(json["cur_prc"])
         let currentPrice = abs(signedCurrent)
         let signedDiff = parsePriceInt(json["pred_pre"])
-        let parsedBase = abs(parsePriceInt(json["mac_pric"] ?? json["base_pric"] ?? json["pred_close_pric"]))
+        let parsedBase = abs(parsePriceInt(json["base_pric"]))
         let basePrice = parsedBase > 0 ? parsedBase : max(0, currentPrice - signedDiff)
         let openPrice = abs(parsePriceInt(json["open_pric"]))
         let highPrice = abs(parsePriceInt(json["high_pric"]))
@@ -184,7 +185,7 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         )
     }
     // [KiwoomStockInfoClient.swift - 블럭 4/4]
-    /// 키움 주식호가요청(ka10004)을 호출해 최우선 1차(sel_fpr_bid/buy_fpr_bid) 포함 10단계 호가·잔량을 조회하는 내부 메서드
+    /// 키움 주식호가요청(ka10004) 공식 응답 스펙(sel_fpr_bid/buy_fpr_bid 및 2~10차 호가·잔량)을 파싱하는 내부 메서드
     private func fetchOrderBookSnapshot(
         apiSymbol: String,
         cleanSymbol: String,
@@ -230,20 +231,25 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         var asksFrom1To10: [OrderBookLevel] = .init()
         var bidsFrom1To10: [OrderBookLevel] = .init()
         for idx in 0..<10 {
-            let ap = abs(parsePriceInt(json[askPriceKeys[idx]] ?? (idx == 0 ? json["sel_1th_pre_bid"] : nil)))
-            let av = abs(parsePriceInt(json[askVolKeys[idx]] ?? (idx == 0 ? json["sel_1th_pre_req"] : nil)))
+            let ap = abs(parsePriceInt(json[askPriceKeys[idx]]))
+            let av = abs(parsePriceInt(json[askVolKeys[idx]]))
             if ap > 0 { asksFrom1To10.append(OrderBookLevel(price: ap, volume: av)) }
-            let bp = abs(parsePriceInt(json[bidPriceKeys[idx]] ?? (idx == 0 ? json["buy_1th_pre_bid"] : nil)))
-            let bv = abs(parsePriceInt(json[bidVolKeys[idx]] ?? (idx == 0 ? json["buy_1th_pre_req"] : nil)))
+            let bp = abs(parsePriceInt(json[bidPriceKeys[idx]]))
+            let bv = abs(parsePriceInt(json[bidVolKeys[idx]]))
             if bp > 0 { bidsFrom1To10.append(OrderBookLevel(price: bp, volume: bv)) }
         }
         
         let totalAsk = abs(parsePriceInt(json["tot_sel_req"]))
         let totalBid = abs(parsePriceInt(json["tot_buy_req"]))
+        emitApiLogIfEnabled(
+            symbol: cleanSymbol,
+            message: "[REST 응답] \(url.absoluteString) | api-id:ka10004(\(apiSymbol)) 매도:\(asksFrom1To10.count)호가 매수:\(bidsFrom1To10.count)호가",
+            isError: false
+        )
         return (asksFrom1To10.reversed(), bidsFrom1To10, totalAsk, totalBid)
     }
     
-    /// 키움 주식체결정보요청(ka10003)을 호출해 최근 10건 체결가·체결량 및 체결강도를 조회하는 내부 메서드
+    /// 키움 주식체결정보요청(ka10003) 공식 응답 스펙(cntr_infr: cur_prc, cntr_trde_qty, cntr_str)을 파싱하는 내부 메서드
     private func fetchRecentTradesSnapshot(
         apiSymbol: String,
         cleanSymbol: String,
@@ -276,7 +282,7 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         for (idx, row) in rows.prefix(10).enumerated() {
             let rawPrice = parsePriceInt(row["cur_prc"])
             let price = abs(rawPrice)
-            let rawQty = parsePriceInt(row["cntr_trde_qty"] ?? row["trde_qty"])
+            let rawQty = parsePriceInt(row["cntr_trde_qty"])
             let qty = max(1, abs(rawQty))
             guard price > 0 else { continue }
             

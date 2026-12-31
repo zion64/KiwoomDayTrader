@@ -6,6 +6,7 @@
 // 변경이력:
 // 1. 2026-12-25 22:57, 키움 REST API 종목정보 리스트(ka10099) 기반 코스피(0)·코스닥(10) 전 종목 마스터 조회 구현
 // 2. 2026-12-31 18:33, KiwoomConfig.getURL("ka10099", isMockTrading:) 단일 진입점 일원화 및 CharacterSet.whitespacesAndNewlines 명시
+// 3. 2026-12-31 22:04, Postman 공식 스펙(ka10099: list, code, name)에 따라 비공식 추측성 키(stk_list, stk_cd, stk_nm) 및 A 접두사 치환 제거
 // ============================================================================
 
 import Foundation
@@ -67,18 +68,14 @@ actor KiwoomStockMasterClient {
             return .init()
         }
         
-        let rawList = (json["list"] as? [[String: Any]])
-        ?? (json["stk_list"] as? [[String: Any]])
-        ?? .init()
+        let rawList = (json["list"] as? [[String: Any]]) ?? .init()
         
         var result: [String: String] = .init()
         for item in rawList {
-            let rawCode = (item["code"] as? String) ?? (item["stk_cd"] as? String) ?? ""
-            let cleanCode = rawCode
-                .replacingOccurrences(of: "A", with: "")
+            let cleanCode = (item["code"] as? String ?? "")
                 .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
-            let rawName = (item["name"] as? String) ?? (item["stk_nm"] as? String) ?? ""
-            let name = rawName.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+            let name = (item["name"] as? String ?? "")
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
             
             if cleanCode.count == 6, !name.isEmpty {
                 result[cleanCode] = name

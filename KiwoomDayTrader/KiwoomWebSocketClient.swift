@@ -6,23 +6,22 @@
 // 1. 2026-12-26 01:36, 키움 실시간 WebSocket(0B 체결 · 0D 10단계 호가잔량) 스트림 수신 및 10호가 파싱 구현
 // 2. 2026-12-27 09:58, 실시간 주문체결(00) 및 잔고(04) 통보 구독·파싱 및 executionNoticeStream() 추가
 // 3. 2026-12-27 10:52, 코스피(001)·코스닥(101)·코스피200(201) 실시간 업종지수(0J) 구독·파싱 및 sectorIndexStream() 추가
-// 4. 2026-12-27 17:05, 정기 단절 시간 스마트 대기, 지수 백오프 재연결·재구독(REG), 장중 35초 침묵 감지 및 200종목 한도 가드 추가
+// 4. 2026-12-27 17:05, 정기 단절 시간 스마트 대기, 지수 백오프 재연결·재구독(REG) 및 200종목 한도 가드 추가
 // 5. 2026-12-28 08:13, NXT 및 SOR 거래소 선택 시 프리마켓·정규장·애프터마켓 전 구간 실시간 수신을 위한 _NX/_AL 통합 심볼 구독 적용
-// 6. 2026-12-28 08:42, 0D 호가잔량 수신 즉시 10호가 스냅샷 방출(volume: 0) 및 unbounded 스트림 버퍼 적용으로 체결(0B) 스킵·지연 방지
-// 7. 2026-12-28 15:02, 실시간 업종지수(0J) 업종코드(001/101/201) 3자리 정규화 및 전일대비기호(25) 음수 부호 보정 추가
-// 8. 2026-12-28 15:25, KRX 실시간 업종지수(0J) 수신 누락 방지를 위해 3자리(001/101/201) 및 4자리(0001/0101/0201) 업종코드를 함께 구독 등록
-// 9. 2026-12-29 08:50, 키움 서버 code:100013 방지를 위해 서버로부터 LOGIN 승인(return_code:0) 수신을 확인한 직후에 REG 구독 전문을 전송하도록 순서 엄격 보장
-// 10. 2026-12-29 09:05, 키움 실시간 주식종목정보(0g) 구독·파싱 및 symbolReferenceInfoStream() 연동 추가
-// 11. 2026-12-29 09:16, 초기 구독(grp_no:"1", refresh:"0") 후 바스켓 종목 추가 시 동일 grp_no:"1"에 refresh:"1"로 신규 종목만 증분 추가
-// 12. 2026-12-29 17:22, 실시간 체결(0B) 패킷에서 당일 공식 시가(FID 16)·고가(FID 17)·저가(FID 18) 파싱 추가
-// 13. 2026-12-29 18:59, 키움 실시간 장시작시간(0s: 장운영구분 215 · 체결시간 20 · 장시작예상잔여시간 214) 구독·파싱 및 marketSessionNoticeStream() 추가
-// 14. 2026-12-29 20:06, 야간·장외 60초 주기 sendPing 헬스체크 및 LOGIN 오류 시 토큰 강제 재발급 추가
-// 15. 2026-12-29 20:31, connectAndStream() 호출 시 보조 스트림 continuation 보존을 위한 resetSocketSessionOnly() 분리 적용
-// 16. 2026-12-30 00:52, 월~토 06:50~06:55 정기 점검 구간 추가 및 07:50~07:55 점검 직후 프리마켓 개장 전 선제적 신규 토큰 발급 재연결 적용
-// 17. 2026-12-31 11:42, 정상 연결을 스스로 끊던 35초 무수신 강제 종료 제거 — 서버 PING 수신 시 원문 그대로 반송(Echo)하여 무중단 유지
-// 18. 2026-12-31 12:15, Swift 6 비동기 컨텍스트 호환을 위해 NSLock.lock()/unlock()을 OSAllocatedUnfairLock.withLock으로 교체
-// 19. 2026-12-31 13:25, 바스켓 종목 추가 시 기존 grp_no:"1" 덮어쓰기(시세 멈춤) 방지를 위해 신규 그룹 번호(grp_no: 2, 3...) 격리 증분 구독 및 첫 0D 호가 즉시 반영 적용
-// 20. 2026-12-31 14:33, 추측성 4자리 업종코드(0001/0101/0201) 제거 및 키움 공식 3자리 표준 업종코드(001/101/201)만 구독하도록 정리
+// 6. 2026-12-28 08:42, 0D 호가잔량 수신 즉시 10호가 스냅샷 방출(volume: 0) 및 unbounded 스트림 버퍼 적용
+// 7. 2026-12-28 15:02, 실시간 업종지수(0J) 업종코드(001/101/201) 및 전일대비기호(25) 음수 부호 보정 추가
+// 8. 2026-12-29 08:50, 키움 서버 code:100013 방지를 위해 서버로부터 LOGIN 승인(return_code:0) 수신 직후에 REG 구독 전문을 전송하도록 순서 엄격 보장
+// 9. 2026-12-29 09:05, 키움 실시간 주식종목정보(0g) 구독·파싱 및 symbolReferenceInfoStream() 연동 추가
+// 10. 2026-12-29 17:22, 실시간 체결(0B) 패킷에서 당일 공식 시가(FID 16)·고가(FID 17)·저가(FID 18) 파싱 추가
+// 11. 2026-12-29 18:59, 키움 실시간 장시작시간(0s: 장운영구분 215 · 체결시간 20 · 장시작예상잔여시간 214) 구독·파싱 및 marketSessionNoticeStream() 추가
+// 12. 2026-12-29 20:06, 야간·장외 60초 주기 sendPing 헬스체크 및 LOGIN 오류 시 토큰 강제 재발급 추가
+// 13. 2026-12-29 20:31, connectAndStream() 호출 시 보조 스트림 continuation 보존을 위한 resetSocketSessionOnly() 분리 적용
+// 14. 2026-12-30 00:52, 월~토 06:50~06:55 정기 점검 구간 추가 및 07:50~07:55 점검 직후 프리마켓 개장 전 선제적 신규 토큰 발급 재연결 적용
+// 15. 2026-12-31 11:42, 정상 연결을 스스로 끊던 35초 무수신 강제 종료 제거 — 서버 PING 수신 시 원문 그대로 반송(Echo)하여 무중단 유지
+// 16. 2026-12-31 12:15, Swift 6 비동기 컨텍스트 호환을 위해 NSLock을 OSAllocatedUnfairLock.withLock으로 교체
+// 17. 2026-12-31 13:25, 바스켓 종목 추가 시 기존 grp_no:"1" 덮어쓰기(시세 멈춤) 방지를 위해 신규 그룹 번호(grp_no: 2, 3...) 격리 증분 구독 적용
+// 18. 2026-12-31 14:33, 추측성 4자리 업종코드 제거 및 키움 공식 3자리 표준 업종코드(001/101/201)만 구독하도록 정리
+// 19. 2026-12-31 22:08, 공식 WebSocket 스펙 외 비공식 폴백 키(950, 27/28) 및 구버전 A 접두사 추정 제거 + 바스켓 삭제 시 종목 캐시 즉시 해제
 // ============================================================================
 
 import Foundation
@@ -457,7 +456,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         emitSocketLog("📡 [WS 초기 구독(REG grp:1, refresh:0)] 종목 " + String(formattedSymbols.count) + "개 (" + symbolListText + ") [0B·0D·0g] + 업종(0J)·체결(00/04)·장시작(0s)")
     }
     
-    /// 실시간 수신 중 바스켓 변경 시 기존 grp_no:"1"을 건드리지 않고 새 그룹 번호(grp_no:"2","3"...)로 추가분만 등록하고 제거분만 원래 그룹에서 REMOVE 하는 메서드
+    /// 실시간 수신 중 바스켓 변경 시 기존 grp_no:"1"을 건드리지 않고 새 그룹 번호로 추가분만 등록하고 제거분은 REMOVE 및 캐시 해제하는 메서드
     private func sendIncrementalGroupDelta(symbols: [String], on task: URLSessionWebSocketTask) async throws {
         let nextFormatted = await formatSymbolsForSubscription(symbols)
         let nextSet = Set(nextFormatted)
@@ -485,6 +484,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 try? await sendJSON(removePayload, on: task)
                 for item in groupItems {
                     itemToGroupNumberMap.removeValue(forKey: item)
+                    purgeCachedSymbolState(for: item)
                 }
                 emitSocketLog("➖ [WS 증분 해지(REMOVE grp:" + grpNo + ")] " + groupItems.joined(separator: ", "))
             }
@@ -511,6 +511,26 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             }
             emitSocketLog("➕ [WS 격리그룹 증분 추가(REG grp:" + assignedGroupNo + ", refresh:1)] " + addedItems.joined(separator: ", "))
         }
+    }
+    
+    /// 구독 해지된 종목의 가격·호가·시가·고가·저가 메모리 캐시를 즉시 해제하는 내부 헬퍼 메서드
+    private func purgeCachedSymbolState(for formattedItem: String) {
+        let cleanSymbol = formattedItem
+            .replacingOccurrences(of: "_NX", with: "")
+            .replacingOccurrences(of: "_AL", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSymbol.isEmpty else { return }
+        lastPriceMap.removeValue(forKey: cleanSymbol)
+        lastTradeBuySideMap.removeValue(forKey: cleanSymbol)
+        bestAskMap.removeValue(forKey: cleanSymbol)
+        bestBidMap.removeValue(forKey: cleanSymbol)
+        totalAskVolMap.removeValue(forKey: cleanSymbol)
+        totalBidVolMap.removeValue(forKey: cleanSymbol)
+        askLevelsMap.removeValue(forKey: cleanSymbol)
+        bidLevelsMap.removeValue(forKey: cleanSymbol)
+        intradayOpenMap.removeValue(forKey: cleanSymbol)
+        intradayHighMap.removeValue(forKey: cleanSymbol)
+        intradayLowMap.removeValue(forKey: cleanSymbol)
     }
     
     /// Dictionary JSON 객체를 직렬화하여 WebSocket 문자열 프레임으로 전송하는 헬퍼 메서드
@@ -576,7 +596,6 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             let cleanSymbol = rawItem
                 .replacingOccurrences(of: "_NX", with: "")
                 .replacingOccurrences(of: "_AL", with: "")
-                .replacingOccurrences(of: "A", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard let values = entry["values"] as? [String: Any] else { continue }
             
@@ -644,18 +663,14 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         )
     }
     
-    /// 키움 실시간 업종지수(0J) 패킷에서 업종코드(001/101/201) 정규화 및 현재지수(10)·전일대비(11)·등락률(12)·부호(25)를 파싱하는 메서드
+    /// 키움 실시간 업종지수(0J) 공식 패킷(001/101/201)에서 현재지수(10)·전일대비(11)·등락률(12)·부호(25)를 파싱하는 메서드
     private func parseSectorIndexTick(sectorCode: String, values: [String: Any]) -> SectorIndexTick? {
-        let digits = sectorCode.filter { $0.isNumber }
-        let normalizedCode: String
-        if digits.hasSuffix("001") { normalizedCode = "001" }
-        else if digits.hasSuffix("101") { normalizedCode = "101" }
-        else if digits.hasSuffix("201") { normalizedCode = "201" }
-        else { normalizedCode = digits }
+        let cleanCode = sectorCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanCode == "001" || cleanCode == "101" || cleanCode == "201" else { return nil }
         
         let rawPrice = parseDouble(values["10"])
         let price = abs(rawPrice)
-        guard !normalizedCode.isEmpty, price > 0 else { return nil }
+        guard price > 0 else { return nil }
         
         var change = parseDouble(values["11"])
         var changePercent = parseDouble(values["12"])
@@ -669,7 +684,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         }
         
         return SectorIndexTick(
-            sectorCode: normalizedCode,
+            sectorCode: cleanCode,
             price: price,
             change: change,
             changePercent: changePercent,
@@ -677,7 +692,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         )
     }
     
-    /// 키움 실시간 주문체결(00) 및 잔고(04) 통보 패킷을 파싱하는 메서드
+    /// 키움 실시간 주문체결(00) 및 잔고(04) 공식 통보 패킷을 파싱하는 메서드
     private func parseExecutionOrBalanceNotice(
         type: String,
         itemSymbol: String,
@@ -686,7 +701,6 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         let rawCode = ((values["9001"] as? String) ?? itemSymbol)
             .replacingOccurrences(of: "_NX", with: "")
             .replacingOccurrences(of: "_AL", with: "")
-            .replacingOccurrences(of: "A", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawCode.isEmpty else { return nil }
         
@@ -699,7 +713,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         let filledPrice = abs(parseInt(values["910"]))
         let holdingQty: Int? = values["930"] != nil ? abs(parseInt(values["930"])) : nil
         let avgBuyPrice: Int? = values["931"] != nil ? abs(parseInt(values["931"])) : nil
-        let depositVal = abs(parseInt(values["951"] ?? values["950"]))
+        let depositVal = abs(parseInt(values["951"]))
         let availableDeposit: Int? = depositVal > 0 ? depositVal : nil
         
         return OrderExecutionNotice(
@@ -717,7 +731,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         )
     }
     
-    /// 실시간 호가잔량(0D) 패킷을 파싱하고 첫 체결(0B) 전에도 최우선 호가 기준 즉시 10호가 스냅샷을 방출(volume: 0)하는 메서드
+    /// 실시간 호가잔량(0D) 공식 패킷(41~50, 51~60, 61~70, 71~80, 121, 125)을 파싱하는 메서드
     private func parseOrderBookValues(symbol: String, values: [String: Any]) -> MarketTickSnapshot? {
         var asksFrom1To10: [OrderBookLevel] = .init()
         var bidsFrom1To10: [OrderBookLevel] = .init()
@@ -732,8 +746,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             if bidPrice > 0 { bidsFrom1To10.append(OrderBookLevel(price: bidPrice, volume: bidVol)) }
         }
         
-        let bestAsk = asksFrom1To10.first?.price ?? abs(parseInt(values["41"] ?? values["27"]))
-        let bestBid = bidsFrom1To10.first?.price ?? abs(parseInt(values["51"] ?? values["28"]))
+        let bestAsk = asksFrom1To10.first?.price ?? abs(parseInt(values["41"]))
+        let bestBid = bidsFrom1To10.first?.price ?? abs(parseInt(values["51"]))
         let totalAsk = abs(parseInt(values["121"]))
         let totalBid = abs(parseInt(values["125"]))
         
@@ -766,7 +780,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         )
     }
     
-    /// 실시간 체결(0B) 패킷에서 체결량(15) 부호 및 당일 공식 시가(16)·고가(17)·저가(18)를 파싱해 MarketTickSnapshot을 생성하는 메서드
+    /// 실시간 체결(0B) 공식 패킷(10, 15, 16, 17, 18)을 파싱해 MarketTickSnapshot을 생성하는 메서드
     private func parseTradeTickValues(symbol: String, values: [String: Any]) -> MarketTickSnapshot? {
         let rawPrice = parseInt(values["10"])
         let currentPrice = abs(rawPrice)

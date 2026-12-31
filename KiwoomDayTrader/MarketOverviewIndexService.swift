@@ -8,15 +8,16 @@
 // 3. 2026-12-27 10:20, 공유 KiwoomAuthManager(토큰 캐싱)·ApiRateLimiter(.backgroundQuery)·API 호출 URL 로깅 연동
 // 4. 2026-12-27 10:52, 키움 WebSocket 실시간 업종지수(0J: 코스피 001 · 코스닥 101 · 코스피200 201) 즉시 수신 메서드(applyRealtimeSectorTick) 추가
 // 5. 2026-12-27 11:08, 주말·공휴일 휴장일 및 장마감 후에는 최초 1회 종가 조회 후 30초 반복 REST 폴링 스킵 적용
-// 6. 2026-12-28 15:02, MTS 지수 불일치 해결을 위해 국내 지수의 지연된 CNBC 폴백을 완전 제거하고 키움 ka20001 응답 배열·전일대비기호(pred_pre_sig) 부호 보정 적용
-// 7. 2026-12-28 15:22, SwiftData 설정·단축개장일 기반 동적 KRX 장중 판별 적용(장중 국내 REST 폴링 금지, 장외 3대 지수 확보 시까지 폴링 및 ka20001 mrkt_tp·소수점 스케일 보정)
+// 6. 2026-12-28 15:02, MTS 지수 불일치 해결을 위해 국내 지수의 지연된 CNBC 폴백 제거 및 전일대비기호(pred_pre_sig) 부호 보정 적용
+// 7. 2026-12-28 15:22, SwiftData 설정·단축개장일 기반 동적 KRX 장중 판별 적용
 // 8. 2026-12-28 15:30, KRX 장전·장마감 동시호가 구간(개장 전 10분 · 종료 전 10분) 판별 추가 및 동시호가 시간대 REST API(ka20001) 조회 활성화
-// 9. 2026-12-28 15:34, 정규장 종료 후 종가 확정 유예 구간(종료 후 15분간, 일반일 15:30~15:45)까지 REST 폴링을 유지해 최종 확정 종가 지수 변동 반영
-// 10. 2026-12-28 22:25, 나스닥 100 선물(NQ=F)·나스닥 종합(^IXIC)·필라델피아 반도체(^SOX) 실시간 시세를 Yahoo Finance Chart API 1순위로 조회해 MTS 선물 시세와 동기화
-// 11. 2026-12-28 22:34, CME 나스닥 100 선물 분기 만기일 기반 활성 근월물(예: NQH27.CME) 자동 산출 및 우선 조회 적용으로 MTS 선물 가격 일치화
-// 12. 2026-12-29 19:09, SystemRuntimeSettings 중복 개장·마감 시각 프로퍼티 제거에 맞춰 KRX 공식 개장(09:00)·마감(15:30) 및 단축개장일 기준으로 통일
+// 9. 2026-12-28 15:34, 정규장 종료 후 종가 확정 유예 구간(종료 후 15분간)까지 REST 폴링을 유지해 최종 확정 종가 지수 변동 반영
+// 10. 2026-12-28 22:25, 나스닥 100 선물·나스닥 종합(^IXIC)·필라델피아 반도체(^SOX) 실시간 시세를 Yahoo Finance Chart API 1순위로 조회
+// 11. 2026-12-28 22:34, CME 나스닥 100 선물 분기 만기일 기반 활성 근월물(예: NQH27.CME) 자동 산출 및 우선 조회 적용
+// 12. 2026-12-29 19:09, KRX 공식 개장(09:00)·마감(15:30) 및 단축개장일 기준으로 통일
 // 13. 2026-12-31 12:30, 최근 45초 내 실시간 WS 0J 패킷이 수신 중인 경우 동시호가 구간에서도 ka20001 중복 REST 폴링을 생략하도록 최적화
 // 14. 2026-12-31 18:15, 업종현재가요청(ka20001) 접속 URL 조립을 KiwoomConfig.getURL("ka20001", isMockTrading:) 단일 호출로 일원화
+// 15. 2026-12-31 21:53, Postman 공식 스펙에 따라 ka20001 비공식 배열·필드 폴백 및 임의 /100.0 스케일 보정 로직 완전 제거
 // ============================================================================
 
 import Foundation
@@ -119,10 +120,7 @@ final class MarketOverviewIndexService: ObservableObject {
         default: return
         }
         
-        let normalizedPrice = normalizeIndexPointScale(tick.price)
-        let normalizedChange = normalizeIndexPointScale(abs(tick.change)) * (tick.change < 0 ? -1.0 : 1.0)
-        
-        guard let idx = indices.firstIndex(where: { $0.id == targetId }), normalizedPrice > 0 else { return }
+        guard let idx = indices.firstIndex(where: { $0.id == targetId }), tick.price > 0 else { return }
         let existing = indices[idx]
         if existing.price > 0 {
             previousPriceMap[targetId] = existing.price
@@ -132,8 +130,8 @@ final class MarketOverviewIndexService: ObservableObject {
             id: existing.id,
             name: existing.name,
             regionLabel: "KRX·실시간",
-            price: normalizedPrice,
-            change: normalizedChange,
+            price: tick.price,
+            change: tick.change,
             changePercent: tick.changePercent,
             isMarketClosed: false
         )
@@ -286,7 +284,6 @@ final class MarketOverviewIndexService: ObservableObject {
         var allDomesticSucceededThisCycle = true
         
         for item in domesticDefs {
-            // 실시간 WS 0J가 최근 45초 내 수신 중이면 정규장·동시호가 모두 ka20001 중복 REST 폴링 생략
             if !forceDomestic, isWebSocketTickFresh(for: item.id, at: now),
                let current = indices.first(where: { $0.id == item.id }) {
                 nextList.append(current)
@@ -450,6 +447,7 @@ final class MarketOverviewIndexService: ObservableObject {
     }
     
     // [MarketOverviewIndexService.swift - 블럭 4/5]
+    /// 키움 업종현재가요청(ka20001) 공식 응답 스펙(cur_prc, pred_pre, pred_pre_sig, flu_rt)만 파싱하는 내부 메서드
     private func fetchDomesticIndexFromKiwoom(
         id: String,
         name: String,
@@ -521,18 +519,8 @@ final class MarketOverviewIndexService: ObservableObject {
             return nil
         }
         
-        let payloadDict: [String: Any] = {
-            if let list = json["stk_inds_cur_prc_qry"] as? [[String: Any]], let first = list.first {
-                return first
-            }
-            if let list = json["inds_cur_prc_qry"] as? [[String: Any]], let first = list.first {
-                return first
-            }
-            return json
-        }()
-        
-        let rawPrice = parseDouble(payloadDict["cur_prc"] ?? payloadDict["inds_cur_prc"])
-        let price = normalizeIndexPointScale(abs(rawPrice))
+        let rawPrice = parseDouble(json["cur_prc"])
+        let price = abs(rawPrice)
         guard price > 0 else {
             emitApiLog(
                 symbol: id,
@@ -542,11 +530,10 @@ final class MarketOverviewIndexService: ObservableObject {
             return nil
         }
         
-        let rawChange = parseDouble(payloadDict["pred_pre"] ?? payloadDict["cmpr_pric"])
-        var change = normalizeIndexPointScale(abs(rawChange)) * (rawChange < 0 ? -1.0 : 1.0)
-        var changePercent = parseDouble(payloadDict["flu_rt"] ?? payloadDict["prdy_ctrt"])
+        var change = parseDouble(json["pred_pre"])
+        var changePercent = parseDouble(json["flu_rt"])
         
-        let preSig = (payloadDict["pred_pre_sig"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let preSig = (json["pred_pre_sig"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if preSig == "4" || preSig == "5" || rawPrice < 0 {
             change = -abs(change)
             changePercent = -abs(changePercent)
@@ -570,12 +557,6 @@ final class MarketOverviewIndexService: ObservableObject {
             changePercent: changePercent,
             isMarketClosed: false
         )
-    }
-    
-    /// 키움 업종지수 정수 스케일(예: 514231 -> 5142.31)이 내려올 경우 소수점 2자리 지수 단위로 보정하는 헬퍼
-    private func normalizeIndexPointScale(_ value: Double) -> Double {
-        guard value >= 30_000.0 else { return value }
-        return value / 100.0
     }
     
     private func emitApiLog(symbol: String, message: String, isError: Bool) {

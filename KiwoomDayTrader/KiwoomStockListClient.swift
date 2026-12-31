@@ -6,6 +6,7 @@
 // 1. 2026-12-25 23:42, ka10099 전체 메타데이터 파싱 및 코스피·코스닥 각 시장 내 시가총액·시가총액순위를 산출
 // 2. 2026-12-26 23:05, API 호출기록 로깅 스위치 활성 시 전종목 조회 최종 URL(baseURL + endpoint) 및 응답 로그 기록 추가
 // 3. 2026-12-31 18:12, 전종목코드리스트요청(ka10099) 접속 URL 조립을 KiwoomConfig.getURL("ka10099", isMockTrading:) 단일 호출로 일원화
+// 4. 2026-12-31 22:04, Postman 공식 스펙(ka10099: list, code, name)에 따라 비공식 추측성 키(stk_list, stk_cd, stk_nm) 및 A 접두사 치환 제거
 // ============================================================================
 
 import Foundation
@@ -74,9 +75,7 @@ actor KiwoomStockListClient {
                 continue
             }
             
-            let list = (json["list"] as? [[String: Any]])
-            ?? (json["stk_list"] as? [[String: Any]])
-            ?? []
+            let list = (json["list"] as? [[String: Any]]) ?? []
             
             emitApiLogIfEnabled(
                 message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), 시장:\(marketLabel), 수신:\(list.count)종목",
@@ -84,11 +83,10 @@ actor KiwoomStockListClient {
             )
             var rawMarketItems: [StockSearchItem] = []
             for item in list {
-                let rawCode = ((item["code"] as? String) ?? (item["stk_cd"] as? String) ?? "")
-                    .replacingOccurrences(of: "A", with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let name = ((item["name"] as? String) ?? (item["stk_nm"] as? String) ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawCode = (item["code"] as? String ?? "")
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+                let name = (item["name"] as? String ?? "")
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
                 guard rawCode.count == 6, !name.isEmpty else { continue }
                 
                 let lastPrice = abs(parseInt(item["lastPrice"]))
@@ -157,14 +155,14 @@ actor KiwoomStockListClient {
     }
     
     private func stringField(_ raw: Any?) -> String {
-        return (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (raw as? String)?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines) ?? ""
     }
     
     private func parseInt(_ raw: Any?) -> Int {
         if let intVal = raw as? Int { return intVal }
         if let doubleVal = raw as? Double { return Int(doubleVal) }
         if let strVal = raw as? String {
-            let cleaned = strVal.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
+            let cleaned = strVal.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: CharacterSet.whitespaces)
             return Int(cleaned) ?? Int(Double(cleaned) ?? 0)
         }
         return 0

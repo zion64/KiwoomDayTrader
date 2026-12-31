@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		84930CA130DFFDD3000F5DE8 /* .gitignore in Resources */ = {isa = PBXBuildFile; fileRef = 84930CA030DFFDD3000F5DE8 /* .gitignore */; };
 		849C33BD30E61BC200F4C58F /* Article.txt in Resources */ = {isa = PBXBuildFile; fileRef = 849C33BC30E61BC200F4C58F /* Article.txt */; };
+		849C33C130E67C6700F4C58F /* CHANGELOG.md in Resources */ = {isa = PBXBuildFile; fileRef = 849C33C030E67C6700F4C58F /* CHANGELOG.md */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -35,6 +36,7 @@
 		847169EB30E4117700C241FC /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
 		84930CA030DFFDD3000F5DE8 /* .gitignore */ = {isa = PBXFileReference; lastKnownFileType = text; path = .gitignore; sourceTree = "<group>"; };
 		849C33BC30E61BC200F4C58F /* Article.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = Article.txt; sourceTree = "<group>"; };
+		849C33C030E67C6700F4C58F /* CHANGELOG.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = CHANGELOG.md; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -83,6 +85,7 @@
 		846C87D330DE2E8600844D78 = {
 			isa = PBXGroup;
 			children = (
+				849C33C030E67C6700F4C58F /* CHANGELOG.md */,
 				849C33BC30E61BC200F4C58F /* Article.txt */,
 				847169EB30E4117700C241FC /* README.md */,
 				84930CA030DFFDD3000F5DE8 /* .gitignore */,
@@ -224,6 +227,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				849C33C130E67C6700F4C58F /* CHANGELOG.md in Resources */,
 				849C33BD30E61BC200F4C58F /* Article.txt in Resources */,
 				84930CA130DFFDD3000F5DE8 /* .gitignore in Resources */,
 			);
