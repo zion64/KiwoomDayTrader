@@ -1,7 +1,7 @@
 // [KiwoomWebSocketClient.swift - 블럭 1/9]
 // ============================================================================
 // 파일명: KiwoomWebSocketClient.swift
-// 설명: 키움 실시간 WebSocket(0B·0D·0g·00·04·0J·0s) 24시간 무중단 수신, 서버 PING 즉시 반송 및 일일 점검(06:50/07:50) 스마트 대기 모듈
+// 설명: 키움 실시간 WebSocket(0B·0D·0g·00·04·0J·0s) 24시간 무중단 수신, 그룹 격리 증분 구독(grp_no 분리) 및 서버 PING 반송 모듈
 // 변경이력:
 // 1. 2026-12-26 01:36, 키움 실시간 WebSocket(0B 체결 · 0D 10단계 호가잔량) 스트림 수신 및 10호가 파싱 구현
 // 2. 2026-12-27 09:58, 실시간 주문체결(00) 및 잔고(04) 통보 구독·파싱 및 executionNoticeStream() 추가
@@ -21,6 +21,8 @@
 // 16. 2026-12-30 00:52, 월~토 06:50~06:55 정기 점검 구간 추가 및 07:50~07:55 점검 직후 프리마켓 개장 전 선제적 신규 토큰 발급 재연결 적용
 // 17. 2026-12-31 11:42, 정상 연결을 스스로 끊던 35초 무수신 강제 종료 제거 — 서버 PING 수신 시 원문 그대로 반송(Echo)하여 무중단 유지
 // 18. 2026-12-31 12:15, Swift 6 비동기 컨텍스트 호환을 위해 NSLock.lock()/unlock()을 OSAllocatedUnfairLock.withLock으로 교체
+// 19. 2026-12-31 13:25, 바스켓 종목 추가 시 기존 grp_no:"1" 덮어쓰기(시세 멈춤) 방지를 위해 신규 그룹 번호(grp_no: 2, 3...) 격리 증분 구독 및 첫 0D 호가 즉시 반영 적용
+// 20. 2026-12-31 14:33, 추측성 4자리 업종코드(0001/0101/0201) 제거 및 키움 공식 3자리 표준 업종코드(001/101/201)만 구독하도록 정리
 // ============================================================================
 
 import Foundation
@@ -46,7 +48,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
     private var isLoginAuthenticated: Bool = false
     private var shouldForceTokenRefreshOnNextConnect: Bool = false
     private var subscribedSymbols: [String] = .init()
-    private var activeRegisteredItems: Set<String> = .init()
+    private var itemToGroupNumberMap: [String: String] = .init()
+    private var nextSubscriptionGroupNumber: Int = 2
     private var lastMessageTimestamp: Date = Date()
     private var lastPingSentTimestamp: Date = Date()
     
@@ -134,7 +137,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         shouldMaintainConnection = false
         isSocketOpen = false
         isLoginAuthenticated = false
-        activeRegisteredItems.removeAll()
+        itemToGroupNumberMap.removeAll()
+        nextSubscriptionGroupNumber = 2
         supervisorTask?.cancel()
         supervisorTask = nil
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
@@ -143,7 +147,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         continuation = nil
     }
     
-    /// 관심종목 변경 시 최초 등록(grp_no:"1", refresh:"0") 이후에는 동일 grp_no:"1"에 refresh:"1"로 추가분만 등록하고 제거분만 REMOVE 하는 메서드
+    /// 관심종목 변경 시 최초 등록(grp_no:"1", refresh:"0") 이후에는 신규 그룹 번호(grp_no:"2","3"...)로 추가분만 등록하고 제거분만 REMOVE 하는 메서드
     func subscribe(symbols: [String]) async throws {
         let uniqueTrimmed = Array(
             NSOrderedSet(
@@ -157,7 +161,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         self.subscribedSymbols = cappedSymbols
         
         guard let task = webSocketTask, isSocketOpen, isLoginAuthenticated else { return }
-        if activeRegisteredItems.isEmpty {
+        if itemToGroupNumberMap.isEmpty {
             try await sendInitialGroupSubscription(symbols: cappedSymbols, on: task)
         } else {
             try await sendIncrementalGroupDelta(symbols: cappedSymbols, on: task)
@@ -224,7 +228,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             task.resume()
             self.isSocketOpen = true
             self.isLoginAuthenticated = false
-            self.activeRegisteredItems.removeAll()
+            self.itemToGroupNumberMap.removeAll()
+            self.nextSubscriptionGroupNumber = 2
             self.lastMessageTimestamp = Date()
             self.lastPingSentTimestamp = Date()
             
@@ -240,7 +245,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             
             isSocketOpen = false
             isLoginAuthenticated = false
-            activeRegisteredItems.removeAll()
+            itemToGroupNumberMap.removeAll()
+            nextSubscriptionGroupNumber = 2
             task.cancel(with: .goingAway, reason: nil)
             if self.webSocketTask === task {
                 self.webSocketTask = nil
@@ -413,14 +419,13 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         }
         return formattedSymbols
     }
-    
     // [KiwoomWebSocketClient.swift - 블럭 7/9]
     /// LOGIN 승인 완료 직후 최초 1회 전체 항목(0B·0D·0g + 0J + 00·04·0s)을 grp_no:"1", refresh:"0"으로 일괄 등록하는 메서드
     private func sendInitialGroupSubscription(symbols: [String], on task: URLSessionWebSocketTask) async throws {
         let formattedSymbols = await formatSymbolsForSubscription(symbols)
         var dataList: [[String: Any]] = [
             [
-                "item": ["001", "101", "201", "0001", "0101", "0201"],
+                "item": ["001", "101", "201"],
                 "type": ["0J"]
             ],
             [
@@ -442,41 +447,56 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             "data": dataList
         ]
         try await sendJSON(subscribePayload, on: task)
-        self.activeRegisteredItems = Set(formattedSymbols)
+        self.itemToGroupNumberMap.removeAll()
+        for item in formattedSymbols {
+            self.itemToGroupNumberMap[item] = "1"
+        }
+        self.nextSubscriptionGroupNumber = 2
         
         let symbolListText = formattedSymbols.isEmpty ? "없음" : formattedSymbols.joined(separator: ", ")
         emitSocketLog("📡 [WS 초기 구독(REG grp:1, refresh:0)] 종목 " + String(formattedSymbols.count) + "개 (" + symbolListText + ") [0B·0D·0g] + 업종(0J)·체결(00/04)·장시작(0s)")
     }
     
-    /// 실시간 수신 중 바스켓 변경 시 동일 grp_no:"1" 그룹을 유지한 채 추가 종목만 refresh:"1"로 등록하고 제외 종목만 REMOVE 하는 메서드
+    /// 실시간 수신 중 바스켓 변경 시 기존 grp_no:"1"을 건드리지 않고 새 그룹 번호(grp_no:"2","3"...)로 추가분만 등록하고 제거분만 원래 그룹에서 REMOVE 하는 메서드
     private func sendIncrementalGroupDelta(symbols: [String], on task: URLSessionWebSocketTask) async throws {
         let nextFormatted = await formatSymbolsForSubscription(symbols)
         let nextSet = Set(nextFormatted)
-        let addedItems = nextFormatted.filter { !activeRegisteredItems.contains($0) }
-        let removedItems = Array(activeRegisteredItems.subtracting(nextSet))
+        let existingSet = Set(itemToGroupNumberMap.keys)
+        let addedItems = nextFormatted.filter { !existingSet.contains($0) }
+        let removedItems = Array(existingSet.subtracting(nextSet))
         
         if !removedItems.isEmpty {
-            let removePayload: [String: Any] = [
-                "trnm": "REMOVE",
-                "grp_no": "1",
-                "data": [
-                    [
-                        "item": removedItems,
-                        "type": ["0B", "0D", "0g"]
+            var itemsByGroup: [String: [String]] = .init()
+            for item in removedItems {
+                let grp = itemToGroupNumberMap[item] ?? "1"
+                itemsByGroup[grp, default: .init()].append(item)
+            }
+            for (grpNo, groupItems) in itemsByGroup {
+                let removePayload: [String: Any] = [
+                    "trnm": "REMOVE",
+                    "grp_no": grpNo,
+                    "data": [
+                        [
+                            "item": groupItems,
+                            "type": ["0B", "0D", "0g"]
+                        ]
                     ]
                 ]
-            ]
-            try? await sendJSON(removePayload, on: task)
-            for item in removedItems {
-                activeRegisteredItems.remove(item)
+                try? await sendJSON(removePayload, on: task)
+                for item in groupItems {
+                    itemToGroupNumberMap.removeValue(forKey: item)
+                }
+                emitSocketLog("➖ [WS 증분 해지(REMOVE grp:" + grpNo + ")] " + groupItems.joined(separator: ", "))
             }
-            emitSocketLog("➖ [WS 증분 해지(REMOVE grp:1)] " + removedItems.joined(separator: ", "))
         }
         
         if !addedItems.isEmpty {
+            let assignedGroupNo = String(nextSubscriptionGroupNumber)
+            nextSubscriptionGroupNumber += 1
+            
             let addPayload: [String: Any] = [
                 "trnm": "REG",
-                "grp_no": "1",
+                "grp_no": assignedGroupNo,
                 "refresh": "1",
                 "data": [
                     [
@@ -487,9 +507,9 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             ]
             try await sendJSON(addPayload, on: task)
             for item in addedItems {
-                activeRegisteredItems.insert(item)
+                itemToGroupNumberMap[item] = assignedGroupNo
             }
-            emitSocketLog("➕ [WS 동일그룹 증분 추가(REG grp:1, refresh:1)] " + addedItems.joined(separator: ", "))
+            emitSocketLog("➕ [WS 격리그룹 증분 추가(REG grp:" + assignedGroupNo + ", refresh:1)] " + addedItems.joined(separator: ", "))
         }
     }
     
@@ -499,7 +519,6 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         guard let text = String(data: data, encoding: .utf8) else { return }
         try await task.send(.string(text))
     }
-    
     // [KiwoomWebSocketClient.swift - 블럭 8/9]
     /// 서버로부터 수신한 WebSocket 텍스트 메시지를 전문 유형(PING, LOGIN, REG, REMOVE, REAL)별로 분기 처리하는 메서드
     private func handleIncomingText(_ text: String, task: URLSessionWebSocketTask) async {
@@ -603,7 +622,6 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             timestamp: Date()
         )
     }
-    
     // [KiwoomWebSocketClient.swift - 블럭 9/9]
     /// 키움 실시간 주식종목정보(0g) 패킷에서 기준가(307)·상한가(305)·하한가(306)·증거금율(382)·종목정보(370)를 파싱하는 메서드
     private func parseSymbolReferenceInfo(symbol: String, values: [String: Any]) -> SymbolReferenceInfoTick? {
@@ -699,7 +717,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         )
     }
     
-    /// 실시간 호가잔량(0D) 패킷을 파싱하고 체결(0B) 대기 없이 즉시 10호가 스냅샷을 방출(volume: 0)하는 메서드
+    /// 실시간 호가잔량(0D) 패킷을 파싱하고 첫 체결(0B) 전에도 최우선 호가 기준 즉시 10호가 스냅샷을 방출(volume: 0)하는 메서드
     private func parseOrderBookValues(symbol: String, values: [String: Any]) -> MarketTickSnapshot? {
         var asksFrom1To10: [OrderBookLevel] = .init()
         var bidsFrom1To10: [OrderBookLevel] = .init()
@@ -726,7 +744,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         if !asksFrom1To10.isEmpty { askLevelsMap[symbol] = asksFrom1To10.reversed() }
         if !bidsFrom1To10.isEmpty { bidLevelsMap[symbol] = bidsFrom1To10 }
         
-        let refPrice = lastPriceMap[symbol] ?? bestBid
+        let refPrice = lastPriceMap[symbol] ?? (bestBid > 0 ? bestBid : bestAsk)
         guard refPrice > 0 else { return nil }
         let isBuySide = lastTradeBuySideMap[symbol] ?? true
         
