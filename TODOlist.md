@@ -117,6 +117,7 @@
 - 완료일시: 2027-01-01 16:38:57
 - 완료 결과: `SystemRuntimeSettings`에 환경별 초당 요청값을 추가하고 구버전 설정에는 모의 1회/초·실전 5회/초 기본값을 적용했습니다. 키움 API 설정 UI에서 값을 수정하면 저장된 설정으로 공유 `ApiRateLimiter`를 교체 없이 갱신하며, 기존 마지막 호출 시각과 우선순위 대기열을 보존합니다. 제한이 낮아져 대기 중인 경우 새 간격을 다시 계산하고, 제한값을 높여도 큐는 한 슬롯씩 순차 승인합니다. 요청 간격은 상한 초과를 방지하도록 5% 여유를 둡니다.
 - 완료 검증: 구버전 설정 fallback·잘못된 양수 미만 설정 정규화·환경별 기본값·실행 중 제한 변경 시 대기 시간 재계산·제한 상향 후 우선순위와 호출 간격 유지를 검증하는 테스트를 추가했습니다. `xcodebuild test -project KiwoomDayTrader.xcodeproj -scheme KiwoomDayTrader -destination 'platform=macOS' -only-testing:KiwoomDayTraderTests` 성공, `git diff --check` 통과. 테스트 스크립트가 `CURRENT_PROJECT_VERSION`을 16으로 변경해 테스트 전 작업트리 값 15로 복원했습니다. REST 요청 수는 늘리지 않았습니다.
+- 구현 커밋: [`a0b8a3c0210aa73d46fc1daeea8c5eda2c446074`](https://github.com/zion64/KiwoomDayTrader/commit/a0b8a3c0210aa73d46fc1daeea8c5eda2c446074)
 
 ### <span style="color: red">8. 휴장일 관리 화면의 `solYear` 라벨을 사용자 친화적으로 변경 — 완료</span>
 
