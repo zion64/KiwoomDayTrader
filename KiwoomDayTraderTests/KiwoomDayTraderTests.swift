@@ -112,4 +112,54 @@ struct KiwoomDayTraderTests {
 
         #expect(try fingerprint(responseType: "String") != fingerprint(responseType: "Number"))
     }
+
+    @Test func accountSummaryParserMapsOfficialKt00004Fields() {
+        let summary = KiwoomAccountClient.parseAccountSummary(from: [
+            "entr": "125000",
+            "tot_pur_amt": "100000",
+            "tot_est_amt": "102500",
+            "lspft": "2500",
+            "lspft_rt": "2.5",
+            "ord_alow_amt": "999999",
+            "tot_evlt_amt": "888888",
+            "tot_evlt_pl": "777777",
+            "tot_prft_rt": "66.6"
+        ])
+
+        #expect(summary.depositAmount == 125_000)
+        #expect(summary.totalPurchaseAmount == 100_000)
+        #expect(summary.totalEvaluationAmount == 102_500)
+        #expect(summary.totalProfitLossAmount == 2_500)
+        #expect(summary.totalProfitLossRate == 2.5)
+    }
+
+    @Test func accountSummaryParserDefaultsMissingAndEmptyFieldsToZero() {
+        let summary = KiwoomAccountClient.parseAccountSummary(from: [
+            "entr": "",
+            "tot_pur_amt": " ",
+            "lspft_rt": ""
+        ])
+
+        #expect(summary.depositAmount == 0)
+        #expect(summary.totalPurchaseAmount == 0)
+        #expect(summary.totalEvaluationAmount == 0)
+        #expect(summary.totalProfitLossAmount == 0)
+        #expect(summary.totalProfitLossRate == 0)
+        #expect(summary.holdings.isEmpty)
+    }
+
+    @Test func accountSummaryParserDoesNotUseKt00018OnlyFields() {
+        let summary = KiwoomAccountClient.parseAccountSummary(from: [
+            "ord_alow_amt": "999999",
+            "tot_evlt_amt": "888888",
+            "tot_evlt_pl": "777777",
+            "tot_prft_rt": "66.6"
+        ])
+
+        #expect(summary.depositAmount == 0)
+        #expect(summary.totalPurchaseAmount == 0)
+        #expect(summary.totalEvaluationAmount == 0)
+        #expect(summary.totalProfitLossAmount == 0)
+        #expect(summary.totalProfitLossRate == 0)
+    }
 }

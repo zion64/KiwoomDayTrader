@@ -79,7 +79,7 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
             )
         }
         
-        let returnCode = parseInt(json["return_code"])
+        let returnCode = Self.parseInt(json["return_code"])
         let returnMsg = (json["return_msg"] as? String) ?? ""
         if returnCode != 0 {
             let errMsg = returnMsg.isEmpty ? "서버 오류 코드 \(returnCode)" : returnMsg
@@ -94,13 +94,23 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
             )
         }
         
+        let summary = Self.parseAccountSummary(from: json)
+
+        emitApiLogIfEnabled(
+            message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), code:0, 예수금:\(CurrencyFormatter.formatKRW(summary.depositAmount)), 보유:\(summary.holdings.count)종목",
+            isError: false
+        )
+
+        return summary
+    }
+
+    static func parseAccountSummary(from json: [String: Any]) -> AccountSummary {
         let deposit = parseInt(json["entr"])
-        // [KiwoomAccountClient.swift - 블럭 3/3]
         let totalPurchase = parseInt(json["tot_pur_amt"])
         let totalEval = parseInt(json["tot_est_amt"])
         let totalPnl = parseInt(json["lspft"])
         let totalRate = parseDouble(json["lspft_rt"])
-        
+
         var parsedHoldings: [HoldingPosition] = []
         if let rawList = json["stk_acnt_evlt_prst"] as? [[String: Any]] {
             for item in rawList {
@@ -127,12 +137,7 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
                 )
             }
         }
-        
-        emitApiLogIfEnabled(
-            message: "[REST 응답] \(url.absoluteString) | HTTP:\(httpResponse.statusCode), code:0, 예수금:\(CurrencyFormatter.formatKRW(deposit)), 보유:\(parsedHoldings.count)종목",
-            isError: false
-        )
-        
+
         return AccountSummary(
             depositAmount: deposit,
             totalPurchaseAmount: totalPurchase,
@@ -148,7 +153,7 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
         apiLogCallback?(nil, message, isError)
     }
     
-    private func parseInt(_ raw: Any?) -> Int {
+    private static func parseInt(_ raw: Any?) -> Int {
         if let intVal = raw as? Int { return intVal }
         if let doubleVal = raw as? Double { return Int(doubleVal) }
         if let strVal = raw as? String {
@@ -158,7 +163,7 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
         return 0
     }
     
-    private func parseDouble(_ raw: Any?) -> Double {
+    private static func parseDouble(_ raw: Any?) -> Double {
         if let doubleVal = raw as? Double { return doubleVal }
         if let intVal = raw as? Int { return Double(intVal) }
         if let strVal = raw as? String {
