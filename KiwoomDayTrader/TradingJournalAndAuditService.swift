@@ -56,8 +56,10 @@ final class TradingJournalAndAuditService: ObservableObject {
             let restored = await TradingAuditLogStoreActor.shared.fetchRecentAuditLogs(limit: 200)
             if !restored.isEmpty {
                 await MainActor.run { [weak self] in
-                    guard let self = self, self.logs.isEmpty else { return }
-                    self.logs = restored
+                    guard let self else { return }
+                    let existingIDs = Set(self.logs.map(\.id))
+                    let mergedLogs = self.logs + restored.filter { !existingIDs.contains($0.id) }
+                    self.logs = Array(mergedLogs.sorted { $0.timestamp > $1.timestamp }.prefix(500))
                 }
             }
         }

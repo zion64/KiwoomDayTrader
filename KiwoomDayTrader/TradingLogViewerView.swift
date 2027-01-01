@@ -55,21 +55,20 @@ struct TradingLogViewerView: View {
                 
                 Spacer()
                 
-                if restoredCount > 0 || hideRestoredLogs {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            hideRestoredLogs.toggle()
-                        }
-                    } label: {
-                        Label(
-                            hideRestoredLogs ? "복원 로그 숨김 중 (\(restoredCount)건)" : "복원 로그 숨기기 (\(restoredCount)건)",
-                            systemImage: hideRestoredLogs ? "eye.slash.fill" : "eye.slash"
-                        )
-                        .scaledFont(size: 11, weight: .semibold, scale: fontScale)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        hideRestoredLogs.toggle()
                     }
-                    .buttonStyle(.bordered)
-                    .tint(hideRestoredLogs ? .orange : .secondary)
+                } label: {
+                    Label(
+                        hideRestoredLogs ? "복원 로그 숨김 중 (\(restoredCount)건)" : "복원 로그 숨기기 (\(restoredCount)건)",
+                        systemImage: hideRestoredLogs ? "eye.slash.fill" : "eye.slash"
+                    )
+                    .scaledFont(size: 11, weight: .semibold, scale: fontScale)
                 }
+                .buttonStyle(.bordered)
+                .tint(hideRestoredLogs ? .orange : .secondary)
+                .disabled(restoredCount == 0 && !hideRestoredLogs)
                 
                 if coordinator.lastExportedJournalURL != nil {
                     Button {

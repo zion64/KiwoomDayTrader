@@ -82,6 +82,7 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
     }
     
     /// 장중(08:00~20:00)에는 ka10001만 호출하고, 장 마감 후·야간에는 ka10004·ka10003까지 조회하여 공식 스냅샷을 반환하는 메서드
+    /// - Parameter symbol: 조회할 종목코드(예: "005930"). 거래소 접미사(_NX/_AL)가 있으면 제거한 뒤 현재 거래소 설정에 맞춰 API 요청 코드를 생성합니다.
     func fetchOfficialQuoteSnapshot(symbol: String) async throws -> OfficialStockQuoteSnapshot {
         let resolved = await resolveExchangeQualifiedSymbol(symbol)
         let cleanSymbol = resolved.clean
