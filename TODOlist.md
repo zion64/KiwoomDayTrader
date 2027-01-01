@@ -60,6 +60,7 @@
 - 완료일시: 2027-01-01 15:08:36
 - 완료 결과: `KiwoomAccountClient`의 응답 매핑을 합성 JSON으로 직접 검증할 수 있도록 파서 로직을 분리했습니다. 공식 `kt00004(계좌평가현황요청)` 필드 매핑, 필드 누락·빈 값의 0 기본값, `kt00018(계좌평가잔고내역요청)` 전용 필드 미사용을 확인하는 테스트 3개를 추가했습니다.
 - 완료 검증: `xcodebuild test -project KiwoomDayTrader.xcodeproj -scheme KiwoomDayTrader -destination 'platform=macOS' -only-testing:KiwoomDayTraderTests` 성공. Xcode 테스트 스크립트가 변경한 빌드 번호는 기존 값으로 복원했고, `git diff --check` 통과.
+- 커밋 해시: [`3770bff6da44751a39029a8ac931698c69f1aea7`](https://github.com/zion64/KiwoomDayTrader/commit/3770bff6da44751a39029a8ac931698c69f1aea7)
 
 ### <span style="color: red">3. OAuth `authorization` 헤더 명세 차이 확인 — 완료</span>
 
