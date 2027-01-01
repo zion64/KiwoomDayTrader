@@ -1,0 +1,38 @@
+meta {
+  name: 0D - Order Book
+  type: ws
+  seq: 2
+}
+
+ws {
+  url: {{wsUrl}}/api/websocket
+}
+
+body:ws {
+  LOGIN [json] {
+    {
+      "trnm": "LOGIN",
+      "token": "{{accessToken}}"
+    }
+  }
+
+  Subscribe 0D [json] {
+    {
+      "trnm": "REG",
+      "grp_no": "1",
+      "refresh": "0",
+      "data": [
+        {
+          "item": ["005930"],
+          "type": ["0D"]
+        }
+      ]
+    }
+  }
+
+  Echo server PING manually [json] {
+    {
+      "trnm": "PING"
+    }
+  }
+}

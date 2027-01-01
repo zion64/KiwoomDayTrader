@@ -1,0 +1,6 @@
+{
+  "version": "1",
+  "name": "Kiwoom WebSocket",
+  "type": "collection",
+  "defaultEnvironment": "Mock"
+}

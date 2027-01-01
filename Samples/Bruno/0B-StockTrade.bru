@@ -1,0 +1,38 @@
+meta {
+  name: 0B - Stock Trade
+  type: ws
+  seq: 1
+}
+
+ws {
+  url: {{wsUrl}}/api/websocket
+}
+
+body:ws {
+  LOGIN [json] {
+    {
+      "trnm": "LOGIN",
+      "token": "{{accessToken}}"
+    }
+  }
+
+  Subscribe 0B [json] {
+    {
+      "trnm": "REG",
+      "grp_no": "1",
+      "refresh": "0",
+      "data": [
+        {
+          "item": ["005930"],
+          "type": ["0B"]
+        }
+      ]
+    }
+  }
+
+  Echo server PING manually [json] {
+    {
+      "trnm": "PING"
+    }
+  }
+}
