@@ -145,6 +145,7 @@
 - 완료일시: 2027-01-01 15:34:51
 - 완료 결과: 상단 툴바의 화면 라벨을 `동기화할 연도`로 바꾸고 기술 변수명에 맞춘 고정폭 글꼴을 제거했습니다. `fixedSize`를 적용해 한글 라벨이 줄바꿈되지 않도록 했으며, 연도 저장 및 동기화 코드는 변경하지 않았습니다.
 - 완료 검증: `xcodebuild build -project KiwoomDayTrader.xcodeproj -scheme KiwoomDayTrader -destination 'platform=macOS'` 성공, `git diff --check` 통과. 프로젝트 빌드 스크립트가 `CURRENT_PROJECT_VERSION`을 15로 올려 기존 변경값 14로 복원했습니다. 빌드 로그에 `Cannot find "KiwoomDayTrader.xcodeproj/../YES"` 메시지가 있었지만 빌드는 성공했습니다.
+- 커밋 해시: [`7566676fdc747b44ca1627be3de06f7b6e23246a`](https://github.com/zion64/KiwoomDayTrader/commit/7566676fdc747b44ca1627be3de06f7b6e23246a)
 
 ### <span style="color: red">11. 종목별 API 응답을 카드에 점진 반영 — 완료</span>
 
