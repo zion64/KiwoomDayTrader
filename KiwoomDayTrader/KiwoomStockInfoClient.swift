@@ -26,7 +26,6 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
     private let rateLimiter: RateLimitingProtocol
     private let session: URLSession
     private var apiLogCallback: ApiLogCallback?
-    private let seoulTimeZone = TimeZone(identifier: "Asia/Seoul")!
     
     init(
         isMockTrading: Bool,
@@ -71,10 +70,17 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         }
     }
     
-    /// 현재 시각이 실시간 WebSocket(0B·0D)이 활발히 수신되는 장 운영 시간대(평일 08:00~20:00 KST)인지 판별하는 헬퍼 메서드
+    /// 현재 시각이 휴장일이 아닌 평일의 실시간 WebSocket(0B·0D) 운영 시간대(08:00~20:00 KST)인지 판별하는 헬퍼 메서드
     private func isActiveRealtimeMarketWindow(at date: Date = Date()) -> Bool {
+        let isHoliday = KRXMarketHolidayCalendar.holidayDescription(for: date) != nil
+        return Self.isWithinRealtimeOrderBookWindow(at: date, isHoliday: isHoliday)
+    }
+
+    nonisolated static func isWithinRealtimeOrderBookWindow(at date: Date, isHoliday: Bool) -> Bool {
+        guard !isHoliday else { return false }
+
         var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = seoulTimeZone
+        cal.timeZone = TimeZone(identifier: "Asia/Seoul")!
         let comps = cal.dateComponents([.weekday, .hour, .minute], from: date)
         let weekday = comps.weekday ?? 2
         guard weekday >= 2 && weekday <= 6 else { return false }
@@ -82,7 +88,7 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         return minutes >= (8 * 60) && minutes < (20 * 60)
     }
     
-    /// 장중(08:00~20:00)에는 ka10001만 호출하고, 장 마감 후·야간에는 ka10004·ka10003까지 조회하여 공식 스냅샷을 반환하는 메서드
+    /// 휴장일이 아닌 평일 08:00~20:00에는 ka10001만 호출하고, 나머지 시간에는 ka10004·ka10003까지 조회하여 공식 스냅샷을 반환하는 메서드
     /// - Parameter symbol: 조회할 종목코드(예: "005930"). 거래소 접미사(_NX/_AL)가 있으면 제거한 뒤 현재 거래소 설정에 맞춰 API 요청 코드를 생성합니다.
     func fetchOfficialQuoteSnapshot(symbol: String) async throws -> OfficialStockQuoteSnapshot {
         try await fetchOfficialQuoteSnapshot(symbol: symbol, onUpdate: { _ in })

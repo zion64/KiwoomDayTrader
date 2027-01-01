@@ -733,6 +733,21 @@ private struct SymbolManualOrderBar: View {
     }
 }
 // [LiveSymbolMetricsPanelView.swift - 블럭 9/11]
+enum OrderBookDataStatus {
+    static func label(hasAskLevels: Bool, hasBidLevels: Bool) -> String {
+        if hasAskLevels && hasBidLevels {
+            return "10호가 · 클릭 시 단가 입력"
+        }
+        if hasAskLevels {
+            return "매도호가만 수신"
+        }
+        if hasBidLevels {
+            return "매수호가만 수신"
+        }
+        return "호가 미수신 · 대체 가격 단계 표시"
+    }
+}
+
 /// 실시간 10단계 호가창(좌상단 매도잔량 · 우상단 기준가/시가/고가/저가 · 중앙 고정 칼럼 호가·배지 · 좌하단 체결 · 우하단 매수잔량) 전용 서브뷰
 private struct OrderBook10LevelView: View {
     let metrics: SymbolLiveMetrics
@@ -756,7 +771,12 @@ private struct OrderBook10LevelView: View {
                 Text("매도잔량")
                     .foregroundColor(.blue)
                 Spacer()
-                Text(metrics.askLevels.isEmpty ? "10호가 (클릭 시 단가 입력)" : "10호가 · 클릭 시 단가 입력")
+                Text(
+                    OrderBookDataStatus.label(
+                        hasAskLevels: !metrics.askLevels.isEmpty,
+                        hasBidLevels: !metrics.bidLevels.isEmpty
+                    )
+                )
                     .foregroundColor(.secondary)
                 Spacer()
                 Text("매수잔량")

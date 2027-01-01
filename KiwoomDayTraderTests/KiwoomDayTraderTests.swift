@@ -162,7 +162,38 @@ struct KiwoomDayTraderTests {
         #expect(summary.totalProfitLossAmount == 0)
         #expect(summary.totalProfitLossRate == 0)
     }
-}
+
+    @Test func realtimeOrderBookWindowExcludesConfiguredWeekdayHoliday() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Seoul")!
+        let weekdaySessionDate = calendar.date(
+            from: DateComponents(year: 2027, month: 1, day: 4, hour: 10)
+        )!
+
+        #expect(KiwoomStockInfoClient.isWithinRealtimeOrderBookWindow(
+            at: weekdaySessionDate,
+            isHoliday: false
+        ))
+        #expect(!KiwoomStockInfoClient.isWithinRealtimeOrderBookWindow(
+            at: weekdaySessionDate,
+            isHoliday: true
+        ))
+    }
+
+    @Test func orderBookStatusLabelDistinguishesMissingAndPartialLevels() {
+        #expect(
+            OrderBookDataStatus.label(hasAskLevels: false, hasBidLevels: false)
+                == "호가 미수신 · 대체 가격 단계 표시"
+        )
+        #expect(
+            OrderBookDataStatus.label(hasAskLevels: true, hasBidLevels: false)
+                == "매도호가만 수신"
+        )
+        #expect(
+            OrderBookDataStatus.label(hasAskLevels: false, hasBidLevels: true)
+                == "매수호가만 수신"
+        )
+    }
 
     @Test func restRateLimitSettingsHaveEnvironmentDefaultsAndLegacyFallbacks() throws {
         let defaults = SystemRuntimeSettings.default
@@ -240,6 +271,8 @@ struct KiwoomDayTraderTests {
         #expect(elapsedSeconds >= 0.19)
         #expect(await limiter.requestsPerSecond == 5)
     }
+
+}
 
 @Suite
 struct ProgressiveQuoteUpdateTests {
