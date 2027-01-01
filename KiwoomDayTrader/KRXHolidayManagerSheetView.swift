@@ -128,9 +128,10 @@ struct KRXHolidayManagerSheetView: View {
                 Spacer()
                 
                 HStack(spacing: 4) {
-                    Text("solYear:")
-                        .scaledFont(size: 11, weight: .semibold, design: .monospaced, scale: fontScale)
+                    Text("동기화할 연도")
+                        .scaledFont(size: 11, weight: .semibold, scale: fontScale)
                         .foregroundColor(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
                     
                     TextField("2026", value: $targetSyncYear, format: .number.grouping(.never))
                         .scaledFont(size: 11.5, weight: .bold, design: .monospaced, scale: fontScale)
