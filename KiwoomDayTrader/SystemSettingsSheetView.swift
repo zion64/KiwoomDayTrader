@@ -15,6 +15,7 @@
 // 10. 2026-12-27 15:30, NXT 애프터마켓(15:40~20:00) 설정 스위치 및 KRX / NXT(메이커 지정가 vs 테이커 시장가) 별도 왕복 거래비용률 입력 UI 추가
 // 11. 2026-12-29 18:53, 거래소 개장·마감 시각은 키움 WebSocket 0s(장시작시간) 실시간 스트림으로 자동 동기화하고 설정 UI에는 사용자 청산 정책만 유지
 // 12. 2026-12-31 17:24, 고정 5개 엔드포인트 필드를 KiwoomEndpoints.json 기반 1:N(엔드포인트:TR, 단일 TR 유일 소속 보장) 동적 레코드 추가·수정·삭제 UI로 개편
+// 13. 2027-01-01 11:46, 공식 API 명세 변경 감시 상태·변경 TR·수동 확인 UI 추가
 // ============================================================================
 
 import SwiftUI
@@ -85,6 +86,7 @@ struct SystemSettingsSheetView: View {
     
     @ObservedObject var container: AppDependencyContainer
     @ObservedObject var viewModel: TradingDashboardViewModel
+    @ObservedObject private var apiSpecMonitor: KiwoomAPISpecMonitor
     let onSettingsSaved: (() -> Void)?
     
     @State private var selectedTab: SystemSettingsTab = .exchange
@@ -105,6 +107,7 @@ struct SystemSettingsSheetView: View {
     ) {
         self.container = container
         self.viewModel = viewModel
+        self.apiSpecMonitor = container.apiSpecMonitor
         self.onSettingsSaved = onSettingsSaved
     }
     
@@ -149,6 +152,8 @@ struct SystemSettingsSheetView: View {
                     case .exchange:
                         exchangeSection
                     case .kiwoomApi:
+                        apiSpecMonitorSection
+                        Divider()
                         serverUrlSection
                         Divider()
                         endpointSection
@@ -328,6 +333,74 @@ struct SystemSettingsSheetView: View {
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
         }
+    }
+
+    /// 공식 GitHub API 명세 변경 감시 상태와 앱 사용 TR의 변경 알림을 표시하는 섹션 뷰
+    private var apiSpecMonitorSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("공식 API 명세 변경 감시")
+                        .scaledFont(size: 14, weight: .bold, scale: fontScale)
+                    Text(apiSpecMonitor.statusMessage)
+                        .scaledFont(size: 11, scale: fontScale)
+                        .foregroundColor(apiSpecMonitor.checkError == nil ? .secondary : .red)
+                }
+
+                Spacer()
+
+                Button {
+                    Task { await apiSpecMonitor.checkNow() }
+                } label: {
+                    if apiSpecMonitor.isChecking {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label("지금 확인", systemImage: "arrow.clockwise")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(apiSpecMonitor.isChecking)
+            }
+
+            if let lastCheckedAt = apiSpecMonitor.lastCheckedAt {
+                Text("마지막 확인: \(lastCheckedAt.formatted(date: .numeric, time: .shortened))")
+                    .scaledFont(size: 10.5, scale: fontScale)
+                    .foregroundColor(.secondary)
+            }
+
+            if !apiSpecMonitor.changedTRCodes.isEmpty {
+                Text("변경된 앱 사용 TR: \(apiSpecMonitor.changedTRCodes.joined(separator: ", "))")
+                    .scaledFont(size: 11, weight: .semibold, scale: fontScale)
+                    .foregroundColor(.orange)
+            }
+
+            if !apiSpecMonitor.missingTRCodes.isEmpty {
+                Text("공식 명세 파일에서 찾지 못한 앱 사용 TR: \(apiSpecMonitor.missingTRCodes.joined(separator: ", "))")
+                    .scaledFont(size: 10.5, scale: fontScale)
+                    .foregroundColor(.orange)
+            }
+
+            HStack(spacing: 12) {
+                Link("공식 명세 파일 열기", destination: KiwoomAPISpecMonitor.officialSpecURL)
+                    .scaledFont(size: 10.5, scale: fontScale)
+
+                if apiSpecMonitor.isUpdatePending {
+                    Button("변경 알림 확인") {
+                        apiSpecMonitor.markUpdatesReviewed()
+                    }
+                    .buttonStyle(.link)
+                    .scaledFont(size: 10.5, scale: fontScale)
+                }
+            }
+
+            Text("요청·응답 필드와 타입을 비교합니다. 변경 사항은 알림만 제공하며 앱 설정이나 매매 로직을 자동 수정하지 않습니다.")
+                .scaledFont(size: 10, scale: fontScale)
+                .foregroundColor(.secondary)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
     }
     
     /// JSON 파일(KiwoomEndpoints.json) 기반 1:N(엔드포인트:TR, 단일 TR 유일 소속) 동적 레코드 관리 섹션 뷰

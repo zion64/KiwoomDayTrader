@@ -29,3 +29,17 @@
   - `AuthManagingProtocol` 및 `KiwoomAuthManager`에 `/oauth2/revoke`(`au10002`) 폐기 요청 메서드 `revokeCurrentToken()` 추가
   - `NSApplicationDelegateAdaptor`를 통해 `applicationWillTerminate` 시점에 WebSocket 세션을 종료하고 보유 중인 OAuth 토큰을 서버에 명시적으로 폐기한 뒤 종료되도록 구현
   - API 인증키 교체(`applyNewCredentials`) 및 삭제(`clearSavedCredentials`) 시에도 기존 발급 토큰을 즉시 폐기하도록 연동
+
+## 2027-01-01
+
+### 1. 공식 키움 API 명세 변경 감시
+- **앱 사용 TR의 요청·응답 명세 변경 감지** (`KiwoomAPISpecMonitor.swift`)
+  - 키움증권 공식 GitHub 저장소의 기계 판독 API 명세 파일 변경 이력을 확인하고, 파일이 갱신된 경우에만 새 명세를 내려받아 비교
+  - 앱에서 사용하는 13개 TR의 HTTP 메서드·경로와 요청/응답 헤더·필드의 이름, 타입, 필수 여부, 길이 변경을 감지
+  - 최초 확인 시 기준선을 저장하고 이후 앱 시작 시 하루 한 번 확인하며, 확인 시각·기준선·검토 대기 변경 목록을 저장
+  - 네트워크 또는 명세 오류를 상태에 표시하고, 실패를 변경 없음으로 처리하지 않도록 구현
+- **시스템 설정 화면에 감시 상태 및 수동 확인 연결** (`SystemSettingsSheetView.swift`, `AppDependencyContainer.swift`, `KiwoomDayTraderApp.swift`)
+  - 키움 API 설정 탭에서 마지막 확인 시각, 변경된 TR, 누락된 TR 및 오류 상태를 표시하고 수동 확인·변경 알림 확인 기능 추가
+  - 감지 결과는 알림만 제공하며 API 설정이나 매매 로직은 자동으로 수정하지 않도록 구성
+- **명세 비교 로직 테스트 추가** (`KiwoomDayTraderTests.swift`)
+  - 앱 사용 TR 선별 및 요청·응답 필드 타입 변경 감지 테스트 추가

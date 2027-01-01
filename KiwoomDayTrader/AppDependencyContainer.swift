@@ -13,6 +13,7 @@
 // 8. 2026-12-29 08:22, KiwoomWebSocketClient 연결·로그인·증분구독·종료 수명주기 로그 콜백을 AutoTradingCoordinator 시스템 로그에 연결
 // 9. 2026-12-30 07:28, AutoTradingCoordinator에 명시적 isSimulationMode 파라미터 전달 및 SwiftData 저장 실패 오류 시스템 로그 표면화 연결
 // 10. 2026-12-31 19:52, 앱 종료 및 인증정보 교체 시 WebSocket 종료 후 명시적 토큰 폐기(au10002)를 수행하는 performGracefulTerminationCleanup() 추가
+// 11. 2027-01-01 11:46, 공식 키움 API 명세 변경 감시 서비스를 앱 전역 의존성으로 조립
 // ============================================================================
 
 import Foundation
@@ -34,6 +35,7 @@ final class AppDependencyContainer: ObservableObject {
     @Published private(set) var strategyEngine: BasketStrategyEngine
     @Published private(set) var scheduler: MarketScheduler
     @Published private(set) var coordinator: AutoTradingCoordinator
+    @Published private(set) var apiSpecMonitor: KiwoomAPISpecMonitor
     
     private let credentialStore: CredentialStoringProtocol
     private var activeSimulationEnvironment: SimulatedMarketEnvironment?
@@ -48,6 +50,7 @@ final class AppDependencyContainer: ObservableObject {
         let resolvedStore = credentialStore ?? KeychainCredentialStore()
         self.credentialStore = resolvedStore
         self.savedBudgetPerSymbol = maxBudgetPerSymbol
+        self.apiSpecMonitor = KiwoomAPISpecMonitor()
         
         let loadedCredentials = (try? resolvedStore.loadCredentials()) ?? .empty
         self.currentCredentials = loadedCredentials

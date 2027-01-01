@@ -5,6 +5,7 @@
 //  Created by 안종덕 on 12/25/26.
 //
 
+import Foundation
 import Testing
 @testable import KiwoomDayTrader
 
@@ -36,5 +37,60 @@ struct KiwoomDayTraderTests {
         tracker.markCompleted(.referenceInfo, generation: staleGeneration)
 
         #expect(!tracker.hasCompletedConsumer)
+    }
+
+    @Test func apiSpecFingerprintIncludesRequestAndResponseContractFields() throws {
+        let json = """
+        {
+          "apis": {
+            "호가요청(ka10004)": {
+              "meta": {"API ID": "ka10004", "API 명": "호가요청", "Method": "POST", "URL": "/api/dostk/mrkcond"},
+              "request": {
+                "header": [{"element": "api-id", "depth": 0, "type": "String", "required": "Y", "length": "10", "한글명": "TR명"}],
+                "body": [{"element": "stk_cd", "depth": 0, "type": "String", "required": "Y", "length": "20", "한글명": "종목코드", "description": "excluded"}]
+              },
+              "response": {
+                "header": [],
+                "body": [{"element": "bid_req_base_tm", "depth": 0, "type": "String", "required": "N", "length": "20", "한글명": "호가잔량기준시간"}]
+              }
+            },
+            "미사용API(ka19999)": {
+              "meta": {"API ID": "ka19999", "API 명": "미사용", "Method": "GET", "URL": "/unused"},
+              "request": {"header": [], "body": []},
+              "response": {"header": [], "body": []}
+            }
+          }
+        }
+        """
+
+        let fingerprints = try KiwoomAPISpecParser.parseFingerprints(from: Data(json.utf8))
+        let fingerprint = try #require(fingerprints["ka10004"])
+
+        #expect(fingerprints.count == 1)
+        #expect(fingerprint.requestBody.first?.element == "stk_cd")
+        #expect(fingerprint.requestBody.first?.required == "Y")
+        #expect(fingerprint.responseBody.first?.element == "bid_req_base_tm")
+    }
+
+    @Test func apiSpecFingerprintChangesWhenResponseFieldTypeChanges() throws {
+        func fingerprint(responseType: String) throws -> KiwoomAPIContractFingerprint {
+            let json = """
+            {
+              "apis": {
+                "호가요청(ka10004)": {
+                  "meta": {"API ID": "ka10004", "API 명": "호가요청", "Method": "POST", "URL": "/api/dostk/mrkcond"},
+                  "request": {"header": [], "body": []},
+                  "response": {
+                    "header": [],
+                    "body": [{"element": "bid_req_base_tm", "depth": 0, "type": "\(responseType)", "required": "N", "length": "20", "한글명": "호가잔량기준시간"}]
+                  }
+                }
+              }
+            }
+            """
+            return try #require(KiwoomAPISpecParser.parseFingerprints(from: Data(json.utf8))["ka10004"])
+        }
+
+        #expect(try fingerprint(responseType: "String") != fingerprint(responseType: "Number"))
     }
 }
