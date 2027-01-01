@@ -145,7 +145,7 @@ struct AccountHoldingsPanelView: View {
                 .frame(width: width * fontScale, alignment: .trailing)
         }
         
-        /// 첫 번째 수평 카드: [계좌잔고] (주문가능 예수금, 총 평가금액, 평가손익, 수익률)
+        /// 첫 번째 수평 카드: [계좌잔고] (예수금, 총 평가금액, 평가손익, 수익률)
         /// - Parameter summary: `AccountSummary`, 계좌 잔고 및 평가 지표를 표시할 요약 데이터.
         private func accountBalanceCard(summary: AccountSummary) -> some View {
             let evalPnL = summary.liveTotalProfitLossAmount
@@ -166,7 +166,7 @@ struct AccountHoldingsPanelView: View {
                 
                 HStack(spacing: 10) {
                     metricCell(
-                        title: "주문가능 예수금",
+                        title: "예수금",
                         value: CurrencyFormatter.formatKRW(summary.depositAmount),
                         valueColor: .primary
                     )

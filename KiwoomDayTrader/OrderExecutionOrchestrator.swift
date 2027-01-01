@@ -584,7 +584,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
                 if requiredAmount > accountSummary.depositAmount {
                     let reqText = CurrencyFormatter.formatKRW(requiredAmount)
                     let depText = CurrencyFormatter.formatKRW(accountSummary.depositAmount)
-                    journalService.appendLog(level: .warning, symbol: symbol, message: "수동 매수 거부 (미수차단): 주문금액 " + reqText + " > 주문가능 예수금 " + depText, persistToAudit: false)
+                    journalService.appendLog(level: .warning, symbol: symbol, message: "수동 매수 거부 (예수금 기준 미수차단): 주문금액 " + reqText + " > 계좌 예수금 " + depText, persistToAudit: false)
                     return
                 }
             }

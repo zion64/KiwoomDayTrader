@@ -89,7 +89,7 @@ struct TradeRiskGuardEvaluator {
         )
         guard evaluation.quantity > 0 else {
             return .blocked(
-                reason: evaluation.rejectionReason ?? "주문가능 예수금 부족으로 매수 보류",
+                reason: evaluation.rejectionReason ?? "계좌 예수금 기준 한도 부족으로 매수 보류",
                 shouldLogThrottled: true
             )
         }

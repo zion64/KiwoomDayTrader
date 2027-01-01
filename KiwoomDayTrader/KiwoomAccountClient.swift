@@ -5,6 +5,7 @@
 // 1. 2026-12-25 21:00, 계좌평가현황요청(kt00004) 허용 거래소 구분(KRX/NXT)을 반영하여 예수금 및 보유 종목 조회·파싱
 // 2. 2026-12-26 23:05, API 호출기록 로깅 스위치 활성 시 계좌 조회 최종 URL(baseURL + endpoint) 및 응답 로그 기록 추가
 // 3. 2026-12-31 18:12, 계좌평가현황요청(kt00004) 접속 URL 조립을 KiwoomConfig.getURL("kt00004", isMockTrading:) 단일 호출로 일원화
+// 4. 2027-01-01 14:31, Copilot SDK (VS Code) - 공식 kt00004 응답 필드로 계좌 요약 파싱 수정
 // ============================================================================
 
 import Foundation
@@ -93,14 +94,12 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
             )
         }
         
-        let ordAbleAmt = parseInt(json["ord_alow_amt"])
-        let entrAmt = parseInt(json["entr"])
-        let deposit = ordAbleAmt > 0 ? ordAbleAmt : entrAmt
+        let deposit = parseInt(json["entr"])
         // [KiwoomAccountClient.swift - 블럭 3/3]
         let totalPurchase = parseInt(json["tot_pur_amt"])
-        let totalEval = parseInt(json["tot_evlt_amt"])
-        let totalPnl = parseInt(json["tot_evlt_pl"])
-        let totalRate = parseDouble(json["tot_prft_rt"])
+        let totalEval = parseInt(json["tot_est_amt"])
+        let totalPnl = parseInt(json["lspft"])
+        let totalRate = parseDouble(json["lspft_rt"])
         
         var parsedHoldings: [HoldingPosition] = []
         if let rawList = json["stk_acnt_evlt_prst"] as? [[String: Any]] {
