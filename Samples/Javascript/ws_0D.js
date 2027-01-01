@@ -3,7 +3,7 @@
 // socket 정보 
 const SOCKET_URL = 'wss://mockapi.kiwoom.com:10000/api/websocket'; // 모의투자
 // const SOCKET_URL = 'wss://api.kiwoom.com:10000/api/websocket'; // 실전 투자
-const ACCESS_TOKEN = 'Ny4xrTqnQBE_KIJejLKHRMvLge4EZY71gjseVsxF557hum-5NK_4h0OmatQcNFt2kAcyEO1EnYwYUWwqoYcULQ';
+const ACCESS_TOKEN = '-';
 
 class WebSocketClient {
 	constructor(uri) {
