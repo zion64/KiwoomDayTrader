@@ -163,3 +163,79 @@ struct KiwoomDayTraderTests {
         #expect(summary.totalProfitLossRate == 0)
     }
 }
+
+    @Test func restRateLimitSettingsHaveEnvironmentDefaultsAndLegacyFallbacks() throws {
+        let defaults = SystemRuntimeSettings.default
+        #expect(defaults.mockRestRequestsPerSecond == 1)
+        #expect(defaults.productionRestRequestsPerSecond == 5)
+
+        let encoded = try JSONEncoder().encode(defaults)
+        var legacyJSON = try #require(
+            JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        )
+        legacyJSON.removeValue(forKey: "mockRestRequestsPerSecond")
+        legacyJSON.removeValue(forKey: "productionRestRequestsPerSecond")
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyJSON)
+        let legacySettings = try JSONDecoder().decode(SystemRuntimeSettings.self, from: legacyData)
+        #expect(legacySettings.mockRestRequestsPerSecond == 1)
+        #expect(legacySettings.productionRestRequestsPerSecond == 5)
+
+        legacyJSON["mockRestRequestsPerSecond"] = 0
+        legacyJSON["productionRestRequestsPerSecond"] = -2
+        let invalidData = try JSONSerialization.data(withJSONObject: legacyJSON)
+        let normalizedSettings = try JSONDecoder().decode(SystemRuntimeSettings.self, from: invalidData)
+        #expect(normalizedSettings.mockRestRequestsPerSecond == 1)
+        #expect(normalizedSettings.productionRestRequestsPerSecond == 1)
+    }
+
+    @Test func restRateLimiterUsesEnvironmentSettingsAndAppliesRuntimeChangeToQueuedCalls() async throws {
+        let defaults = SystemRuntimeSettings.default
+        let mockLimiter = ApiRateLimiter.forEnvironment(isMockTrading: true, settings: defaults)
+        let productionLimiter = ApiRateLimiter.forEnvironment(isMockTrading: false, settings: defaults)
+        #expect(await mockLimiter.requestsPerSecond == 1)
+        #expect(await productionLimiter.requestsPerSecond == 5)
+
+        let limiter = ApiRateLimiter(requestsPerSecond: 1)
+        let clock = ContinuousClock()
+        try await limiter.acquireSlot(priority: .backgroundQuery)
+        let firstGrantedAt = clock.now
+
+        let queuedCall = Task {
+            try await limiter.acquireSlot(priority: .backgroundQuery)
+            return clock.now
+        }
+        await Task.yield()
+        await limiter.updateRequestsPerSecond(2)
+
+        let secondGrantedAt = try await queuedCall.value
+        let elapsed = firstGrantedAt.duration(to: secondGrantedAt)
+        let elapsedSeconds = Double(elapsed.components.seconds)
+            + Double(elapsed.components.attoseconds) / 1_000_000_000_000_000_000.0
+        #expect(elapsedSeconds >= 0.50)
+        #expect(await limiter.requestsPerSecond == 2)
+    }
+
+    @Test func restRateLimiterPreservesPriorityAndSpacingAfterIncreasingLimit() async throws {
+        let limiter = ApiRateLimiter(requestsPerSecond: 1)
+        let clock = ContinuousClock()
+        try await limiter.acquireSlot(priority: .backgroundQuery)
+
+        let backgroundCall = Task {
+            try await limiter.acquireSlot(priority: .backgroundQuery)
+            return clock.now
+        }
+        let criticalSellCall = Task {
+            try await limiter.acquireSlot(priority: .criticalSell)
+            return clock.now
+        }
+        await Task.yield()
+        await Task.yield()
+        await limiter.updateRequestsPerSecond(5)
+
+        let criticalSellGrantedAt = try await criticalSellCall.value
+        let backgroundGrantedAt = try await backgroundCall.value
+        let elapsed = criticalSellGrantedAt.duration(to: backgroundGrantedAt)
+        let elapsedSeconds = Double(elapsed.components.seconds)
+            + Double(elapsed.components.attoseconds) / 1_000_000_000_000_000_000.0
+        #expect(elapsedSeconds >= 0.19)
+        #expect(await limiter.requestsPerSecond == 5)

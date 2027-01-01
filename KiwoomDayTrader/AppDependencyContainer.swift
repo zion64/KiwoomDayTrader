@@ -27,7 +27,7 @@ final class AppDependencyContainer: ObservableObject {
     @Published private(set) var simulationInitialDeposit: Int = 50_000_000
     @Published private(set) var stateActor: TradingStateActor
     @Published private(set) var authManager: AuthManagingProtocol
-    @Published private(set) var rateLimiter: RateLimitingProtocol
+    @Published private(set) var rateLimiter: ApiRateLimiter
     @Published private(set) var marketStream: MarketStreamProtocol
     @Published private(set) var orderExecutor: OrderExecutingProtocol
     @Published private(set) var accountClient: AccountQueryingProtocol
@@ -101,6 +101,15 @@ final class AppDependencyContainer: ObservableObject {
                 activeCoordinator?.recordApiCallLog(symbol: symbol, message: message, isError: isError)
             }
         )
+    }
+
+    /// 현재 투자환경에 저장된 REST 초당 제한을 공유 리미터에 적용하는 메서드
+    func applyCurrentRateLimitSettings() async {
+        let settings = SystemSettingsStore.current
+        let requestsPerSecond = currentCredentials.isMockTrading
+            ? settings.mockRestRequestsPerSecond
+            : settings.productionRestRequestsPerSecond
+        await rateLimiter.updateRequestsPerSecond(requestsPerSecond)
     }
     
     /// 휴장일 백테스트/리플레이용 가상 시뮬레이션 모드를 켜거나 끄고 즉시 가상 잔고(예수금의 20% 한도)를 세팅하는 메서드
@@ -187,7 +196,7 @@ final class AppDependencyContainer: ObservableObject {
     ) -> (
         stateActor: TradingStateActor,
         authManager: AuthManagingProtocol,
-        rateLimiter: RateLimitingProtocol,
+        rateLimiter: ApiRateLimiter,
         marketStream: MarketStreamProtocol,
         orderExecutor: OrderExecutingProtocol,
         accountClient: AccountQueryingProtocol,

@@ -13,6 +13,7 @@
 // 8. 2026-12-29 18:46, 거래소 개장·마감 시각은 키움 WebSocket 0s(장운영구분) 실시간 스트림으로 단일화하고 사용자 설정은 청산 정책만 유지하도록 정비
 // 9. 2026-12-31 09:30, 상단 헤더바 디버깅 온/오프 스위치 연동을 위한 enableDebugMode 필드 및 setDebugModeEnabled(_:) 헬퍼 추가
 // 10. 2026-12-31 17:20, REST 엔드포인트를 KiwoomEndpoints.json 기반 동적 1:N 레코드(KiwoomEndpointStore)로 이관하고 기본값 복원 시 함께 초기화 연동
+// 11. 2027-01-01 16:32, 모의·실전 REST 초당 호출 제한 설정 및 구버전 설정 기본값 호환 추가
 // ============================================================================
 
 import Foundation
@@ -38,6 +39,8 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
     var accountEndpoint: String
     var chartEndpoint: String
     var stockInfoEndpoint: String
+    var mockRestRequestsPerSecond: Int
+    var productionRestRequestsPerSecond: Int
     var enableApiCallLogging: Bool
     var enableDebugMode: Bool
     
@@ -73,6 +76,8 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         case accountEndpoint
         case chartEndpoint
         case stockInfoEndpoint
+        case mockRestRequestsPerSecond
+        case productionRestRequestsPerSecond
         case enableApiCallLogging
         case enableDebugMode
         case kasiHolidayEndpointURL
@@ -103,6 +108,8 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         accountEndpoint: String = "/api/dostk/acnt",
         chartEndpoint: String = "/api/dostk/chart",
         stockInfoEndpoint: String = "/api/dostk/stkinfo",
+        mockRestRequestsPerSecond: Int = 1,
+        productionRestRequestsPerSecond: Int = 5,
         enableApiCallLogging: Bool = true,
         enableDebugMode: Bool = false,
         kasiHolidayEndpointURL: String = Self.defaultKasiEndpointURL,
@@ -130,6 +137,8 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         self.accountEndpoint = accountEndpoint
         self.chartEndpoint = chartEndpoint
         self.stockInfoEndpoint = stockInfoEndpoint
+        self.mockRestRequestsPerSecond = max(1, mockRestRequestsPerSecond)
+        self.productionRestRequestsPerSecond = max(1, productionRestRequestsPerSecond)
         self.enableApiCallLogging = enableApiCallLogging
         self.enableDebugMode = enableDebugMode
         self.kasiHolidayEndpointURL = kasiHolidayEndpointURL
@@ -174,6 +183,14 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         accountEndpoint = try container.decodeIfPresent(String.self, forKey: .accountEndpoint) ?? "/api/dostk/acnt"
         chartEndpoint = try container.decodeIfPresent(String.self, forKey: .chartEndpoint) ?? "/api/dostk/chart"
         stockInfoEndpoint = try container.decodeIfPresent(String.self, forKey: .stockInfoEndpoint) ?? "/api/dostk/stkinfo"
+        mockRestRequestsPerSecond = max(
+            1,
+            try container.decodeIfPresent(Int.self, forKey: .mockRestRequestsPerSecond) ?? 1
+        )
+        productionRestRequestsPerSecond = max(
+            1,
+            try container.decodeIfPresent(Int.self, forKey: .productionRestRequestsPerSecond) ?? 5
+        )
         enableApiCallLogging = try container.decodeIfPresent(Bool.self, forKey: .enableApiCallLogging) ?? true
         enableDebugMode = try container.decodeIfPresent(Bool.self, forKey: .enableDebugMode) ?? false
         kasiHolidayEndpointURL = try container.decodeIfPresent(String.self, forKey: .kasiHolidayEndpointURL) ?? Self.defaultKasiEndpointURL
@@ -186,6 +203,14 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         enableAutoLiquidateBeforeClose = try container.decodeIfPresent(Bool.self, forKey: .enableAutoLiquidateBeforeClose) ?? true
         autoLiquidateHour = try container.decodeIfPresent(Int.self, forKey: .autoLiquidateHour) ?? 15
         autoLiquidateMinute = try container.decodeIfPresent(Int.self, forKey: .autoLiquidateMinute) ?? 20
+    }
+
+    /// REST 초당 제한값을 양의 정수로 정규화해 저장·적용하는 메서드
+    func normalizedRateLimitSettings() -> SystemRuntimeSettings {
+        var normalized = self
+        normalized.mockRestRequestsPerSecond = max(1, mockRestRequestsPerSecond)
+        normalized.productionRestRequestsPerSecond = max(1, productionRestRequestsPerSecond)
+        return normalized
     }
     // [SystemRuntimeSettings.swift - 블럭 4/5]
     /// 초기 기본 시스템 런타임 환경설정 상수
@@ -276,11 +301,12 @@ nonisolated enum SystemSettingsStore {
     
     /// 변경된 시스템 설정을 메모리 캐시·SwiftData·Keychain에 영구 저장하는 메서드
     static func save(_ settings: SystemRuntimeSettings) {
-        keychain.saveKasiHolidayApiKey(settings.kasiHolidayApiKey)
-        var sanitized = settings
+        let normalizedSettings = settings.normalizedRateLimitSettings()
+        keychain.saveKasiHolidayApiKey(normalizedSettings.kasiHolidayApiKey)
+        var sanitized = normalizedSettings
         sanitized.kasiHolidayApiKey = ""
         
-        var updatedFull = settings
+        var updatedFull = normalizedSettings
         let keychainKasiKey = keychain.loadKasiHolidayApiKey()
         if !keychainKasiKey.isEmpty {
             updatedFull.kasiHolidayApiKey = keychainKasiKey

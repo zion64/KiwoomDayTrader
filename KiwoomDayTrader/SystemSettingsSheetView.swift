@@ -128,6 +128,9 @@ struct SystemSettingsSheetView: View {
                     SystemSettingsStore.resetToDefault()
                     settings = .default
                     endpointRecords = KiwoomEndpointStore.loadRecords()
+                    Task {
+                        await container.applyCurrentRateLimitSettings()
+                    }
                     isErrorMessage = false
                     statusMessage = "모든 항목 및 KiwoomEndpoints.json이 초기 기본값으로 복원되었습니다."
                 }
@@ -155,6 +158,8 @@ struct SystemSettingsSheetView: View {
                         apiSpecMonitorSection
                         Divider()
                         serverUrlSection
+                        Divider()
+                        restRateLimitSection
                         Divider()
                         endpointSection
                     case .scheduleAndHoliday:
@@ -193,7 +198,11 @@ struct SystemSettingsSheetView: View {
                     switch KiwoomEndpointStore.saveRecords(endpointRecords) {
                     case .success(let savedEndpoints):
                         endpointRecords = savedEndpoints
+                        settings = settings.normalizedRateLimitSettings()
                         SystemSettingsStore.save(settings)
+                        Task {
+                            await container.applyCurrentRateLimitSettings()
+                        }
                         Task {
                             await KRXHolidayStore.shared.syncFromKasiOpenApiIfNeeded(force: false)
                         }
@@ -332,6 +341,47 @@ struct SystemSettingsSheetView: View {
             }
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+        }
+    }
+
+    /// 모의·실전 REST 초당 요청 상한을 각각 설정하는 섹션 뷰
+    private var restRateLimitSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("REST API 초당 호출 제한")
+                .scaledFont(size: 14, weight: .bold, scale: fontScale)
+
+            Text("키움 API의 현재 공지 제한에 맞춰 환경별 초당 최대 호출 수를 설정합니다. 기본값은 모의 1회/초, 실전 5회/초이며 변경은 즉시 적용됩니다.")
+                .scaledFont(size: 11, scale: fontScale)
+                .foregroundColor(.secondary)
+
+            VStack(spacing: 8) {
+                rateLimitInputRow(
+                    title: "모의투자",
+                    value: $settings.mockRestRequestsPerSecond
+                )
+                rateLimitInputRow(
+                    title: "실전투자",
+                    value: $settings.productionRestRequestsPerSecond
+                )
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+        }
+    }
+
+    private func rateLimitInputRow(title: String, value: Binding<Int>) -> some View {
+        HStack {
+            Text(title)
+                .scaledFont(size: 12, weight: .medium, scale: fontScale)
+            Spacer()
+            TextField("초당 호출 수", value: value, format: .number)
+                .scaledFont(size: 12, design: .monospaced, scale: fontScale)
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 100)
+            Text("회/초")
+                .scaledFont(size: 11, scale: fontScale)
+                .foregroundColor(.secondary)
         }
     }
 
@@ -587,8 +637,12 @@ struct SystemSettingsSheetView: View {
                         .scaledFont(size: 14, weight: .bold, scale: fontScale)
                     Spacer()
                     Button {
+                        settings = settings.normalizedRateLimitSettings()
                         SystemSettingsStore.save(settings)
-                        showHolidayManagerSheet = true
+                        Task {
+                            await container.applyCurrentRateLimitSettings()
+                            showHolidayManagerSheet = true
+                        }
                     } label: {
                         Label("휴장일 달력 관리 (SwiftData)", systemImage: "calendar.badge.plus")
                             .scaledFont(size: 11.5, weight: .semibold, scale: fontScale)
@@ -836,8 +890,11 @@ struct SystemSettingsSheetView: View {
         let result = AppConfigurationBackupService.importBackupFromFile()
         switch result {
         case .success(let snapshot):
-            self.settings = snapshot.systemSettings
-            SystemSettingsStore.save(snapshot.systemSettings)
+            self.settings = snapshot.systemSettings.normalizedRateLimitSettings()
+            SystemSettingsStore.save(self.settings)
+            Task {
+                await container.applyCurrentRateLimitSettings()
+            }
             
             viewModel.restorePresetsFromBackup(snapshot.strategyPresets, restoredWatchlist: snapshot.watchlist)
             

@@ -1,6 +1,6 @@
 // ============================================================================
 // 파일명: ApiRateLimiter.swift
-// 설명: 모의투자(초당 1회) 및 실전투자(초당 5회) 유량 제한을 준수하면서 손절·익절 매도를 최우선 통과시키는 우선순위 스로틀링 액터 모듈
+// 설명: 설정 가능한 모의·실전 REST 유량 제한을 준수하면서 손절·익절 매도를 최우선 통과시키는 우선순위 스로틀링 액터 모듈
 // 변경이력:
 // 1. 2026-12-25 14:20, ContinuousClock 기반 최소 호출 간격 스로틀링 액터 구현
 // 2. 2026-12-27 09:25, 우선순위 대기열(Priority Queue) 스케줄러 도입으로 매도·취소 요청이 매수·조회 대기를 추월하여 즉시 실행되도록 개선
@@ -17,22 +17,42 @@ actor ApiRateLimiter: RateLimitingProtocol {
         let continuation: CheckedContinuation<Void, Error>
     }
     
-    private let minimumInterval: TimeInterval
+    private var minimumInterval: TimeInterval
+    private(set) var requestsPerSecond: Int
     private var lastExecutionTime: ContinuousClock.Instant?
     private let clock = ContinuousClock()
+    private let schedulerPollIntervalNanoseconds: UInt64 = 20_000_000
     
     private var waiters: [QueuedWaiter] = []
     private var nextSequence: UInt64 = 0
     private var isProcessingQueue: Bool = false
     
-    init(minimumInterval: TimeInterval) {
-        self.minimumInterval = minimumInterval
+    init(requestsPerSecond: Int) {
+        let normalizedRequestsPerSecond = max(1, requestsPerSecond)
+        self.requestsPerSecond = normalizedRequestsPerSecond
+        self.minimumInterval = Self.minimumInterval(for: normalizedRequestsPerSecond)
     }
     
-    /// 투자 환경(모의/실전)에 맞춰 여유 마진이 포함된 기본 유량 제한기를 생성하는 팩토리 메서드
-    static func forEnvironment(isMockTrading: Bool) -> ApiRateLimiter {
-        let interval: TimeInterval = isMockTrading ? 1.05 : 0.22
-        return ApiRateLimiter(minimumInterval: interval)
+    /// 투자 환경 설정의 초당 요청 상한을 여유 마진과 함께 적용한 유량 제한기를 생성하는 팩토리 메서드
+    static func forEnvironment(
+        isMockTrading: Bool,
+        settings: SystemRuntimeSettings = SystemSettingsStore.current
+    ) -> ApiRateLimiter {
+        let requestsPerSecond = isMockTrading
+            ? settings.mockRestRequestsPerSecond
+            : settings.productionRestRequestsPerSecond
+        return ApiRateLimiter(requestsPerSecond: requestsPerSecond)
+    }
+
+    /// 실행 중인 제한값을 바꾸되 최근 호출 시각과 대기열은 유지하는 메서드
+    func updateRequestsPerSecond(_ requestsPerSecond: Int) {
+        let normalizedRequestsPerSecond = max(1, requestsPerSecond)
+        self.requestsPerSecond = normalizedRequestsPerSecond
+        minimumInterval = Self.minimumInterval(for: normalizedRequestsPerSecond)
+    }
+
+    private static func minimumInterval(for requestsPerSecond: Int) -> TimeInterval {
+        return 1.05 / Double(max(1, requestsPerSecond))
     }
     
     /// 요청 우선순위(.criticalSell > .normalBuy > .backgroundQuery)에 따라 실행 슬롯을 획득하는 메서드
@@ -88,7 +108,8 @@ actor ApiRateLimiter: RateLimitingProtocol {
         while !waiters.isEmpty {
             let waitNs = remainingWaitNanoseconds()
             if waitNs > 0 {
-                try? await Task.sleep(nanoseconds: waitNs)
+                try? await Task.sleep(nanoseconds: min(waitNs, schedulerPollIntervalNanoseconds))
+                continue
             }
             
             guard let bestIdx = pickHighestPriorityIndex() else { break }
