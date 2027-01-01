@@ -1,13 +1,14 @@
 // [MarketStreamProtocol.swift - 블럭 1/1]
 // ============================================================================
 // 파일명: MarketStreamProtocol.swift
-// 설명: 실시간 시세(체결·10호가), 주문체결·잔고 통보(00/04), 업종지수(0J), 주식종목정보(0g) 및 장시작시간·사이드카(0s) 비동기 스트림 프로토콜 모듈
+// 설명: 실시간 시세·계좌 통보의 전체 WebSocket 응답 모델과 주문체결·잔고(00/04), 업종지수(0J), 주식종목정보(0g), 장시작시간·사이드카(0s) 스트림 프로토콜 모듈
 // 변경이력:
 // 1. 2026-12-25 14:38, 실시간 시세 스트리밍 추상화 프로토콜 초기 정의
 // 2. 2026-12-27 09:58, 실시간 주문체결·잔고 통보 모델(OrderExecutionNotice) 및 executionNoticeStream() 규약 추가
 // 3. 2026-12-27 10:52, WebSocket 실시간 업종지수 스트림 모델(SectorIndexTick) 및 sectorIndexStream() 규약 추가
 // 4. 2026-12-29 09:05, 키움 실시간 주식종목정보(0g) 기준가(307)·상하한가(305/306)·증거금율(382)·종목정보(370) 모델 및 스트림 규약 추가
 // 5. 2026-12-29 18:46, 키움 실시간 장시작시간(0s: 장운영구분 215 · 체결시간 20 · 장시작예상잔여시간 214) 모델 및 marketSessionNoticeStream() 규약 추가
+// 6. 2027-01-01 19:03, WebSocket REAL 전체 응답 본문·동적 FID 모델을 메모리에 보존하고 주문체결·잔고 통보에 연결
 // ============================================================================
 
 import Foundation
@@ -23,8 +24,127 @@ nonisolated struct OrderExecutionNotice: Sendable {
     let filledPrice: Int
     let holdingQuantity: Int?
     let averageBuyPrice: Int?
-    let availableDeposit: Int?
     let timestamp: Date
+    let realtimeResponse: WebSocketRealtimeResponse?
+
+    init(
+        noticeType: String,
+        orderNumber: String,
+        symbol: String,
+        stockName: String,
+        side: OrderRequest.Side?,
+        filledQuantity: Int,
+        filledPrice: Int,
+        holdingQuantity: Int?,
+        averageBuyPrice: Int?,
+        timestamp: Date,
+        realtimeResponse: WebSocketRealtimeResponse? = nil
+    ) {
+        self.noticeType = noticeType
+        self.orderNumber = orderNumber
+        self.symbol = symbol
+        self.stockName = stockName
+        self.side = side
+        self.filledQuantity = filledQuantity
+        self.filledPrice = filledPrice
+        self.holdingQuantity = holdingQuantity
+        self.averageBuyPrice = averageBuyPrice
+        self.timestamp = timestamp
+        self.realtimeResponse = realtimeResponse
+    }
+}
+
+nonisolated enum WebSocketJSONValue: Decodable, Sendable, Equatable {
+    case string(String)
+    case integer(Int64)
+    case number(Double)
+    case boolean(Bool)
+    case object([String: WebSocketJSONValue])
+    case array([WebSocketJSONValue])
+    case null
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let value = try? container.decode(String.self) {
+            self = .string(value)
+        } else if let value = try? container.decode(Bool.self) {
+            self = .boolean(value)
+        } else if let value = try? container.decode(Int64.self) {
+            self = .integer(value)
+        } else if let value = try? container.decode(Double.self) {
+            self = .number(value)
+        } else if let value = try? container.decode([String: WebSocketJSONValue].self) {
+            self = .object(value)
+        } else if let value = try? container.decode([WebSocketJSONValue].self) {
+            self = .array(value)
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unsupported WebSocket JSON value"
+            )
+        }
+    }
+
+    var foundationValue: Any {
+        switch self {
+        case .string(let value):
+            value
+        case .integer(let value):
+            NSNumber(value: value)
+        case .number(let value):
+            NSNumber(value: value)
+        case .boolean(let value):
+            NSNumber(value: value)
+        case .object(let value):
+            value.mapValues(\.foundationValue)
+        case .array(let value):
+            value.map(\.foundationValue)
+        case .null:
+            NSNull()
+        }
+    }
+
+    var stringValue: String? {
+        switch self {
+        case .string(let value):
+            value
+        case .integer(let value):
+            String(value)
+        case .number(let value):
+            String(value)
+        case .boolean(let value):
+            String(value)
+        case .object, .array, .null:
+            nil
+        }
+    }
+}
+
+nonisolated struct WebSocketRealtimeData: Decodable, Sendable, Equatable {
+    let type: String
+    let name: String?
+    let item: String?
+    let values: [String: WebSocketJSONValue]?
+}
+
+nonisolated struct WebSocketRealtimeResponse: Sendable, Equatable {
+    let trnm: String
+    let data: [WebSocketRealtimeData]
+    let rawBody: String
+
+    init(body: String) throws {
+        struct DecodedResponse: Decodable {
+            let trnm: String
+            let data: [WebSocketRealtimeData]
+        }
+
+        let decoded = try JSONDecoder().decode(DecodedResponse.self, from: Data(body.utf8))
+        self.trnm = decoded.trnm
+        self.data = decoded.data
+        self.rawBody = body
+    }
 }
 
 /// WebSocket 실시간 업종지수(0J: 코스피 001 · 코스닥 101 · 코스피200 201) 스냅샷 모델 구조체

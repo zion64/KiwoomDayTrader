@@ -1,9 +1,10 @@
 // [OrderConcurrencyAndTickMaintenanceTests.swift - 블럭 1/4]
 // ============================================================================
 // 파일명: OrderConcurrencyAndTickMaintenanceTests.swift
-// 설명: TradingStateActor 원자적 주문 잠금 동시성, 미체결 매수 2호가 취소(kt10003), 손절 1호가 정정(kt10002) 및 WS 00 체결 동기화 검증 XCTest 모듈
+// 설명: TradingStateActor 주문 동시성·미체결 관리, WebSocket 전체 응답 보존, 00 체결 동기화 및 04 예수금 재조회 검증 XCTest 모듈
 // 변경이력:
 // 1. 2026-12-30 07:35, 핵심 주문 동시성 및 호가 기반 미체결 관리 회귀 테스트 5종 초기 구현
+// 2. 2027-01-01 19:03, 전체 WebSocket 응답 필드 보존·FID 951 오매핑 방지·04 통보 후 0원 예수금 재조회 테스트 추가
 // ============================================================================
 
 import XCTest
@@ -58,13 +59,21 @@ actor SpyOrderExecutor: OrderExecutingProtocol {
 /// 테스트용 고정 계좌 잔고 스텁 클라이언트
 actor StubAccountClient: AccountQueryingProtocol {
     var stubSummary: AccountSummary
+    private(set) var fetchCount = 0
+    private(set) var fetchedDeposits: [Int] = []
     
     init(summary: AccountSummary) {
         self.stubSummary = summary
     }
     
     func fetchAccountSummary() async throws -> AccountSummary {
+        fetchCount += 1
+        fetchedDeposits.append(stubSummary.depositAmount)
         return stubSummary
+    }
+
+    func updateSummary(_ summary: AccountSummary) {
+        stubSummary = summary
     }
 }
 
@@ -80,7 +89,8 @@ final class OrderConcurrencyAndTickMaintenanceTests: XCTestCase {
         orchestrator: OrderExecutionOrchestrator,
         stateActor: TradingStateActor,
         spyExecutor: SpyOrderExecutor,
-        journalService: TradingJournalAndAuditService
+        journalService: TradingJournalAndAuditService,
+        accountClient: StubAccountClient
     ) {
         let stateActor = TradingStateActor()
         await stateActor.syncHoldings(from: holdings)
@@ -128,7 +138,7 @@ final class OrderConcurrencyAndTickMaintenanceTests: XCTestCase {
             isSimulationMode: false
         )
         await orchestrator.refreshAccountSummary()
-        return (orchestrator, stateActor, spyExecutor, journalService)
+        return (orchestrator, stateActor, spyExecutor, journalService, stubAccount)
     }
     
     // [OrderConcurrencyAndTickMaintenanceTests.swift - 블럭 3/4]
@@ -299,12 +309,12 @@ final class OrderConcurrencyAndTickMaintenanceTests: XCTestCase {
             filledPrice: 70_000,
             holdingQuantity: 3,
             averageBuyPrice: 70_000,
-            availableDeposit: 9_790_000,
             timestamp: Date()
         )
         await harness.orchestrator.handleExecutionNotice(partialNotice)
         XCTAssertEqual(harness.journalService.executionRecords.count, 1)
         XCTAssertEqual(harness.journalService.executionRecords.last?.quantity, 3)
+        XCTAssertEqual(harness.orchestrator.accountSummary.depositAmount, 10_000_000)
         let stillOpen = await harness.stateActor.openOrder(for: "005930")
         XCTAssertEqual(stillOpen?.remainingQuantity, 7)
         
@@ -319,14 +329,77 @@ final class OrderConcurrencyAndTickMaintenanceTests: XCTestCase {
             filledPrice: 70_000,
             holdingQuantity: 10,
             averageBuyPrice: 70_000,
-            availableDeposit: 9_300_000,
             timestamp: Date()
         )
         await harness.orchestrator.handleExecutionNotice(fullNotice)
         XCTAssertEqual(harness.journalService.executionRecords.count, 2)
         XCTAssertEqual(harness.journalService.executionRecords.last?.quantity, 7)
+        XCTAssertEqual(harness.orchestrator.accountSummary.depositAmount, 10_000_000)
         let closedOrder = await harness.stateActor.openOrder(for: "005930")
         XCTAssertNil(closedOrder, "전량 체결 완료 후에는 미체결 잠금이 해제되어야 합니다.")
+    }
+
+    func testRealtimeResponsePreservesFullBodyAndUnknownFIDValues() throws {
+        let body = """
+        {"trnm":"REAL","data":[{"type":"04","name":"잔고","item":"","values":{"9201":"1234567890","9001":"A005930","951":"0","9999":"미확인","future_number":42,"future_object":{"active":true}}}]}
+        """
+
+        let response = try WebSocketRealtimeResponse(body: body)
+        let data = try XCTUnwrap(response.data.first)
+
+        XCTAssertEqual(response.rawBody, body)
+        XCTAssertEqual(data.values?["951"]?.stringValue, "0")
+        XCTAssertEqual(data.values?["9999"]?.stringValue, "미확인")
+        XCTAssertEqual(data.values?["future_number"]?.stringValue, "42")
+        XCTAssertEqual(data.values?["future_object"], .object(["active": .boolean(true)]))
+        XCTAssertEqual(data.name, "잔고")
+    }
+
+    func testBalanceNoticeRefreshesDepositFromAccountSummaryWithoutUsingFID951() async throws {
+        let harness = await makeTestHarness(deposit: 10_000_000)
+        let zeroDepositSummary = AccountSummary(
+            depositAmount: 0,
+            totalPurchaseAmount: 0,
+            totalEvaluationAmount: 0,
+            totalProfitLossAmount: 0,
+            totalProfitLossRate: 0,
+            holdings: []
+        )
+        await harness.accountClient.updateSummary(zeroDepositSummary)
+
+        let response = try WebSocketRealtimeResponse(
+            body: """
+            {"trnm":"REAL","data":[{"type":"04","name":"잔고","item":"","values":{"9001":"A005930","930":"0","951":"999999999"}}]}
+            """
+        )
+        let notice = OrderExecutionNotice(
+            noticeType: "04",
+            orderNumber: "",
+            symbol: "005930",
+            stockName: "삼성전자",
+            side: nil,
+            filledQuantity: 0,
+            filledPrice: 0,
+            holdingQuantity: 0,
+            averageBuyPrice: 0,
+            timestamp: Date(),
+            realtimeResponse: response
+        )
+
+        await harness.orchestrator.handleExecutionNotice(notice)
+        XCTAssertEqual(harness.orchestrator.accountSummary.depositAmount, 10_000_000)
+        for _ in 0..<50 {
+            if await harness.accountClient.fetchCount == 2 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        XCTAssertEqual(harness.orchestrator.accountSummary.depositAmount, 0)
+        let fetchCount = await harness.accountClient.fetchCount
+        XCTAssertEqual(fetchCount, 2)
+        let fetchedDeposits = await harness.accountClient.fetchedDeposits
+        XCTAssertEqual(fetchedDeposits, [10_000_000, 0])
     }
 }
 

@@ -1,7 +1,7 @@
 // [KiwoomWebSocketClient.swift - 블럭 1/9]
 // ============================================================================
 // 파일명: KiwoomWebSocketClient.swift
-// 설명: 키움 실시간 WebSocket(0B·0D·0g·00·04·0J·0s) 24시간 무중단 수신, 그룹 격리 증분 구독(grp_no 분리) 및 서버 PING 반송 모듈
+// 설명: 키움 실시간 WebSocket(0B·0D·0g·00·04·0J·0s) 수신, REAL 전체 응답 본문 보존, 그룹 격리 증분 구독 및 서버 PING 반송 모듈
 // 변경이력:
 // 1. 2026-12-26 01:36, 키움 실시간 WebSocket(0B 체결 · 0D 10단계 호가잔량) 스트림 수신 및 10호가 파싱 구현
 // 2. 2026-12-27 09:58, 실시간 주문체결(00) 및 잔고(04) 통보 구독·파싱 및 executionNoticeStream() 추가
@@ -22,6 +22,7 @@
 // 17. 2026-12-31 13:25, 바스켓 종목 추가 시 기존 grp_no:"1" 덮어쓰기(시세 멈춤) 방지를 위해 신규 그룹 번호(grp_no: 2, 3...) 격리 증분 구독 적용
 // 18. 2026-12-31 14:33, 추측성 4자리 업종코드 제거 및 키움 공식 3자리 표준 업종코드(001/101/201)만 구독하도록 정리
 // 19. 2026-12-31 22:08, 공식 WebSocket 스펙 외 비공식 폴백 키(950, 27/28) 및 구버전 A 접두사 추정 제거 + 바스켓 삭제 시 종목 캐시 즉시 해제
+// 20. 2027-01-01 19:03, REAL 응답 본문 전체를 메모리 구조체로 전달하고 FID 951을 예수금으로 오인하지 않도록 수정
 // ============================================================================
 
 import Foundation
@@ -586,18 +587,27 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             return
         }
         
-        guard trnm == "REAL", let dataArray = json["data"] as? [[String: Any]] else {
+        guard trnm == "REAL" else {
             return
         }
-        
-        for entry in dataArray {
-            let type = (entry["type"] as? String) ?? ""
-            let rawItem = (entry["item"] as? String) ?? ""
+
+        let realtimeResponse: WebSocketRealtimeResponse
+        do {
+            realtimeResponse = try WebSocketRealtimeResponse(body: text)
+        } catch {
+            emitSocketLog("❌ [WS REAL 응답 파싱 실패] " + error.localizedDescription, isError: true)
+            return
+        }
+
+        for entry in realtimeResponse.data {
+            let type = entry.type
+            let rawItem = entry.item ?? ""
             let cleanSymbol = rawItem
                 .replacingOccurrences(of: "_NX", with: "")
                 .replacingOccurrences(of: "_AL", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let values = entry["values"] as? [String: Any] else { continue }
+            guard let rawValues = entry.values else { continue }
+            let values = rawValues.mapValues(\.foundationValue)
             
             if type == "0D", !cleanSymbol.isEmpty {
                 if let bookTick = parseOrderBookValues(symbol: cleanSymbol, values: values) {
@@ -616,7 +626,12 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                     sectorContinuation?.yield(sectorTick)
                 }
             } else if type == "00" || type == "04" {
-                if let notice = parseExecutionOrBalanceNotice(type: type, itemSymbol: cleanSymbol, values: values) {
+                if let notice = parseExecutionOrBalanceNotice(
+                    type: type,
+                    itemSymbol: cleanSymbol,
+                    values: values,
+                    realtimeResponse: realtimeResponse
+                ) {
                     noticeContinuation?.yield(notice)
                 }
             } else if type == "0s" {
@@ -696,7 +711,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
     private func parseExecutionOrBalanceNotice(
         type: String,
         itemSymbol: String,
-        values: [String: Any]
+        values: [String: Any],
+        realtimeResponse: WebSocketRealtimeResponse
     ) -> OrderExecutionNotice? {
         let rawCode = ((values["9001"] as? String) ?? itemSymbol)
             .replacingOccurrences(of: "_NX", with: "")
@@ -713,8 +729,6 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         let filledPrice = abs(parseInt(values["910"]))
         let holdingQty: Int? = values["930"] != nil ? abs(parseInt(values["930"])) : nil
         let avgBuyPrice: Int? = values["931"] != nil ? abs(parseInt(values["931"])) : nil
-        let depositVal = abs(parseInt(values["951"]))
-        let availableDeposit: Int? = depositVal > 0 ? depositVal : nil
         
         return OrderExecutionNotice(
             noticeType: type,
@@ -726,8 +740,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             filledPrice: filledPrice,
             holdingQuantity: holdingQty,
             averageBuyPrice: avgBuyPrice,
-            availableDeposit: availableDeposit,
-            timestamp: Date()
+            timestamp: Date(),
+            realtimeResponse: realtimeResponse
         )
     }
     

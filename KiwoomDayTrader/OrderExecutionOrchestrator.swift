@@ -8,6 +8,7 @@
 // 3. 2026-12-29 23:37, OrderResult.orderNumber 옵셔널 언래핑(result.orderNumber ?? "") 적용
 // 4. 2026-12-30 01:48, 시간 경과 변수 배제 — 지정가 매수 2호가 이상 상승 이탈 시 즉시 취소(kt10003), 손익분기점 아래 지정가 손절매도 미체결 시 즉시 현재가 1호가 아래 정정(kt10002) 추가
 // 5. 2026-12-31 10:32, 2계층 로깅 정책 반영 — 모든 주문요청·정정·취소·거부·오류 및 체결응답 로그에 persistToAudit: true 명시
+// 6. 2027-01-01 19:03, 04 잔고통보 후 공유 REST 리미터를 통한 디바운스 계좌 재조회로 예수금 0원 갱신
 // ============================================================================
 
 import Foundation
@@ -32,6 +33,9 @@ final class OrderExecutionOrchestrator: ObservableObject {
     private var recentOrderDispatchTimestamp: [String: Date] = .init()
     private var throttledGuardLogTime: [String: Date] = .init()
     private var onLiveSellCompletedCallback: (() async -> Void)?
+    private var balanceNoticeRefreshTask: Task<Void, Never>?
+    private var shouldRefreshAccountAfterCurrentRefresh = false
+    private let balanceNoticeRefreshDebounceNanoseconds: UInt64 = 500_000_000
     
     /// 주문·계좌·전략엔진·상태액터·일지서비스 의존성을 주입받아 초기화하는 생성자
     init(
@@ -73,7 +77,13 @@ final class OrderExecutionOrchestrator: ObservableObject {
     func refreshAccountSummary() async {
         guard !isRefreshingAccount else { return }
         isRefreshingAccount = true
-        defer { isRefreshingAccount = false }
+        defer {
+            isRefreshingAccount = false
+            if shouldRefreshAccountAfterCurrentRefresh {
+                shouldRefreshAccountAfterCurrentRefresh = false
+                scheduleAccountSummaryRefreshAfterBalanceNotice()
+            }
+        }
         
         do {
             let summary = try await accountClient.fetchAccountSummary()
@@ -88,6 +98,32 @@ final class OrderExecutionOrchestrator: ObservableObject {
             await stateActor.syncHoldings(from: summary.holdings)
         } catch {
             journalService.appendLog(level: .error, message: "계좌 평가현황 조회 실패: " + error.localizedDescription, persistToAudit: false)
+        }
+    }
+
+    private func scheduleAccountSummaryRefreshAfterBalanceNotice() {
+        guard !isSimulationMode else { return }
+        guard !isRefreshingAccount else {
+            shouldRefreshAccountAfterCurrentRefresh = true
+            return
+        }
+
+        balanceNoticeRefreshTask?.cancel()
+        let debounceNanoseconds = balanceNoticeRefreshDebounceNanoseconds
+        balanceNoticeRefreshTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: debounceNanoseconds)
+            } catch {
+                return
+            }
+
+            guard let self, !Task.isCancelled else { return }
+            self.balanceNoticeRefreshTask = nil
+            guard !self.isRefreshingAccount else {
+                self.shouldRefreshAccountAfterCurrentRefresh = true
+                return
+            }
+            await self.refreshAccountSummary()
         }
     }
     // [OrderExecutionOrchestrator.swift - 블럭 3/14]
@@ -199,9 +235,8 @@ final class OrderExecutionOrchestrator: ObservableObject {
             }
         }
         
-        let updatedDeposit = notice.availableDeposit ?? accountSummary.depositAmount
         self.accountSummary = AccountSummary(
-            depositAmount: updatedDeposit,
+            depositAmount: accountSummary.depositAmount,
             totalPurchaseAmount: updatedHoldings.reduce(0) { $0 + $1.totalPurchaseAmount },
             totalEvaluationAmount: updatedHoldings.reduce(0) { $0 + $1.totalEvaluationAmount },
             totalProfitLossAmount: updatedHoldings.reduce(0) { $0 + $1.profitLossAmount },
@@ -209,6 +244,9 @@ final class OrderExecutionOrchestrator: ObservableObject {
             holdings: updatedHoldings
         )
         await stateActor.syncHoldings(from: updatedHoldings)
+        if notice.noticeType == "04" {
+            scheduleAccountSummaryRefreshAfterBalanceNotice()
+        }
     }
     // [OrderExecutionOrchestrator.swift - 블럭 5/14]
     /// 실시간 틱 수신 시 미체결 지정가 주문의 호가 위치를 검사하여 매수 2호가 이탈 취소(kt10003) 및 손익분기점 아래 손절 1호가 정정(kt10002)을 실행하는 메서드
