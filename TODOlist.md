@@ -147,6 +147,25 @@
 - 완료 검증: `xcodebuild build -project KiwoomDayTrader.xcodeproj -scheme KiwoomDayTrader -destination 'platform=macOS'` 성공, `git diff --check` 통과. 프로젝트 빌드 스크립트가 `CURRENT_PROJECT_VERSION`을 15로 올려 기존 변경값 14로 복원했습니다. 빌드 로그에 `Cannot find "KiwoomDayTrader.xcodeproj/../YES"` 메시지가 있었지만 빌드는 성공했습니다.
 - 커밋 해시: [`7566676fdc747b44ca1627be3de06f7b6e23246a`](https://github.com/zion64/KiwoomDayTrader/commit/7566676fdc747b44ca1627be3de06f7b6e23246a)
 
+### <span style="color: red">9. 실시간 호가 미수신 시 빈 잔량 그리드 원인 추적 — 완료</span>
+
+- 등록일시: 2027-01-01 15:42:20
+- 시작일시: 2027-01-01 15:46:48
+- 최초 등록 이유: 공유된 화면의 여러 종목에서 가격 단계는 보이지만 잔량이 0으로 표시됩니다. [LiveSymbolMetricsPanelView.swift](./KiwoomDayTrader/LiveSymbolMetricsPanelView.swift)의 `resolveDisplayOrderBook()`은 실제 10호가 배열이 모두 비어 있으면 현재가 기준 가격 단계와 0 잔량을 합성하므로, 화면은 실제 호가가 아니라 대체 그리드를 보여주는 것으로 보입니다. [KiwoomStockInfoClient.swift](./KiwoomDayTrader/KiwoomStockInfoClient.swift)의 `fetchOfficialQuoteSnapshot`은 실시간 구간(08:00~20:00)에 `ka10004(주식호가요청)`를 생략하고, 실시간 호가 WebSocket `0D` 수신에 의존합니다. 구독 등록은 코드에 있지만 캡처만으로 서버의 `0D` 수신 여부나 거래소별 원인을 확정할 수 없습니다.
+- 추가 확인(2027-01-01 15:45:13): 사용자가 오늘을 휴장일로 환경설정에 등록했다고 확인했습니다. [MarketScheduler.swift](./KiwoomDayTrader/MarketScheduler.swift)는 `KRXMarketHolidayCalendar`를 통해 휴장일을 판별하지만, [KiwoomStockInfoClient.swift](./KiwoomDayTrader/KiwoomStockInfoClient.swift)의 `isActiveRealtimeMarketWindow()`는 평일·시각만 확인하고 휴장일 달력을 보지 않습니다. 따라서 평일 휴장일의 08:00~20:00에도 `ka10004(주식호가요청)`를 생략하는 판정 불일치가 코드에서 확인됐습니다. 휴장일에 WebSocket `0D`가 오지 않으면 0 잔량 대체 그리드가 나타날 수 있습니다.
+- 관련 선행 논의: 사용자는 앞서 REST 호가 조회·화면 표시 모듈을 문의했고, MTS와 앱의 시고저가 차이에 대해 거래소 범위와 WebSocket 값 차이를 점검한 적이 있습니다. 이번에는 실제 호가 잔량이 비어 보이는 별도 증상으로 기록합니다.
+- 작업 계획:
+  - 해당 종목의 `0D` 구독 등록 응답과 수신 프레임 유무, 종목코드 접미사(KRX/NXT/SOR)를 로그에서 대조합니다.
+  - `0D` FID 가격·잔량 매핑과 부분 업데이트 처리가 공식 명세 및 실제 수신값에 맞는지 확인합니다.
+  - REST 스냅샷 조회 여부가 휴장일·특별 운영일을 반영하도록 `MarketScheduler`와 같은 시장 달력 기준을 사용하고, 호출은 기존 리미터를 준수하도록 검증합니다.
+  - 실시간 구간의 `ka10004(주식호가요청)` 생략 조건과 장 종료 후 거래소별 동작을 점검하고, REST 호출 제한을 지키는 대체 조회 방안을 검토합니다.
+  - 실제 호가 미수신 상태를 0 잔량의 정상 호가처럼 오해하지 않도록 빈 상태 표시와 누락·부분 수신 테스트를 검토합니다.
+- 완료일시: 2027-01-01 15:49:54
+- 완료 결과: 실시간 호가 사용 여부 판정에 `KRXMarketHolidayCalendar` 휴장일 결과를 반영했습니다. 평일 휴장일에는 `ka10004(주식호가요청)`·`ka10003(주식체결정보요청)` REST 스냅샷 경로로 가도록 했으며, 호출은 기존 공유 리미터를 그대로 사용합니다. 실제 호가가 없거나 한쪽만 수신된 경우 호가창 헤더에 미수신·부분 수신 상태를 표시하도록 했습니다.
+- 완료 검증: 주중 거래 시간의 일반일/휴장일 판정과 빈/한쪽 호가 상태를 검증하는 테스트 2개를 추가했습니다. `xcodebuild test -project KiwoomDayTrader.xcodeproj -scheme KiwoomDayTrader -destination 'platform=macOS' -only-testing:KiwoomDayTraderTests` 성공, `git diff --check` 통과. 테스트 스크립트가 `CURRENT_PROJECT_VERSION`을 16으로 올려 테스트 전 작업트리 값 15로 복원했습니다. 빌드 로그의 `Cannot find "KiwoomDayTrader.xcodeproj/../YES"` 메시지에도 불구하고 테스트는 성공했습니다. 캡처 외에 실행 중 WebSocket 원시 프레임 로그는 없어서 서버의 `0D` 실제 수신 여부까지는 검증하지 않았습니다.
+- 커밋 해시: [`1ef52aecc4ed55d536871508cc07207ea053bb3a`](https://github.com/zion64/KiwoomDayTrader/commit/1ef52aecc4ed55d536871508cc07207ea053bb3a)
+- 사용자 확인(2027-01-01 15:59:58): 앞서 공유한 화면 캡처처럼 호가창 잔량이 정상 표시되는 것을 확인했습니다.
+
 ### <span style="color: red">11. 종목별 API 응답을 카드에 점진 반영 — 완료</span>
 
 - 등록일시: 2027-01-01 16:09:57
