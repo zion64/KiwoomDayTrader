@@ -1,4 +1,3 @@
-// [AutoTradingCoordinator.swift - 블럭 1/6]
 // ============================================================================
 // 파일명: AutoTradingCoordinator.swift
 // 설명: 4개 전담 객체(JournalService · FeedProcessor · OrderOrchestrator · RiskGuardEvaluator)와 5대 WebSocket 스트림·생존 워치독을 연결하는 경량 최상위 조율자
@@ -11,6 +10,10 @@
 // 6. 2026-12-29 20:50, StreamConsumerCompletionTracker 세대 기반 정상 종료 감지 추가 및 시뮬레이션 모드(isSimulationMode) 불필요 워치독 복구 루프 방지
 // 7. 2026-12-29 23:30, 실전 WS 체결통보(00) 매도 확정 시 일일 손실한도 콜백(setOnSellCompletedCallback) 연결 및 명시적 isSimulationMode 파라미터 지원
 // 8. 2026-12-30 01:49, 실시간 틱 수신 시 호가 기반 미체결 지정가 매수 2호가 이탈 취소(kt10003) 및 손절 1호가 정정(kt10002) 평가 호출 연동
+// 9. 2027-01-01 11:08, Copilot SDK (VS Code) - recordApiCallLog 파라미터 설명 추가
+// 10. 2027-01-01 11:10, Copilot SDK (VS Code) - updateWatchlist 파라미터 설명 추가
+// 11. 2027-01-01 11:10, Copilot SDK (VS Code) - 파라미터 설명에 데이터 타입 명시
+// 12. 2027-01-01 11:13, Copilot SDK (VS Code) - 블럭 번호 주석 제거
 // ============================================================================
 
 import Foundation
@@ -92,7 +95,6 @@ final class AutoTradingCoordinator: ObservableObject {
     private var maxBudgetPerSymbol: Int
     private var loggedRestrictedSymbols: Set<String> = .init()
     private var lastLoggedSessionOpCode: String?
-    // [AutoTradingCoordinator.swift - 블럭 2/6]
     /// 기존 AppDependencyContainer 시그니처와 100% 호환되며 내부적으로 4개 전담 객체를 조립·바인딩하는 생성자
     init(
         marketStream: MarketStreamProtocol,
@@ -169,8 +171,11 @@ final class AutoTradingCoordinator: ObservableObject {
         orderOrchestrator.$isRefreshingAccount
             .assign(to: &$isRefreshingAccount)
     }
-    // [AutoTradingCoordinator.swift - 블럭 3/6]
     /// REST API 호출 로그를 감사 서비스에 위임하는 메서드
+    /// - Parameters:
+    ///   - symbol: `String`, 로그와 연결할 종목 코드.
+    ///   - message: `String`, 기록할 API 호출 또는 응답 내용.
+    ///   - isError: `Bool`, 오류 로그 여부.
     func recordApiCallLog(symbol: String, message: String, isError: Bool) {
         journalService.recordApiCallLog(symbol: symbol, message: message, isError: isError)
     }
@@ -197,6 +202,7 @@ final class AutoTradingCoordinator: ObservableObject {
     }
     
     /// 감시 바스켓 변경 시 WebSocket 무중단 구독 갱신을 즉시 실행하고 과거 분봉 워밍업을 백그라운드로 위임하는 메서드
+    /// - Parameter watchlist: `[String]`, 실시간 감시 및 전략 평가 대상 종목 코드 목록.
     func updateWatchlist(_ watchlist: [String]) async {
         self.activeWatchlistSnapshot = watchlist
         let combinedSymbols = Array(Set(watchlist).union(orderOrchestrator.accountSummary.holdings.map { $0.symbol }))
@@ -249,7 +255,6 @@ final class AutoTradingCoordinator: ObservableObject {
     func revealLastJournalInFinder() {
         journalService.revealLastJournalInFinder()
     }
-    // [AutoTradingCoordinator.swift - 블럭 4/6]
     /// 실시간 5대 스트림(시세·체결통보·업종지수·종목정보 0g·장시작시간 0s)을 개통하고 생존 감시 워치독과 백그라운드 동기화를 시작하는 메서드
     func startMarketStreaming(watchlist: [String]) async {
         guard !isStreaming else { return }
@@ -340,7 +345,6 @@ final class AutoTradingCoordinator: ObservableObject {
         }
     }
     
-    // [AutoTradingCoordinator.swift - 블럭 5/6]
     private func markStreamConsumerCompleted(_ consumer: StreamConsumerKind, generation: UInt64) {
         streamConsumerCompletionTracker.markCompleted(consumer, generation: generation)
     }
@@ -425,7 +429,6 @@ final class AutoTradingCoordinator: ObservableObject {
         journalService.appendLog(level: .info, message: "실시간 시세 수신 종료 완료")
     }
     
-    // [AutoTradingCoordinator.swift - 블럭 6/6]
     /// 자동매매 엔진과 시장 운영 스케줄러 감시를 시작하는 메서드
     func startAutoTrading(watchlist: [String]) async {
         let currentPnL = TradePerformanceSummary.calculate(from: journalService.executionRecords).totalRealizedPnL
