@@ -12,6 +12,7 @@
 // 7. 2026-12-30 07:19, 장중(평일 08:00~20:00 KST) 실시간 0B·0D 유입 구간에서는 ka10004·ka10003 워밍업을 생략해 초기 로딩 속도 2배 단축
 // 8. 2026-12-31 18:25, ka10001·ka10004·ka10003 접속 URL 조립만 KiwoomConfig.getURL(_:isMockTrading:) 단일 호출로 일원화
 // 9. 2026-12-31 21:37, Postman 공식 스펙 검증 결과에 따라 비공식 추측성 키(sel_1th_pre_bid, mac_pric, pred_close_pric, trde_qty 등) 전부 제거 및 공식 필드만 사용하도록 정리
+// 10. 2027-01-01 18:18, REST API 응답별 부분 업데이트를 즉시 전달하고 API별 실패 시 다른 응답 처리는 계속하도록 변경
 // ============================================================================
 
 import Foundation
@@ -84,6 +85,13 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
     /// 장중(08:00~20:00)에는 ka10001만 호출하고, 장 마감 후·야간에는 ka10004·ka10003까지 조회하여 공식 스냅샷을 반환하는 메서드
     /// - Parameter symbol: 조회할 종목코드(예: "005930"). 거래소 접미사(_NX/_AL)가 있으면 제거한 뒤 현재 거래소 설정에 맞춰 API 요청 코드를 생성합니다.
     func fetchOfficialQuoteSnapshot(symbol: String) async throws -> OfficialStockQuoteSnapshot {
+        try await fetchOfficialQuoteSnapshot(symbol: symbol, onUpdate: { _ in })
+    }
+
+    func fetchOfficialQuoteSnapshot(
+        symbol: String,
+        onUpdate: @escaping @MainActor @Sendable (OfficialStockQuoteUpdate) -> Void
+    ) async throws -> OfficialStockQuoteSnapshot {
         let resolved = await resolveExchangeQualifiedSymbol(symbol)
         let cleanSymbol = resolved.clean
         let apiSymbol = resolved.apiSymbol
@@ -139,51 +147,58 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         let openPrice = abs(parsePriceInt(json["open_pric"]))
         let highPrice = abs(parsePriceInt(json["high_pric"]))
         let lowPrice = abs(parsePriceInt(json["low_pric"]))
-        
-        if isActiveRealtimeMarketWindow() {
-            return OfficialStockQuoteSnapshot(
-                symbol: cleanSymbol,
-                stockName: trimmedName,
-                currentPrice: currentPrice,
-                basePrice: basePrice,
-                openPrice: openPrice,
-                highPrice: highPrice,
-                lowPrice: lowPrice,
-                totalAskVolume: 0,
-                totalBidVolume: 0,
-                askLevels: .init(),
-                bidLevels: .init(),
-                recentTrades: .init(),
-                buyPressure: 0.0
-            )
-        }
-        
-        let orderBook = await fetchOrderBookSnapshot(
-            apiSymbol: apiSymbol,
-            cleanSymbol: cleanSymbol,
-            token: token
-        )
-        let tradeInfo = await fetchRecentTradesSnapshot(
-            apiSymbol: apiSymbol,
-            cleanSymbol: cleanSymbol,
-            token: token
-        )
-        
-        return OfficialStockQuoteSnapshot(
+
+        let basicInfo = OfficialStockBasicInfoUpdate(
             symbol: cleanSymbol,
             stockName: trimmedName,
             currentPrice: currentPrice,
             basePrice: basePrice,
             openPrice: openPrice,
             highPrice: highPrice,
-            lowPrice: lowPrice,
-            totalAskVolume: orderBook.totalAsk,
-            totalBidVolume: orderBook.totalBid,
-            askLevels: orderBook.asks,
-            bidLevels: orderBook.bids,
-            recentTrades: tradeInfo.trades,
-            buyPressure: tradeInfo.buyPressure
+            lowPrice: lowPrice
         )
+        let basicInfoUpdate = OfficialStockQuoteUpdate.basicInfo(basicInfo)
+        var snapshot = OfficialStockQuoteSnapshot.empty(symbol: cleanSymbol).applying(basicInfoUpdate)
+        await onUpdate(basicInfoUpdate)
+
+        if isActiveRealtimeMarketWindow() {
+            return snapshot
+        }
+        
+        if let orderBook = await fetchOrderBookSnapshot(
+            apiSymbol: apiSymbol,
+            cleanSymbol: cleanSymbol,
+            token: token
+        ) {
+            let orderBookUpdate = OfficialStockQuoteUpdate.orderBook(
+                OfficialOrderBookUpdate(
+                    symbol: cleanSymbol,
+                    totalAskVolume: orderBook.totalAsk,
+                    totalBidVolume: orderBook.totalBid,
+                    askLevels: orderBook.asks,
+                    bidLevels: orderBook.bids
+                )
+            )
+            snapshot = snapshot.applying(orderBookUpdate)
+            await onUpdate(orderBookUpdate)
+        }
+
+        if let tradeInfo = await fetchRecentTradesSnapshot(
+            apiSymbol: apiSymbol,
+            cleanSymbol: cleanSymbol,
+            token: token
+        ) {
+            let recentTradesUpdate = OfficialStockQuoteUpdate.recentTrades(
+                OfficialRecentTradesUpdate(
+                    symbol: cleanSymbol,
+                    recentTrades: tradeInfo.trades,
+                    buyPressure: tradeInfo.buyPressure
+                )
+            )
+            snapshot = snapshot.applying(recentTradesUpdate)
+            await onUpdate(recentTradesUpdate)
+        }
+        return snapshot
     }
     // [KiwoomStockInfoClient.swift - 블럭 4/4]
     /// 키움 주식호가요청(ka10004) 공식 응답 스펙(sel_fpr_bid/buy_fpr_bid 및 2~10차 호가·잔량)을 파싱하는 내부 메서드
@@ -191,9 +206,14 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         apiSymbol: String,
         cleanSymbol: String,
         token: String
-    ) async -> (asks: [OrderBookLevel], bids: [OrderBookLevel], totalAsk: Int, totalBid: Int) {
+    ) async -> (asks: [OrderBookLevel], bids: [OrderBookLevel], totalAsk: Int, totalBid: Int)? {
         guard let url = URL(string: KiwoomConfig.getURL("ka10004", isMockTrading: isMockTrading)) else {
-            return (.init(), .init(), 0, 0)
+            emitApiLogIfEnabled(
+                symbol: cleanSymbol,
+                message: "[REST 응답] api-id:ka10004 조회 URL 오류",
+                isError: true
+            )
+            return nil
         }
         try? await rateLimiter.acquireSlot()
         
@@ -209,7 +229,21 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         guard let (data, response) = try? await session.data(for: req),
               let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return (.init(), .init(), 0, 0)
+            emitApiLogIfEnabled(
+                symbol: cleanSymbol,
+                message: "[REST 응답] \(url.absoluteString) | api-id:ka10004 전송 또는 응답 오류",
+                isError: true
+            )
+            return nil
+        }
+        let returnCode = parsePriceInt(json["return_code"])
+        guard returnCode == 0 else {
+            emitApiLogIfEnabled(
+                symbol: cleanSymbol,
+                message: "[REST 응답] \(url.absoluteString) | api-id:ka10004 code:\(returnCode)",
+                isError: true
+            )
+            return nil
         }
         
         let askPriceKeys = [
@@ -255,9 +289,14 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         apiSymbol: String,
         cleanSymbol: String,
         token: String
-    ) async -> (trades: [RecentTradeTickRecord], buyPressure: Double) {
+    ) async -> (trades: [RecentTradeTickRecord], buyPressure: Double)? {
         guard let url = URL(string: KiwoomConfig.getURL("ka10003", isMockTrading: isMockTrading)) else {
-            return (.init(), 0.0)
+            emitApiLogIfEnabled(
+                symbol: cleanSymbol,
+                message: "[REST 응답] api-id:ka10003 조회 URL 오류",
+                isError: true
+            )
+            return nil
         }
         try? await rateLimiter.acquireSlot()
         
@@ -273,7 +312,21 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
         guard let (data, response) = try? await session.data(for: req),
               let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return (.init(), 0.0)
+            emitApiLogIfEnabled(
+                symbol: cleanSymbol,
+                message: "[REST 응답] \(url.absoluteString) | api-id:ka10003 전송 또는 응답 오류",
+                isError: true
+            )
+            return nil
+        }
+        let returnCode = parsePriceInt(json["return_code"])
+        guard returnCode == 0 else {
+            emitApiLogIfEnabled(
+                symbol: cleanSymbol,
+                message: "[REST 응답] \(url.absoluteString) | api-id:ka10003 code:\(returnCode)",
+                isError: true
+            )
+            return nil
         }
         
         let rows = (json["cntr_infr"] as? [[String: Any]]) ?? .init()

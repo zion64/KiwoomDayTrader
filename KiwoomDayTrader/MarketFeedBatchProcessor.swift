@@ -7,6 +7,7 @@
 // 2. 2026-12-29 21:44, 장 마감 후 1분봉 시고저 역산 오차를 제거하기 위해 ka10001 공식 일간 시고저·기준가 스냅샷(officialQuoteMap) 우선 적용
 // 3. 2026-12-29 22:38, 장 마감 후에도 통합(SOR) 10호가 매도·매수 잔량이 표시되도록 ka10004 호가 스냅샷을 SymbolLiveMetrics에 반영
 // 4. 2026-12-29 22:57, 장 마감 후 호가창 좌하단 최근 10건 체결내역 및 체결강도 복원을 위해 ka10003 스냅샷(recentTrades · buyPressure) 반영
+// 5. 2027-01-01 18:18, 공식 REST 응답을 필드별로 즉시 반영하고 최신 실시간 값은 유지하도록 병합 개선
 // ============================================================================
 
 import Foundation
@@ -167,13 +168,18 @@ final class MarketFeedBatchProcessor: ObservableObject {
         await nameResolver.loadFromLocalDatabase(forceReload: false)
         await strategyEngine.updateWatchlist(symbols)
         
-        let fetchedQuotes = await nameResolver.streamOfficialQuoteSnapshots(for: symbols) { [weak self] sym, quote in
+        let fetchedQuotes = await nameResolver.streamOfficialQuoteUpdates(for: symbols) { [weak self] update in
             guard let self = self else { return }
-            self.officialQuoteMap[sym] = quote
-            if let existing = self.liveMetricsMap[sym] {
-                self.liveMetricsMap[sym] = self.enrichMetricsWithOfficialQuote(existing)
+            let symbol = update.symbol
+            let quote = (self.officialQuoteMap[symbol] ?? .empty(symbol: symbol)).applying(update)
+            self.officialQuoteMap[symbol] = quote
+            if case .basicInfo(let basicInfo) = update, !basicInfo.stockName.isEmpty {
+                self.nameResolver.registerKnownNames([symbol: basicInfo.stockName])
+            }
+            if let existing = self.pendingMetricsBuffer[symbol] ?? self.liveMetricsMap[symbol] {
+                self.liveMetricsMap[symbol] = Self.enrichingMetrics(existing, with: quote)
             } else {
-                self.liveMetricsMap[sym] = self.buildFallbackSeedMetrics(symbol: sym, official: quote)
+                self.liveMetricsMap[symbol] = self.buildFallbackSeedMetrics(symbol: symbol, official: quote)
             }
         }
         
@@ -261,6 +267,13 @@ final class MarketFeedBatchProcessor: ObservableObject {
     /// 실시간 0B/0D 데이터가 없을 때 ka10001 공식 시고저, ka10004 10호가 잔량 및 ka10003 체결내역을 보강하는 헬퍼 메서드
     private func enrichMetricsWithOfficialQuote(_ m: SymbolLiveMetrics) -> SymbolLiveMetrics {
         guard let official = officialQuoteMap[m.symbol] else { return m }
+        return Self.enrichingMetrics(m, with: official)
+    }
+
+    static func enrichingMetrics(
+        _ m: SymbolLiveMetrics,
+        with official: OfficialStockQuoteSnapshot
+    ) -> SymbolLiveMetrics {
         let openVal = m.intradayOpenPrice > 0 ? m.intradayOpenPrice : official.openPrice
         let highVal = m.intradayHighPrice > 0 ? m.intradayHighPrice : official.highPrice
         let lowVal = m.intradayLowPrice > 0 ? m.intradayLowPrice : official.lowPrice
@@ -268,7 +281,9 @@ final class MarketFeedBatchProcessor: ObservableObject {
         let bids = m.bidLevels.isEmpty ? official.bidLevels : m.bidLevels
         let totAsk = m.totalAskVolume > 0 ? m.totalAskVolume : official.totalAskVolume
         let totBid = m.totalBidVolume > 0 ? m.totalBidVolume : official.totalBidVolume
-        let ratio = totAsk > 0 ? Double(totBid) / Double(totAsk) : m.bidAskRatio
+        let ratio = m.bidAskRatio > 0
+            ? m.bidAskRatio
+            : (totAsk > 0 ? Double(totBid) / Double(totAsk) : 0)
         let trades = m.recentTrades.isEmpty ? official.recentTrades : m.recentTrades
         let pressure = m.buyPressure > 0 ? m.buyPressure : official.buyPressure
         

@@ -9,6 +9,7 @@
 // 4. 2026-12-29 01:28, 앱 부팅 시 수초간 UI 프리징 방지를 위해 첫 화면 렌더링 이후 지연 적재(0.35초) 및 일괄 딕셔너리 대입 최적화 적용
 // 5. 2026-12-29 21:42, 키움 주식기본정보요청(ka10001) 공식 일간 시가·고가·저가·기준가 스냅샷 조회 추가
 // 6. 2026-12-31 23:25, 로컬 DB 우선 조회 보장, 구버전 A 접두사 치환 제거 및 병렬·건별 스트리밍 스냅샷 조회(streamOfficialQuoteSnapshots) 추가
+// 7. 2027-01-01 18:18, 종목별 API 응답의 부분 업데이트를 받은 즉시 상위 화면 계층으로 전달
 // ============================================================================
 
 import Foundation
@@ -209,10 +210,10 @@ final class StockNameResolver: ObservableObject {
         }
     }
     
-    /// 지정된 종목 목록에 대해 공식 시고저·10호가·체결내역 스냅샷을 병렬 조회하고 완료되는 종목마다 즉시 콜백으로 전달하는 메서드
-    func streamOfficialQuoteSnapshots(
+    /// 지정된 종목 목록을 병렬 조회하고 각 공식 API 응답의 부분 업데이트를 즉시 전달하는 메서드
+    func streamOfficialQuoteUpdates(
         for symbols: [String],
-        onSymbolResolved: @escaping @MainActor (String, OfficialStockQuoteSnapshot) -> Void
+        onUpdate: @escaping @MainActor @Sendable (OfficialStockQuoteUpdate) -> Void
     ) async -> [String: OfficialStockQuoteSnapshot] {
         await loadFromLocalDatabase(forceReload: false)
         guard let client = stockInfoClient else { return .init() }
@@ -229,7 +230,10 @@ final class StockNameResolver: ObservableObject {
         await withTaskGroup(of: (String, OfficialStockQuoteSnapshot?).self) { group in
             for sym in cleanSymbols {
                 group.addTask {
-                    let snap = try? await client.fetchOfficialQuoteSnapshot(symbol: sym)
+                    let snap = try? await client.fetchOfficialQuoteSnapshot(
+                        symbol: sym,
+                        onUpdate: onUpdate
+                    )
                     return (sym, snap)
                 }
             }
@@ -239,7 +243,6 @@ final class StockNameResolver: ObservableObject {
                 if !snapshot.stockName.isEmpty {
                     discoveredNames[sym] = snapshot.stockName
                 }
-                onSymbolResolved(sym, snapshot)
             }
         }
         

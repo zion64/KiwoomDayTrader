@@ -239,3 +239,120 @@ struct KiwoomDayTraderTests {
             + Double(elapsed.components.attoseconds) / 1_000_000_000_000_000_000.0
         #expect(elapsedSeconds >= 0.19)
         #expect(await limiter.requestsPerSecond == 5)
+    }
+
+@Suite
+struct ProgressiveQuoteUpdateTests {
+    @Test func officialQuoteUpdatesMergeFieldsIncrementallyAndRejectOtherSymbols() {
+        var snapshot = OfficialStockQuoteSnapshot.empty(symbol: "005930")
+        let basicInfo = OfficialStockBasicInfoUpdate(
+            symbol: "005930",
+            stockName: "삼성전자",
+            currentPrice: 70_000,
+            basePrice: 69_000,
+            openPrice: 69_500,
+            highPrice: 70_500,
+            lowPrice: 69_000
+        )
+        snapshot = snapshot.applying(.basicInfo(basicInfo))
+
+        #expect(snapshot.stockName == "삼성전자")
+        #expect(snapshot.currentPrice == 70_000)
+        #expect(snapshot.askLevels.isEmpty)
+
+        let ask = OrderBookLevel(price: 70_100, volume: 500)
+        let bid = OrderBookLevel(price: 70_000, volume: 700)
+        snapshot = snapshot.applying(.orderBook(
+            OfficialOrderBookUpdate(
+                symbol: "005930",
+                totalAskVolume: 1_000,
+                totalBidVolume: 1_500,
+                askLevels: [ask],
+                bidLevels: [bid]
+            )
+        ))
+
+        #expect(snapshot.currentPrice == 70_000)
+        #expect(snapshot.askLevels == [ask])
+        #expect(snapshot.bidLevels == [bid])
+
+        let trade = RecentTradeTickRecord(price: 70_000, volume: 10, isBuyExecution: true)
+        snapshot = snapshot.applying(.recentTrades(
+            OfficialRecentTradesUpdate(
+                symbol: "005930",
+                recentTrades: [trade],
+                buyPressure: 1.25
+            )
+        ))
+
+        #expect(snapshot.askLevels == [ask])
+        #expect(snapshot.recentTrades == [trade])
+        #expect(snapshot.buyPressure == 1.25)
+        #expect(snapshot.applying(.orderBook(
+            OfficialOrderBookUpdate(
+                symbol: "000660",
+                totalAskVolume: 1,
+                totalBidVolume: 2,
+                askLevels: [],
+                bidLevels: []
+            )
+        )) == snapshot)
+    }
+
+    @Test @MainActor func officialQuoteEnrichmentPreservesRealtimeValuesAndFillsMissingFields() {
+        let realtimeAsk = OrderBookLevel(price: 102, volume: 30)
+        let realtime = SymbolLiveMetrics(
+            symbol: "005930",
+            lastUpdated: Date(),
+            currentPrice: 102,
+            intradayOpenPrice: 0,
+            intradayHighPrice: 105,
+            intradayLowPrice: 96,
+            vwapPrice: 101,
+            vwapDeviationPercent: 0.5,
+            angleMA3: 0.1,
+            angleMA5: 0.2,
+            angleMA20: 0.3,
+            bidAskRatio: 3.2,
+            buyPressure: 1.8,
+            defenseRatio: 1,
+            cancellationRate: 0,
+            sentimentScore: 60,
+            sentimentRegime: .neutral,
+            totalAskVolume: 0,
+            totalBidVolume: 250,
+            askLevels: [realtimeAsk],
+            bidLevels: [],
+            recentTrades: []
+        )
+        let official = OfficialStockQuoteSnapshot(
+            symbol: "005930",
+            stockName: "삼성전자",
+            currentPrice: 99,
+            basePrice: 98,
+            openPrice: 97,
+            highPrice: 103,
+            lowPrice: 95,
+            totalAskVolume: 100,
+            totalBidVolume: 200,
+            askLevels: [OrderBookLevel(price: 100, volume: 10)],
+            bidLevels: [OrderBookLevel(price: 99, volume: 20)],
+            recentTrades: [RecentTradeTickRecord(price: 99, volume: 5, isBuyExecution: false)],
+            buyPressure: 1.2
+        )
+
+        let merged = MarketFeedBatchProcessor.enrichingMetrics(realtime, with: official)
+
+        #expect(merged.currentPrice == 102)
+        #expect(merged.intradayOpenPrice == 97)
+        #expect(merged.intradayHighPrice == 105)
+        #expect(merged.intradayLowPrice == 96)
+        #expect(merged.askLevels == [realtimeAsk])
+        #expect(merged.bidLevels == official.bidLevels)
+        #expect(merged.recentTrades == official.recentTrades)
+        #expect(merged.totalAskVolume == 100)
+        #expect(merged.totalBidVolume == 250)
+        #expect(merged.bidAskRatio == 3.2)
+        #expect(merged.buyPressure == 1.8)
+    }
+}
