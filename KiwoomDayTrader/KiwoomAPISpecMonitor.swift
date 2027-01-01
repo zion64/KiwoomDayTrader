@@ -3,6 +3,7 @@
 // 설명: 키움 공식 GitHub REST API 명세 변경을 감시하고 앱 사용 TR의 요청·응답 스키마 변경을 알리는 모듈
 // 변경이력:
 // 1. 2027-01-01 11:46, Copilot SDK (VS Code) - 공식 API 명세의 앱 사용 TR 변경 감시 및 설정 화면 알림 추가
+// 2. 2027-01-01 14:00, Copilot SDK (VS Code) - 공식 meta.API 명칭을 로그 포맷터가 읽을 수 있도록 영구 저장
 // ============================================================================
 
 import Combine
@@ -105,10 +106,16 @@ final class KiwoomAPISpecMonitor: ObservableObject {
         "https://github.com/Kiwoom-Securities/Kiwoom-REST-API/blob/main/kiwoom/_data/kiwoom_api_spec.json"
     )!
 
+    static func persistedAPINameMap(defaults: UserDefaults = .standard) -> [String: String] {
+        guard let storedNames = defaults.dictionary(forKey: StorageKey.apiNames) else { return [:] }
+        return storedNames.compactMapValues { $0 as? String }
+    }
+
     private enum StorageKey {
         static let lastAttempt = "kiwoom.apiSpecMonitor.lastAttempt"
         static let lastSeenSHA = "kiwoom.apiSpecMonitor.lastSeenSHA"
         static let snapshot = "kiwoom.apiSpecMonitor.snapshot"
+        static let apiNames = "kiwoom.apiSpecMonitor.apiNames"
         static let pendingTRCodes = "kiwoom.apiSpecMonitor.pendingTRCodes"
         static let isUpdatePending = "kiwoom.apiSpecMonitor.isUpdatePending"
         static let missingTRCodes = "kiwoom.apiSpecMonitor.missingTRCodes"
@@ -180,6 +187,7 @@ final class KiwoomAPISpecMonitor: ObservableObject {
                     [String: KiwoomAPIContractFingerprint].self,
                     from: snapshotData
                 )
+                defaults.set(self.lastSnapshot.mapValues(\.name), forKey: StorageKey.apiNames)
             } catch {
                 self.snapshotLoadFailed = true
             }
@@ -322,6 +330,7 @@ final class KiwoomAPISpecMonitor: ObservableObject {
     private func persistSnapshot() throws {
         let data = try JSONEncoder().encode(lastSnapshot)
         defaults.set(data, forKey: StorageKey.snapshot)
+        defaults.set(lastSnapshot.mapValues(\.name), forKey: StorageKey.apiNames)
         defaults.set(lastSeenSHA, forKey: StorageKey.lastSeenSHA)
         defaults.set(missingTRCodes, forKey: StorageKey.missingTRCodes)
         defaults.set(changedTRCodes, forKey: StorageKey.pendingTRCodes)

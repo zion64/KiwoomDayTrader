@@ -39,7 +39,7 @@ struct KiwoomDayTraderTests {
         #expect(!tracker.hasCompletedConsumer)
     }
 
-    @Test func apiSpecFingerprintIncludesRequestAndResponseContractFields() throws {
+    @Test @MainActor func apiSpecMetadataNameIsPersistedAndAppliedToLogs() throws {
         let json = """
         {
           "apis": {
@@ -67,9 +67,28 @@ struct KiwoomDayTraderTests {
         let fingerprint = try #require(fingerprints["ka10004"])
 
         #expect(fingerprints.count == 1)
+        #expect(fingerprint.name == "호가요청")
         #expect(fingerprint.requestBody.first?.element == "stk_cd")
         #expect(fingerprint.requestBody.first?.required == "Y")
         #expect(fingerprint.responseBody.first?.element == "bid_req_base_tm")
+
+        let suiteName = "KiwoomDayTraderTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(
+            try JSONEncoder().encode(fingerprints),
+            forKey: "kiwoom.apiSpecMonitor.snapshot"
+        )
+
+        _ = KiwoomAPISpecMonitor(defaults: defaults)
+        let officialNames = KiwoomAPISpecMonitor.persistedAPINameMap(defaults: defaults)
+        let logMessage = TradingJournalAndAuditService.addingTRNames(
+            to: "[REST 호출] api-id:ka10004",
+            apiNames: officialNames
+        )
+
+        #expect(officialNames["ka10004"] == "호가요청")
+        #expect(logMessage == "[REST 호출] api-id:ka10004(호가요청)")
     }
 
     @Test func apiSpecFingerprintChangesWhenResponseFieldTypeChanges() throws {

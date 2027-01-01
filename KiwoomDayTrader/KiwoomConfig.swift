@@ -1,4 +1,3 @@
-// [KiwoomConfig.swift - 블럭 1/5]
 // ============================================================================
 // 파일명: KiwoomConfig.swift
 // 설명: 키움 REST API 공식 가이드(OAuth·국내주식 21개 전 카테고리 · 242개 전 항목 마스터) 기반 1:N JSON 저장소 및 캡슐화된 URL 해석 모듈
@@ -42,13 +41,13 @@ nonisolated struct KiwoomEndpointRecord: Identifiable, Codable, Sendable, Equata
         return result
     }
 }
-// [KiwoomConfig.swift - 블럭 2/5]
+
 /// KiwoomEndpoints.json 파일을 관리하고 1개의 TR이 오직 1개의 엔드포인트에만 소속되도록 보장하는 스레드 안전 마스터 저장소
 nonisolated enum KiwoomEndpointStore {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var cachedRecords: [KiwoomEndpointRecord]?
     
-    /// 키움 REST API 공식 가이드(OAuth 2개 + 국내주식 9개 카테고리) 마스터 데이터
+    /// 키움 REST API 공식 가이드의 전체 21개 카테고리·242개 항목 기본 마스터 데이터
     static let defaultRecords: [KiwoomEndpointRecord] = [
         KiwoomEndpointRecord(categoryName: "OAuth 인증", path: "/oauth2/token", trCodes: ["au10001"]),
         KiwoomEndpointRecord(categoryName: "OAuth 인증(폐기)", path: "/oauth2/revoke", trCodes: ["au10002"]),
@@ -93,11 +92,7 @@ nonisolated enum KiwoomEndpointStore {
             "ka10029", "ka10030", "ka10031", "ka10032", "ka10033", "ka10034", "ka10035", "ka10036",
             "ka10037", "ka10038", "ka10039", "ka10040", "ka10042", "ka10053", "ka10062", "ka10065",
             "ka11310", "ka11370", "ka90009"
-        ])
-    ]
-    // [KiwoomConfig.swift - 블럭 3/5]
-    /// 키움 REST API 공식 가이드(나머지 10개 카테고리 포함 총 21개 카테고리 완성) 마스터 데이터
-    private static let extendedDefaultRecords: [KiwoomEndpointRecord] = [
+        ]),
         KiwoomEndpointRecord(categoryName: "국내주식·관심종목", path: "/api/dostk/watchlist", trCodes: ["ka01300", "ka01301"]),
         KiwoomEndpointRecord(categoryName: "국내주식·테마", path: "/api/dostk/thme", trCodes: ["ka06550", "ka10106", "ka10107", "ka90001", "ka90002"]),
         KiwoomEndpointRecord(categoryName: "국내주식·뉴스", path: "/api/dostk/news", trCodes: ["ka07020", "ka07021"]),
@@ -118,11 +113,6 @@ nonisolated enum KiwoomEndpointStore {
         ])
     ]
     
-    /// OAuth·국내주식·조건검색·실시간시세(총 21개 카테고리 · 242개 전 항목)가 통합된 기본 마스터 레코드 목록
-    static var allDefaultRecords: [KiwoomEndpointRecord] {
-        return enforceSingleTROwnership(defaultRecords + extendedDefaultRecords)
-    }
-    // [KiwoomConfig.swift - 블럭 4/5]
     /// 영구 보관되는 KiwoomEndpoints.json 파일 경로를 반환하는 계산 프로퍼티
     static var jsonFileURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -142,7 +132,7 @@ nonisolated enum KiwoomEndpointStore {
         lock.unlock()
         
         let fileURL = jsonFileURL
-        let fullDefaults = allDefaultRecords
+        let fullDefaults = enforceSingleTROwnership(defaultRecords)
         var finalRecords = fullDefaults
         var needsDiskSync = true
         
@@ -218,10 +208,9 @@ nonisolated enum KiwoomEndpointStore {
         lock.unlock()
         return .success(sanitizedList)
     }
-    // [KiwoomConfig.swift - 블럭 5/5]
     /// KiwoomEndpoints.json을 국내주식·OAuth·실시간시세 기본 마스터 레코드(21개 카테고리 · 242개 항목)로 복원하는 메서드
     static func resetToDefault() -> [KiwoomEndpointRecord] {
-        let defaults = allDefaultRecords
+        let defaults = enforceSingleTROwnership(defaultRecords)
         writeRecordsToDisk(defaults)
         lock.lock()
         cachedRecords = defaults

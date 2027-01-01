@@ -1,4 +1,3 @@
-// [KiwoomAccountClient.swift - 블럭 1/3]
 // ============================================================================
 // 파일명: KiwoomAccountClient.swift
 // 설명: 계좌평가현황요청(kt00004) 허용 거래소 구분(KRX/NXT) 반영 및 호출 URL 시스템 로그 기록 구현체 모듈
@@ -49,7 +48,6 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
         urlRequest.setValue("kt00004", forHTTPHeaderField: "api-id")
         urlRequest.setValue("N", forHTTPHeaderField: "cont-yn")
         urlRequest.setValue("", forHTTPHeaderField: "next-key")
-        // [KiwoomAccountClient.swift - 블럭 2/3]
         let exchangeParam = SystemSettingsStore.current.exchangeOption.kiwoomAccountExchangeParam
         let payload: [String: String] = [
             "qry_tp": "0",
