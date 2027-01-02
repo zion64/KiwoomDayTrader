@@ -23,9 +23,11 @@
 // 18. 2026-12-31 14:33, 추측성 4자리 업종코드 제거 및 키움 공식 3자리 표준 업종코드(001/101/201)만 구독하도록 정리
 // 19. 2026-12-31 22:08, 공식 WebSocket 스펙 외 비공식 폴백 키(950, 27/28) 및 구버전 A 접두사 추정 제거 + 바스켓 삭제 시 종목 캐시 즉시 해제
 // 20. 2027-01-01 19:03, REAL 응답 본문 전체를 메모리 구조체로 전달하고 FID 951을 예수금으로 오인하지 않도록 수정
+// 21. 2027-01-02 19:14, Copilot, REAL 디코더 경계 검증을 위해 응답 분기를 분리하고 숫자형 구분 코드도 처리
 // ============================================================================
 
 import Foundation
+import CoreFoundation
 import os
 
 /// 키움 REST WebSocket 실시간 시세·10호가·주식종목정보(0g)·주문체결통보·업종지수·장시작시간(0s) 24시간 무중단 수신 클라이언트 액터
@@ -599,6 +601,12 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             return
         }
 
+        handleRealtimeResponse(realtimeResponse)
+    }
+
+    /// 2027-01-02 19:14, Copilot, 디코딩된 REAL 응답을 실시간 항목별 스트림으로 전달합니다.
+    /// - Parameter realtimeResponse: 전체 원문과 동적 FID를 보존한 응답
+    func handleRealtimeResponse(_ realtimeResponse: WebSocketRealtimeResponse) {
         for entry in realtimeResponse.data {
             let type = entry.type
             let rawItem = entry.item ?? ""
@@ -644,10 +652,10 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
     
     /// 키움 실시간 장시작시간(0s) 패킷에서 장운영구분(215)·체결시간(20)·장시작예상잔여시간(214)을 파싱하는 메서드
     private func parseMarketSessionNotice(values: [String: Any]) -> MarketSessionNotice? {
-        let opCode = (values["215"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let opCode = parseText(values["215"]) ?? ""
         guard !opCode.isEmpty else { return nil }
-        let eventTime = (values["20"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let remaining = (values["214"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let eventTime = parseText(values["20"]) ?? ""
+        let remaining = parseText(values["214"]) ?? ""
         
         return MarketSessionNotice(
             operationCode: opCode,
@@ -662,8 +670,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         let basePrice = abs(parseInt(values["307"]))
         let upperPrice = abs(parseInt(values["305"]))
         let lowerPrice = abs(parseInt(values["306"]))
-        let marginRate = (values["382"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let statusNote = (values["370"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let marginRate = parseText(values["382"]) ?? ""
+        let statusNote = parseText(values["370"]) ?? ""
         
         guard basePrice > 0 || !marginRate.isEmpty || !statusNote.isEmpty else { return nil }
         
@@ -689,7 +697,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         
         var change = parseDouble(values["11"])
         var changePercent = parseDouble(values["12"])
-        let signFlag = (values["25"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let signFlag = parseText(values["25"]) ?? ""
         if signFlag == "4" || signFlag == "5" || rawPrice < 0 {
             change = -abs(change)
             changePercent = -abs(changePercent)
@@ -714,15 +722,15 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         values: [String: Any],
         realtimeResponse: WebSocketRealtimeResponse
     ) -> OrderExecutionNotice? {
-        let rawCode = ((values["9001"] as? String) ?? itemSymbol)
+        let rawCode = (parseText(values["9001"]) ?? itemSymbol)
             .replacingOccurrences(of: "_NX", with: "")
             .replacingOccurrences(of: "_AL", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawCode.isEmpty else { return nil }
         
-        let stockName = (values["302"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let orderNo = (values["9203"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let sideFlag = (values["907"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stockName = parseText(values["302"]) ?? ""
+        let orderNo = parseText(values["9203"]) ?? ""
+        let sideFlag = parseText(values["907"]) ?? ""
         let side: OrderRequest.Side? = (sideFlag == "1") ? .sell : ((sideFlag == "2") ? .buy : nil)
         
         let filledQty = abs(parseInt(values["911"]))
@@ -832,13 +840,29 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         )
     }
     
+    /// 2027-01-02 19:14, Copilot, 문자열 또는 숫자형 JSON 값을 공백을 제거한 문자열로 변환합니다.
+    /// - Parameter raw: 동적 FID 값
+    private func parseText(_ raw: Any?) -> String? {
+        if let value = raw as? String {
+            return value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() {
+            return value.stringValue
+        }
+        return nil
+    }
+
     /// 다양한 원시 타입(Int, Double, 콤마 포함 String)을 안전하게 정수로 파싱하는 헬퍼 메서드
     private func parseInt(_ raw: Any?) -> Int {
-        if let intVal = raw as? Int { return intVal }
-        if let doubleVal = raw as? Double { return Int(doubleVal) }
+        if let intVal = raw as? Int { return intVal == Int.min ? 0 : intVal }
+        if let doubleVal = raw as? Double {
+            guard let intVal = Int(exactly: doubleVal.rounded(.towardZero)), intVal != Int.min else { return 0 }
+            return intVal
+        }
         if let strVal = raw as? String {
             let cleaned = strVal.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
-            return Int(cleaned) ?? 0
+            guard let intVal = Int(cleaned), intVal != Int.min else { return 0 }
+            return intVal
         }
         return 0
     }
