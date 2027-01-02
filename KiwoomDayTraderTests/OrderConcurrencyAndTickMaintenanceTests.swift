@@ -125,14 +125,19 @@ final class OrderConcurrencyAndTickMaintenanceTests: XCTestCase {
             nameResolver: nameResolver,
             journalExporter: TradeJournalExporter(),
             isSimulationMode: false,
-            restoreAuditLogs: useLocalStorage
+            minimumLevel: { useLocalStorage ? SystemSettingsStore.current.diagnosticLogLevel : .critical },
+            restoreAuditLogs: useLocalStorage,
+            auditWriter: { item in
+                guard useLocalStorage else { return true }
+                return await AuditLogWriter.write(item)
+            }
         )
         let feedProcessor = MarketFeedBatchProcessor(
             strategyEngine: strategyEngine,
             minuteChartClient: nil,
             nameResolver: nameResolver
         )
-        let scheduler = MarketScheduler(stateActor: stateActor, isSimulationOverride: false)
+        let scheduler = MarketScheduler(stateActor: stateActor, isSimulationOverride: !useLocalStorage)
         
         let orchestrator = OrderExecutionOrchestrator(
             orderExecutor: spyExecutor,
