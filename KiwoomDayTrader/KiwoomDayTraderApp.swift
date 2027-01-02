@@ -7,6 +7,7 @@
 // 2. 2026-12-27 12:25, 앱 최초 실행 시 하루 1회 한국천문연구원(KASI) 특일 정보 OpenAPI 자동 동기화 연결
 // 3. 2026-12-31 19:52, NSApplicationDelegateAdaptor 연동으로 앱 정상 종료 시 WebSocket 종료 및 OAuth 토큰 폐기(au10002) 완료 보장
 // 4. 2027-01-01 11:46, 앱 시작 시 공식 키움 API 명세 변경 여부를 확인하도록 연결
+// 5. 2027-01-02 12:42, Copilot, 종료 시 감사 로그 대기열 정리 제한시간 초과를 시스템 로그에 표시
 // ============================================================================
 
 import SwiftUI
@@ -27,8 +28,16 @@ final class KiwoomDayTraderAppDelegate: NSObject, NSApplicationDelegate {
         }
         
         let deadline = Date().addingTimeInterval(2.5)
-        while semaphore.wait(timeout: .now()) == .timedOut && Date() < deadline {
+        var completed = false
+        while Date() < deadline {
+            if semaphore.wait(timeout: .now()) == .success {
+                completed = true
+                break
+            }
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        if !completed && semaphore.wait(timeout: .now()) == .timedOut {
+            OSLogSink().write(level: .critical, category: .audit, message: "종료 정리가 제한시간을 초과했습니다. 대기 중인 감사 로그가 저장되지 않았을 수 있습니다.")
         }
     }
 }

@@ -14,6 +14,7 @@
 // 10. 2027-01-01 11:10, Copilot SDK (VS Code) - updateWatchlist 파라미터 설명 추가
 // 11. 2027-01-01 11:10, Copilot SDK (VS Code) - 파라미터 설명에 데이터 타입 명시
 // 12. 2027-01-01 11:13, Copilot SDK (VS Code) - 블럭 번호 주석 제거
+// 13. 2027-01-02 12:42, Copilot, 주문 API 감사 여부를 로깅 서비스에 전달
 // ============================================================================
 
 import Foundation
@@ -176,8 +177,8 @@ final class AutoTradingCoordinator: ObservableObject {
     ///   - symbol: `String`, 로그와 연결할 종목 코드.
     ///   - message: `String`, 기록할 API 호출 또는 응답 내용.
     ///   - isError: `Bool`, 오류 로그 여부.
-    func recordApiCallLog(symbol: String, message: String, isError: Bool) {
-        journalService.recordApiCallLog(symbol: symbol, message: message, isError: isError)
+    func recordApiCallLog(symbol: String, message: String, isError: Bool, persistToAudit: Bool = false) {
+        journalService.recordApiCallLog(symbol: symbol, message: message, isError: isError, persistToAudit: persistToAudit)
     }
     
     /// WebSocket 수명주기 로그를 감사 서비스에 위임하는 메서드

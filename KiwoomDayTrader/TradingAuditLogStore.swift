@@ -6,11 +6,11 @@
 // 1. 2026-12-27 23:38, 핵심 감사 이벤트 선별 저장용 SwiftData 엔티티(TradingAuditLogEntity) 및 백그라운드 @ModelActor 구현
 // 2. 2026-12-30 07:28, 컨테이너 초기화 시 try! 크래시 제거 및 저장 오류 OSLog 기록 보강
 // 3. 2026-12-31 11:50, 복원 로그 조회 시 원래 이벤트 발생일시(item.timestamp)를 TradingLogEntry.timestamp에 직접 전달하도록 통일
+// 4. 2027-01-02 12:42, Copilot, 저장 실패를 감사 기록 호출자에게 전달하고 오류 출력 마스킹 적용
 // ============================================================================
 
 import Foundation
 import SwiftData
-import os
 
 /// 전용 SwiftData 스토어(TradingAuditLogsV1.store)에 영구 보관되는 핵심 감사 로그 엔티티 모델
 @Model
@@ -48,9 +48,9 @@ final class TradingAuditLogEntity {
 /// 백그라운드 스레드에서 전용 SwiftData 스토어에 핵심 로그를 비동기 기록·조회·정리하는 ModelActor
 @ModelActor
 actor TradingAuditLogStoreActor {
-    private static let logger = Logger(subsystem: "KiwoomDayTrader", category: "AuditLogStore")
+    private static let logger = OSLogSink()
     
-    static let shared: TradingAuditLogStoreActor = {
+    private static let sharedStorage: (store: TradingAuditLogStoreActor, isPersistent: Bool) = {
         let schema = Schema([TradingAuditLogEntity.self])
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         ?? FileManager.default.temporaryDirectory
@@ -60,10 +60,13 @@ actor TradingAuditLogStoreActor {
         
         let config = ModelConfiguration("TradingAuditLogsV1", schema: schema, url: storeURL)
         let container: ModelContainer
+        let isPersistent: Bool
         do {
             container = try ModelContainer(for: schema, configurations: [config])
+            isPersistent = true
         } catch {
-            logger.error("감사 로그 디스크 스토어 열기 실패 -> 인메모리 폴백 전환: \(error.localizedDescription, privacy: .public)")
+            logger.write(level: .critical, category: .audit, message: "감사 로그 디스크 스토어 열기 실패 -> 인메모리 폴백 전환: \(error.localizedDescription)")
+            isPersistent = false
             let fallback = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
             if let memContainer = try? ModelContainer(for: schema, configurations: [fallback]) {
                 container = memContainer
@@ -71,8 +74,10 @@ actor TradingAuditLogStoreActor {
                 container = try! ModelContainer(for: Schema([]))
             }
         }
-        return TradingAuditLogStoreActor(modelContainer: container)
+        return (TradingAuditLogStoreActor(modelContainer: container), isPersistent)
     }()
+    static var shared: TradingAuditLogStoreActor { sharedStorage.store }
+    static var isPersistent: Bool { sharedStorage.isPersistent }
     
     /// 전용 감사 로그 SwiftData 스토어 파일 경로를 반환하는 헬퍼 메서드
     nonisolated static func storeFileURL() -> URL {
@@ -92,7 +97,7 @@ actor TradingAuditLogStoreActor {
         stockName: String,
         message: String,
         isSimulation: Bool
-    ) {
+    ) -> Bool {
         let dateKey = Self.formatKSTDate(timestamp)
         let entity = TradingAuditLogEntity(
             logIDString: id.uuidString,
@@ -107,8 +112,11 @@ actor TradingAuditLogStoreActor {
         modelContext.insert(entity)
         do {
             try modelContext.save()
+            return true
         } catch {
-            Self.logger.error("감사 로그 저장 실패: \(error.localizedDescription, privacy: .public)")
+            modelContext.rollback()
+            Self.logger.write(level: .critical, category: .audit, message: "감사 로그 저장 실패: \(error.localizedDescription)")
+            return false
         }
     }
     
@@ -118,16 +126,25 @@ actor TradingAuditLogStoreActor {
             sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
         )
         descriptor.fetchLimit = limit
-        guard let entities = try? modelContext.fetch(descriptor) else { return [] }
+        let entities: [TradingAuditLogEntity]
+        do {
+            entities = try modelContext.fetch(descriptor)
+        } catch {
+            Self.logger.write(level: .critical, category: .audit, message: "감사 로그 복원 실패: \(error.localizedDescription)")
+            return []
+        }
         
         return entities.map { item in
-            let level = TradingLogEntry.Level(rawValue: item.levelRaw) ?? .info
+            let components = item.levelRaw.split(separator: "|", maxSplits: 1)
+            let level = TradingLogEntry.Level(rawValue: components.first.map(String.init) ?? "") ?? .info
+            let severity = components.count == 2 ? DiagnosticLogLevel(rawValue: String(components[1])) : nil
             let sym: String? = (item.symbol == "-" || item.symbol.isEmpty) ? nil : item.symbol
             let restoredUUID = UUID(uuidString: item.logIDString) ?? UUID()
             return TradingLogEntry(
                 id: restoredUUID,
                 timestamp: item.timestamp,
                 level: level,
+                diagnosticLevel: severity,
                 symbol: sym,
                 message: "[복원] \(item.message)",
                 isRestoredAuditLog: true
@@ -149,7 +166,7 @@ actor TradingAuditLogStoreActor {
             }
             try modelContext.save()
         } catch {
-            Self.logger.error("만료 감사 로그 정리 실패: \(error.localizedDescription, privacy: .public)")
+            Self.logger.write(level: .critical, category: .audit, message: "만료 감사 로그 정리 실패: \(error.localizedDescription)")
         }
     }
     

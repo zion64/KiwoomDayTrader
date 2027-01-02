@@ -13,6 +13,7 @@
 // 8. 2026-12-31 18:25, ka10001·ka10004·ka10003 접속 URL 조립만 KiwoomConfig.getURL(_:isMockTrading:) 단일 호출로 일원화
 // 9. 2026-12-31 21:37, Postman 공식 스펙 검증 결과에 따라 비공식 추측성 키(sel_1th_pre_bid, mac_pric, pred_close_pric, trde_qty 등) 전부 제거 및 공식 필드만 사용하도록 정리
 // 10. 2027-01-01 18:18, REST API 응답별 부분 업데이트를 즉시 전달하고 API별 실패 시 다른 응답 처리는 계속하도록 변경
+// 11. 2027-01-02 12:42, Copilot, API 로그 필터를 공통 진단 수준으로 통합
 // ============================================================================
 
 import Foundation
@@ -377,7 +378,6 @@ actor KiwoomStockInfoClient: StockInfoQueryingProtocol {
     }
     
     private func emitApiLogIfEnabled(symbol: String, message: String, isError: Bool) {
-        guard SystemSettingsStore.current.enableApiCallLogging else { return }
         apiLogCallback?(symbol, message, isError)
     }
 }

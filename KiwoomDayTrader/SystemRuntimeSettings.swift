@@ -14,6 +14,7 @@
 // 9. 2026-12-31 09:30, 상단 헤더바 디버깅 온/오프 스위치 연동을 위한 enableDebugMode 필드 및 setDebugModeEnabled(_:) 헬퍼 추가
 // 10. 2026-12-31 17:20, REST 엔드포인트를 KiwoomEndpoints.json 기반 동적 1:N 레코드(KiwoomEndpointStore)로 이관하고 기본값 복원 시 함께 초기화 연동
 // 11. 2027-01-01 16:32, 모의·실전 REST 초당 호출 제한 설정 및 구버전 설정 기본값 호환 추가
+// 12. 2027-01-02 12:42, Copilot, 일반 진단 로그 최소 수준 저장과 구버전 기본값 추가
 // ============================================================================
 
 import Foundation
@@ -43,6 +44,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
     var productionRestRequestsPerSecond: Int
     var enableApiCallLogging: Bool
     var enableDebugMode: Bool
+    var diagnosticLogLevel: DiagnosticLogLevel
     
     // 2-1. 한국천문연구원(KASI) 특일 정보 OpenAPI 엔드포인트, 인증키 및 조회 연도(solYear)
     var kasiHolidayEndpointURL: String
@@ -80,6 +82,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         case productionRestRequestsPerSecond
         case enableApiCallLogging
         case enableDebugMode
+        case diagnosticLogLevel
         case kasiHolidayEndpointURL
         case kasiHolidayApiKey
         case kasiHolidayTargetYear
@@ -112,6 +115,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         productionRestRequestsPerSecond: Int = 5,
         enableApiCallLogging: Bool = true,
         enableDebugMode: Bool = false,
+        diagnosticLogLevel: DiagnosticLogLevel = .critical,
         kasiHolidayEndpointURL: String = Self.defaultKasiEndpointURL,
         kasiHolidayApiKey: String = "",
         kasiHolidayTargetYear: Int = Self.currentKSTYear(),
@@ -141,6 +145,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         self.productionRestRequestsPerSecond = max(1, productionRestRequestsPerSecond)
         self.enableApiCallLogging = enableApiCallLogging
         self.enableDebugMode = enableDebugMode
+        self.diagnosticLogLevel = diagnosticLogLevel
         self.kasiHolidayEndpointURL = kasiHolidayEndpointURL
         self.kasiHolidayApiKey = kasiHolidayApiKey
         self.kasiHolidayTargetYear = kasiHolidayTargetYear
@@ -193,6 +198,7 @@ nonisolated struct SystemRuntimeSettings: Codable, Sendable, Equatable {
         )
         enableApiCallLogging = try container.decodeIfPresent(Bool.self, forKey: .enableApiCallLogging) ?? true
         enableDebugMode = try container.decodeIfPresent(Bool.self, forKey: .enableDebugMode) ?? false
+        diagnosticLogLevel = try container.decodeIfPresent(DiagnosticLogLevel.self, forKey: .diagnosticLogLevel) ?? .critical
         kasiHolidayEndpointURL = try container.decodeIfPresent(String.self, forKey: .kasiHolidayEndpointURL) ?? Self.defaultKasiEndpointURL
         kasiHolidayApiKey = try container.decodeIfPresent(String.self, forKey: .kasiHolidayApiKey) ?? ""
         kasiHolidayTargetYear = try container.decodeIfPresent(Int.self, forKey: .kasiHolidayTargetYear) ?? Self.currentKSTYear()

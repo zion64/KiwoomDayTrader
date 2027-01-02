@@ -16,6 +16,7 @@
 // 11. 2026-12-29 18:53, 거래소 개장·마감 시각은 키움 WebSocket 0s(장시작시간) 실시간 스트림으로 자동 동기화하고 설정 UI에는 사용자 청산 정책만 유지
 // 12. 2026-12-31 17:24, 고정 5개 엔드포인트 필드를 KiwoomEndpoints.json 기반 1:N(엔드포인트:TR, 단일 TR 유일 소속 보장) 동적 레코드 추가·수정·삭제 UI로 개편
 // 13. 2027-01-01 11:46, 공식 API 명세 변경 감시 상태·변경 TR·수동 확인 UI 추가
+// 14. 2027-01-02 12:42, Copilot, 일반 진단 로그 최소 수준 선택 추가
 // ============================================================================
 
 import SwiftUI
@@ -156,6 +157,8 @@ struct SystemSettingsSheetView: View {
                         exchangeSection
                     case .kiwoomApi:
                         apiSpecMonitorSection
+                        Divider()
+                        diagnosticLoggingSection
                         Divider()
                         serverUrlSection
                         Divider()
@@ -327,6 +330,21 @@ struct SystemSettingsSheetView: View {
         }
     }
     // [SystemSettingsSheetView.swift - 블럭 4/8]
+    private var diagnosticLoggingSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("일반 진단 로그")
+                .scaledFont(size: 14, weight: .bold, scale: fontScale)
+            Picker("최소 로그 수준", selection: $settings.diagnosticLogLevel) {
+                ForEach(DiagnosticLogLevel.allCases) { level in
+                    Text(level.rawValue).tag(level)
+                }
+            }
+            Text("선택한 수준 이상을 기록합니다. 필수 감사 기록에는 적용되지 않습니다.")
+                .scaledFont(size: 11, scale: fontScale)
+                .foregroundColor(.secondary)
+        }
+    }
+
     /// 실전·모의 REST 및 WebSocket 서버 도메인 URL 설정 섹션 뷰
     private var serverUrlSection: some View {
         VStack(alignment: .leading, spacing: 10) {

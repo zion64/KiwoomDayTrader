@@ -6,6 +6,7 @@
 // 2. 2026-12-26 23:05, API 호출기록 로깅 스위치 활성 시 계좌 조회 최종 URL(baseURL + endpoint) 및 응답 로그 기록 추가
 // 3. 2026-12-31 18:12, 계좌평가현황요청(kt00004) 접속 URL 조립을 KiwoomConfig.getURL("kt00004", isMockTrading:) 단일 호출로 일원화
 // 4. 2027-01-01 14:31, Copilot SDK (VS Code) - 공식 kt00004 응답 필드로 계좌 요약 파싱 수정
+// 5. 2027-01-02 12:42, Copilot, API 로그 필터를 공통 진단 수준으로 통합
 // ============================================================================
 
 import Foundation
@@ -149,7 +150,6 @@ actor KiwoomAccountClient: AccountQueryingProtocol {
     }
     
     private func emitApiLogIfEnabled(message: String, isError: Bool) {
-        guard SystemSettingsStore.current.enableApiCallLogging else { return }
         apiLogCallback?(nil, message, isError)
     }
     

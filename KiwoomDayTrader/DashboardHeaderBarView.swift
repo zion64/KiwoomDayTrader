@@ -1,13 +1,14 @@
 // [DashboardHeaderBarView.swift - 블럭 1/8]
 // ============================================================================
 // 파일명: DashboardHeaderBarView.swift
-// 설명: 2단 시황 바 고정 너비 적용, 상단 상태·매매·운용모드 배지, 디버깅 온/오프 스위치 및 전량 청산 즉시 실행 헤더 모듈
+// 설명: 2단 시황 바, 상단 상태·매매·운용모드 배지 및 전량 청산 즉시 실행 헤더 모듈
 // 변경이력:
 // 1. 2026-12-26 16:48, 2단 시황 바의 개별 지수 항목 고정 너비를 218pt로 확장해 소수점 지수 잘림 방지
 // 2. 2026-12-26 18:00, 매매 상태(가동중/대기) 및 운용 모드(실전투자/모의투자/시뮬레이션) 배지 UI 시인성 개선
 // 3. 2026-12-27 18:24, '전량 청산' 버튼 클릭 시 확인 팝업 없이 즉시 일괄 시장가 청산을 실행하도록 변경
 // 4. 2026-12-28 23:36, 하단 패널 높이 변화와 무관하게 1단 컨트롤 행과 2단 시황 바가 세로로 잘리지 않도록 fixedSize(vertical: true) 고정
 // 5. 2026-12-31 09:30, 시뮬레이션 모드 스위치 좌측에 '디버깅' 온/오프 스위치(debugModeSwitch) 추가 및 SystemSettingsStore 영구 동기화 연동
+// 6. 2027-01-02 12:42, Copilot, 진단 로그 수준 설정으로 통합된 디버깅 스위치 제거
 // ============================================================================
 
 import SwiftUI
@@ -24,8 +25,6 @@ struct DashboardHeaderBarView: View {
     @Binding var showApiSettingsSheet: Bool
     @Binding var showSystemSettingsSheet: Bool
     
-    @State private var isDebugModeEnabled: Bool = SystemSettingsStore.current.enableDebugMode
-    
     var body: some View {
         VStack(spacing: 0) {
             primaryControlRow
@@ -37,20 +36,13 @@ struct DashboardHeaderBarView: View {
         .fixedSize(horizontal: false, vertical: true)
         .background(Color(nsColor: .controlBackgroundColor))
         .onAppear {
-            isDebugModeEnabled = SystemSettingsStore.current.enableDebugMode
             formatAllCurrencyInputs()
         }
         .onChange(of: viewModel.selectedPresetID) { _, _ in
             formatAllCurrencyInputs()
         }
-        .onChange(of: showSystemSettingsSheet) { _, isPresented in
-            if !isPresented {
-                isDebugModeEnabled = SystemSettingsStore.current.enableDebugMode
-            }
-        }
     }
     // [DashboardHeaderBarView.swift - 블럭 2/8]
-    /// 1단: 시장 운영 상태 · 자금/리스크 인라인 설정 · 디버깅/시뮬레이션 스위치 및 매매 제어 버튼 고정 행
     private var primaryControlRow: some View {
         HStack(spacing: 10) {
             statusBadgeGroup
@@ -63,7 +55,6 @@ struct DashboardHeaderBarView: View {
             
             fontScaleControlGroup
             Divider().frame(height: 20)
-            debugModeSwitch
             simulationModeSwitch
             actionButtonGroup
             Divider().frame(height: 20)
@@ -483,45 +474,6 @@ struct DashboardHeaderBarView: View {
     }
     
     // [DashboardHeaderBarView.swift - 블럭 8/8]
-    private var debugSwitchBinding: Binding<Bool> {
-        Binding(
-            get: { isDebugModeEnabled },
-            set: { nextState in
-                guard nextState != isDebugModeEnabled else { return }
-                isDebugModeEnabled = nextState
-                SystemSettingsStore.setDebugModeEnabled(nextState)
-            }
-        )
-    }
-    
-    /// 시뮬레이션 모드 좌측에 배치되는 디버깅 온/오프 스위치 뷰
-    private var debugModeSwitch: some View {
-        HStack(spacing: 5) {
-            Text("디버깅")
-                .scaledFont(size: 11, weight: .semibold, scale: fontScale)
-                .foregroundColor(isDebugModeEnabled ? .orange : .secondary)
-                .lineLimit(1)
-            
-            Toggle("디버깅", isOn: debugSwitchBinding)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .tint(.orange)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(isDebugModeEnabled ? Color.orange.opacity(0.12) : Color.secondary.opacity(0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6)
-                .stroke(isDebugModeEnabled ? Color.orange.opacity(0.38) : Color.secondary.opacity(0.20), lineWidth: 1)
-        )
-        .help(isDebugModeEnabled ? "디버깅 모드 활성화됨 (상세 로깅 대상 추후 확장)" : "디버깅 모드 비활성화됨")
-        .fixedSize()
-    }
-    
     private var simulationSwitchBinding: Binding<Bool> {
         Binding(
             get: { container.isSimulationMode },

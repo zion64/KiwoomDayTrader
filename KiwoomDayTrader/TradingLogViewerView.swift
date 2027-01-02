@@ -6,6 +6,7 @@
 // 1. 2026-12-25 15:46, 실시간 시그널·주문 체결 로그 표시 및 당일 매매 일지 CSV 내보내기·Finder 열기 구현
 // 2. 2026-12-30 07:47, SwiftData 과거 복원 로그를 클릭 한 번으로 숨기고 오늘 실시간 로그만 표시하는 '복원 로그 숨기기' 필터 버튼 UI 추가
 // 3. 2026-12-31 11:50, 맨 좌측 타임스탬프를 모든 로그의 실제 이벤트 발생일시(MM-dd HH:mm:ss.SSS KST)로 통일
+// 4. 2027-01-02 12:42, Copilot, 로그 심각도와 시그널·매매 이벤트 유형을 별도 배지로 표시
 // ============================================================================
 
 import SwiftUI
@@ -133,12 +134,21 @@ struct TradingLogViewerView: View {
                 .scaledFont(size: 11, design: .monospaced, scale: fontScale)
                 .foregroundColor(.secondary)
             
-            Text(entry.level.rawValue)
+            Text(entry.diagnosticLevel.rawValue)
                 .scaledFont(size: 10, weight: .bold, design: .monospaced, scale: fontScale)
                 .foregroundColor(.white)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background(RoundedRectangle(cornerRadius: 4).fill(logLevelColor(entry.level)))
+                .background(RoundedRectangle(cornerRadius: 4).fill(diagnosticLevelColor(entry.diagnosticLevel)))
+
+            if entry.level == .signal || entry.level == .trade {
+                Text(entry.level.rawValue)
+                    .scaledFont(size: 10, weight: .bold, design: .monospaced, scale: fontScale)
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(logLevelColor(entry.level)))
+            }
             
             if let symbol = entry.symbol {
                 Text("[\(nameResolver.formattedTitle(for: symbol))]")
@@ -155,7 +165,15 @@ struct TradingLogViewerView: View {
         .padding(.vertical, 2)
     }
     
-    /// 로그 등급별 배지 색상을 반환하는 헬퍼 메서드
+    private func diagnosticLevelColor(_ level: DiagnosticLogLevel) -> Color {
+        switch level {
+        case .trace, .debug: return .gray
+        case .info: return .blue
+        case .warning: return .orange
+        case .error, .critical: return .red
+        }
+    }
+
     private func logLevelColor(_ level: TradingLogEntry.Level) -> Color {
         switch level {
         case .info: return .blue

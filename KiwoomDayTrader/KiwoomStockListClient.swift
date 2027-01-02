@@ -7,6 +7,7 @@
 // 2. 2026-12-26 23:05, API 호출기록 로깅 스위치 활성 시 전종목 조회 최종 URL(baseURL + endpoint) 및 응답 로그 기록 추가
 // 3. 2026-12-31 18:12, 전종목코드리스트요청(ka10099) 접속 URL 조립을 KiwoomConfig.getURL("ka10099", isMockTrading:) 단일 호출로 일원화
 // 4. 2026-12-31 22:04, Postman 공식 스펙(ka10099: list, code, name)에 따라 비공식 추측성 키(stk_list, stk_cd, stk_nm) 및 A 접두사 치환 제거
+// 5. 2027-01-02 12:42, Copilot, API 로그 필터를 공통 진단 수준으로 통합
 // ============================================================================
 
 import Foundation
@@ -150,7 +151,6 @@ actor KiwoomStockListClient {
     }
     
     private func emitApiLogIfEnabled(message: String, isError: Bool) {
-        guard SystemSettingsStore.current.enableApiCallLogging else { return }
         apiLogCallback?(nil, message, isError)
     }
     

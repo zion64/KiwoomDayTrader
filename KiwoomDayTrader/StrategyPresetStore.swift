@@ -13,11 +13,11 @@
 // 8. 2026-12-28 23:45, 고정 바스켓 포함 모든 바스켓 그룹의 이름 및 섹터명 변경 지원(updateBasketGroup) 보강
 // 9. 2026-12-29 09:24, 앱 재실행 시 inverse relationship 지연으로 바스켓 종목이 누락되지 않도록 WatchlistItemEntity 테이블 직접 fetch·복합키 매칭 보장
 // 10. 2026-12-30 07:32, try! 강제 크래시 제거 및 persistContext(_:operation:) 공통 오류 표면화 핸들러 적용
+// 11. 2027-01-02 12:42, Copilot, 저장소 오류 시스템 로그의 민감정보 및 숫자 마스킹 적용
 // ============================================================================
 
 import Foundation
 import SwiftData
-import os
 
 /// 감시 바스켓 분류 구분 열거형 (업종·섹터 바스켓 vs 사용자 정의 바스켓)
 nonisolated enum WatchlistBasketType: String, Codable, Sendable, CaseIterable, Identifiable {
@@ -242,7 +242,7 @@ enum AppPersistentSwiftDataStore {
     static let afterMarketDefaultGroupID = "SYSTEM_AFTER_MARKET_BASKET"
     static let inverseHedgeDefaultGroupID = "SYSTEM_INVERSE_HEDGE_BASKET"
     
-    private static let logger = Logger(subsystem: "KiwoomDayTrader", category: "PersistentStore")
+    private static let logger = OSLogSink()
     private(set) static var lastPersistenceErrorMessage: String?
     private static var persistenceErrorHandler: ((String) -> Void)?
     
@@ -254,7 +254,7 @@ enum AppPersistentSwiftDataStore {
     /// 저장소 오류를 OSLog 및 상위 시스템 로그 콜백으로 즉시 표면화하는 내부 헬퍼 메서드
     private static func reportPersistenceError(_ message: String) {
         lastPersistenceErrorMessage = message
-        logger.error("\(message, privacy: .public)")
+        logger.write(level: .critical, category: .persistence, message: message)
         persistenceErrorHandler?(message)
     }
     
