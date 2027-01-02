@@ -12,6 +12,13 @@ import Testing
 struct KiwoomDayTraderTests {
 
     @Test func endpointResolutionPreservesRealtimeTRCaseAndRejectsMissingDuplicates() throws {
+        let defaultTRCodes = KiwoomEndpointStore.defaultRecords.flatMap(\.trCodes)
+        #expect(defaultTRCodes.count == 242)
+        #expect(defaultTRCodes.contains("0G"))
+        #expect(defaultTRCodes.contains("0g"))
+        #expect(defaultTRCodes.contains("0U"))
+        #expect(defaultTRCodes.contains("0u"))
+
         let upperEndpoint = KiwoomEndpointRecord(
             categoryName: "ETF NAV",
             path: "/custom/etf",
