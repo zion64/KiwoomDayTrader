@@ -8,6 +8,7 @@
 // 3. 2026-12-29 22:38, 장 마감 후에도 통합(SOR) 10호가 매도·매수 잔량이 표시되도록 ka10004 호가 스냅샷을 SymbolLiveMetrics에 반영
 // 4. 2026-12-29 22:57, 장 마감 후 호가창 좌하단 최근 10건 체결내역 및 체결강도 복원을 위해 ka10003 스냅샷(recentTrades · buyPressure) 반영
 // 5. 2027-01-01 18:18, 공식 REST 응답을 필드별로 즉시 반영하고 최신 실시간 값은 유지하도록 병합 개선
+// 6. 2027-01-02, 주문 가드에 공식 대체 데이터가 아닌 최신 실시간 호가 스냅샷 제공
 // ============================================================================
 
 import Foundation
@@ -26,6 +27,7 @@ final class MarketFeedBatchProcessor: ObservableObject {
     private var pendingTradePrioritySymbols: Set<String> = .init()
     private var pendingLivePriceBuffer: [String: Int] = .init()
     private var latestTickTimestampMap: [String: Date] = .init()
+    private var latestOrderBookTickMap: [String: MarketTickSnapshot] = .init()
     private var lastCandleSyncTime: [String: Date] = .init()
     private var uiFlushTask: Task<Void, Never>?
     
@@ -57,6 +59,7 @@ final class MarketFeedBatchProcessor: ObservableObject {
             pendingTradePrioritySymbols.remove(stale)
             pendingLivePriceBuffer.removeValue(forKey: stale)
             latestTickTimestampMap.removeValue(forKey: stale)
+            latestOrderBookTickMap.removeValue(forKey: stale)
             lastCandleSyncTime.removeValue(forKey: stale)
         }
     }
@@ -110,6 +113,7 @@ final class MarketFeedBatchProcessor: ObservableObject {
             pendingLivePriceBuffer[tick.symbol] = tick.currentPrice
         }
         latestTickTimestampMap[tick.symbol] = tick.timestamp
+        latestOrderBookTickMap[tick.symbol] = tick
         
         if isRealTradeTick, !isAfterRegularClose, tick.currentPrice > 0 {
             regularClosePriceMap[tick.symbol] = tick.currentPrice
@@ -159,6 +163,10 @@ final class MarketFeedBatchProcessor: ObservableObject {
     /// 특정 종목의 최신 틱 타임스탬프를 반환하는 헬퍼 메서드
     func latestTickTimestamp(for symbol: String) -> Date? {
         return latestTickTimestampMap[symbol] ?? liveMetricsMap[symbol]?.lastUpdated
+    }
+
+    func latestOrderBookTick(for symbol: String) -> MarketTickSnapshot? {
+        latestOrderBookTickMap[symbol]
     }
     
     // [MarketFeedBatchProcessor.swift - 블럭 3/3]

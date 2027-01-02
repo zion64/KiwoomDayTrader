@@ -23,6 +23,7 @@
 // 18. 2026-12-31 14:33, 추측성 4자리 업종코드 제거 및 키움 공식 3자리 표준 업종코드(001/101/201)만 구독하도록 정리
 // 19. 2026-12-31 22:08, 공식 WebSocket 스펙 외 비공식 폴백 키(950, 27/28) 및 구버전 A 접두사 추정 제거 + 바스켓 삭제 시 종목 캐시 즉시 해제
 // 20. 2027-01-01 19:03, REAL 응답 본문 전체를 메모리 구조체로 전달하고 FID 951을 예수금으로 오인하지 않도록 수정
+// 21. 2027-01-02, 실시간 호가 갱신 시각을 추적해 오래된 호가 단계의 주문 진입 차단
 // ============================================================================
 
 import Foundation
@@ -64,6 +65,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
     private var totalBidVolMap: [String: Int] = .init()
     private var askLevelsMap: [String: [OrderBookLevel]] = .init()
     private var bidLevelsMap: [String: [OrderBookLevel]] = .init()
+    private var askLevelsUpdatedAtMap: [String: Date] = .init()
+    private var bidLevelsUpdatedAtMap: [String: Date] = .init()
     private var intradayOpenMap: [String: Int] = .init()
     private var intradayHighMap: [String: Int] = .init()
     private var intradayLowMap: [String: Int] = .init()
@@ -529,6 +532,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         totalBidVolMap.removeValue(forKey: cleanSymbol)
         askLevelsMap.removeValue(forKey: cleanSymbol)
         bidLevelsMap.removeValue(forKey: cleanSymbol)
+        askLevelsUpdatedAtMap.removeValue(forKey: cleanSymbol)
+        bidLevelsUpdatedAtMap.removeValue(forKey: cleanSymbol)
         intradayOpenMap.removeValue(forKey: cleanSymbol)
         intradayHighMap.removeValue(forKey: cleanSymbol)
         intradayLowMap.removeValue(forKey: cleanSymbol)
@@ -769,8 +774,11 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         if bestBid > 0 { bestBidMap[symbol] = bestBid }
         if totalAsk > 0 { totalAskVolMap[symbol] = totalAsk }
         if totalBid > 0 { totalBidVolMap[symbol] = totalBid }
-        if !asksFrom1To10.isEmpty { askLevelsMap[symbol] = asksFrom1To10.reversed() }
-        if !bidsFrom1To10.isEmpty { bidLevelsMap[symbol] = bidsFrom1To10 }
+        let updatedAt = Date()
+        askLevelsMap[symbol] = asksFrom1To10.reversed()
+        bidLevelsMap[symbol] = bidsFrom1To10
+        askLevelsUpdatedAtMap[symbol] = asksFrom1To10.isEmpty ? nil : updatedAt
+        bidLevelsUpdatedAtMap[symbol] = bidsFrom1To10.isEmpty ? nil : updatedAt
         
         let refPrice = lastPriceMap[symbol] ?? (bestBid > 0 ? bestBid : bestAsk)
         guard refPrice > 0 else { return nil }
@@ -778,7 +786,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
         
         return MarketTickSnapshot(
             symbol: symbol,
-            timestamp: Date(),
+            timestamp: updatedAt,
             currentPrice: refPrice,
             volume: 0,
             isBuyExecution: isBuySide,
@@ -788,6 +796,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             totalBidVolume: totalBidVolMap[symbol] ?? 1000,
             askLevels: askLevelsMap[symbol] ?? .init(),
             bidLevels: bidLevelsMap[symbol] ?? .init(),
+            askLevelsUpdatedAt: askLevelsUpdatedAtMap[symbol],
+            bidLevelsUpdatedAt: bidLevelsUpdatedAtMap[symbol],
             intradayOpenPrice: intradayOpenMap[symbol] ?? 0,
             intradayHighPrice: intradayHighMap[symbol] ?? 0,
             intradayLowPrice: intradayLowMap[symbol] ?? 0
@@ -826,6 +836,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             totalBidVolume: totalBidVolMap[symbol] ?? 1000,
             askLevels: askLevelsMap[symbol] ?? .init(),
             bidLevels: bidLevelsMap[symbol] ?? .init(),
+            askLevelsUpdatedAt: askLevelsUpdatedAtMap[symbol],
+            bidLevelsUpdatedAt: bidLevelsUpdatedAtMap[symbol],
             intradayOpenPrice: intradayOpenMap[symbol] ?? openVal,
             intradayHighPrice: intradayHighMap[symbol] ?? highVal,
             intradayLowPrice: intradayLowMap[symbol] ?? lowVal
