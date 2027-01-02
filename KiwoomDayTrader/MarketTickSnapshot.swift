@@ -5,6 +5,7 @@
 // 변경이력:
 // 1. 2026-12-26 01:38, 실시간 체결 틱 및 매도·매수 10호가 잔량 통합 스냅샷 모델 초기 구현
 // 2. 2026-12-29 17:22, 키움 실시간 체결(0B) FID 16(시가)·17(고가)·18(저가) 기반 당일 공식 OHLC 필드 추가
+// 3. 2027-01-02, 실시간 매도·매수 호가별 갱신 시각을 추가해 주문 전 호가 신선도 검증 지원
 // ============================================================================
 
 import Foundation
@@ -30,6 +31,8 @@ nonisolated struct MarketTickSnapshot: Sendable {
     let totalBidVolume: Int
     let askLevels: [OrderBookLevel]
     let bidLevels: [OrderBookLevel]
+    let askLevelsUpdatedAt: Date?
+    let bidLevelsUpdatedAt: Date?
     let intradayOpenPrice: Int
     let intradayHighPrice: Int
     let intradayLowPrice: Int
@@ -47,6 +50,8 @@ nonisolated struct MarketTickSnapshot: Sendable {
         totalBidVolume: Int,
         askLevels: [OrderBookLevel] = [],
         bidLevels: [OrderBookLevel] = [],
+        askLevelsUpdatedAt: Date? = nil,
+        bidLevelsUpdatedAt: Date? = nil,
         intradayOpenPrice: Int = 0,
         intradayHighPrice: Int = 0,
         intradayLowPrice: Int = 0
@@ -60,6 +65,8 @@ nonisolated struct MarketTickSnapshot: Sendable {
         self.bestBidPrice = bestBidPrice
         self.totalAskVolume = totalAskVolume
         self.totalBidVolume = totalBidVolume
+        self.askLevelsUpdatedAt = askLevelsUpdatedAt
+        self.bidLevelsUpdatedAt = bidLevelsUpdatedAt
         self.intradayOpenPrice = intradayOpenPrice
         self.intradayHighPrice = intradayHighPrice
         self.intradayLowPrice = intradayLowPrice

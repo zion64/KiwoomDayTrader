@@ -275,6 +275,243 @@ struct KiwoomDayTraderTests {
 }
 
 @Suite
+struct OrderBookDepthGuardTests {
+    private func makeTick(
+        timestamp: Date,
+        askLevels: [OrderBookLevel]? = nil,
+        bidLevels: [OrderBookLevel]? = nil,
+        askUpdatedAt: Date? = nil,
+        bidUpdatedAt: Date? = nil
+    ) -> MarketTickSnapshot {
+        MarketTickSnapshot(
+            symbol: "005930",
+            timestamp: timestamp,
+            currentPrice: 105,
+            volume: 1,
+            isBuyExecution: true,
+            bestAskPrice: 101,
+            bestBidPrice: 99,
+            totalAskVolume: 1_000_000,
+            totalBidVolume: 0,
+            askLevels: askLevels ?? (0..<10).map {
+                OrderBookLevel(price: 101 + $0, volume: 20)
+            },
+            bidLevels: bidLevels ?? (0..<10).map {
+                OrderBookLevel(price: 99 - $0, volume: 20)
+            },
+            askLevelsUpdatedAt: askUpdatedAt,
+            bidLevelsUpdatedAt: bidUpdatedAt
+        )
+    }
+
+    @Test func exactTwoTimesDepthPassesAndFinalQuantitySetsThreshold() {
+        let now = Date()
+        let tick = makeTick(timestamp: now, askUpdatedAt: now)
+        let request = OrderRequest(
+            symbol: "005930",
+            side: .buy,
+            orderType: .limit,
+            quantity: 10,
+            price: 110
+        )
+
+        #expect(OrderBookDepthGuard.evaluate(request: request, tick: tick, now: now) == .allowed)
+
+        let largerRequest = OrderRequest(
+            symbol: "005930",
+            side: .buy,
+            orderType: .limit,
+            quantity: 11,
+            price: 110
+        )
+        guard case .blocked(let reason) = OrderBookDepthGuard.evaluate(
+            request: largerRequest,
+            tick: tick,
+            now: now
+        ) else {
+            Issue.record("최종 주문 수량 변경 후 부족해진 호가 잔량이 차단되어야 합니다.")
+            return
+        }
+        #expect(reason.contains("101원"))
+        #expect(reason.contains("필요 22주"))
+
+        let belowThresholdTick = makeTick(
+            timestamp: now,
+            askLevels: (0..<10).map {
+                OrderBookLevel(price: 101 + $0, volume: $0 == 0 ? 19 : 20)
+            },
+            askUpdatedAt: now
+        )
+        guard case .blocked(let belowThresholdReason) = OrderBookDepthGuard.evaluate(
+            request: request,
+            tick: belowThresholdTick,
+            now: now
+        ) else {
+            Issue.record("2배 미만인 개별 호가 잔량은 차단되어야 합니다.")
+            return
+        }
+        #expect(belowThresholdReason.contains("101원"))
+        #expect(belowThresholdReason.contains("19주"))
+    }
+
+    @Test func buyAndSellUseOpposingExecutableSidesAndRespectLimitPrice() {
+        let now = Date()
+        let asks = (0..<10).map {
+            OrderBookLevel(price: 101 + $0, volume: $0 < 3 ? 20 : 0)
+        }
+        let bids = (0..<10).map {
+            OrderBookLevel(price: 99 - $0, volume: $0 < 3 ? 20 : 0)
+        }
+        let tick = makeTick(
+            timestamp: now,
+            askLevels: asks,
+            bidLevels: bids,
+            askUpdatedAt: now,
+            bidUpdatedAt: now
+        )
+        let buy = OrderRequest(
+            symbol: "005930",
+            side: .buy,
+            orderType: .limit,
+            quantity: 10,
+            price: 103
+        )
+        let sell = OrderRequest(
+            symbol: "005930",
+            side: .sell,
+            orderType: .limit,
+            quantity: 10,
+            price: 97
+        )
+
+        #expect(OrderBookDepthGuard.evaluate(request: buy, tick: tick, now: now) == .allowed)
+        #expect(OrderBookDepthGuard.evaluate(request: sell, tick: tick, now: now) == .allowed)
+
+        let marketBuy = OrderRequest(
+            symbol: "005930",
+            side: .buy,
+            orderType: .market,
+            quantity: 10,
+            price: 0
+        )
+        guard case .blocked = OrderBookDepthGuard.evaluate(
+            request: marketBuy,
+            tick: tick,
+            now: now
+        ) else {
+            Issue.record("시장가 주문은 체결 가능 가격대의 전체 호가를 검사해야 합니다.")
+            return
+        }
+
+        let forcedLimitBuy = OrderRequest(
+            symbol: "005930",
+            side: .buy,
+            orderType: .market,
+            quantity: 10,
+            price: 103,
+            forceLimitOrder: true
+        )
+        #expect(OrderBookDepthGuard.evaluate(
+            request: forcedLimitBuy,
+            tick: tick,
+            now: now
+        ) == .allowed)
+    }
+
+    @Test func missingPartialAndOldRealtimeQuotesAreRejected() {
+        let now = Date()
+        let request = OrderRequest(
+            symbol: "005930",
+            side: .buy,
+            orderType: .market,
+            quantity: 10,
+            price: 0
+        )
+        let missing = makeTick(timestamp: now)
+        guard case .blocked(let missingReason) = OrderBookDepthGuard.evaluate(
+            request: request,
+            tick: missing,
+            now: now
+        ) else {
+            Issue.record("갱신 시각이 없는 호가는 거부되어야 합니다.")
+            return
+        }
+        #expect(missingReason.contains("갱신 시각"))
+
+        let partial = makeTick(
+            timestamp: now,
+            askLevels: Array((0..<9).map { OrderBookLevel(price: 101 + $0, volume: 20) }),
+            askUpdatedAt: now
+        )
+        guard case .blocked(let partialReason) = OrderBookDepthGuard.evaluate(
+            request: request,
+            tick: partial,
+            now: now
+        ) else {
+            Issue.record("일부 수신된 호가는 거부되어야 합니다.")
+            return
+        }
+        #expect(partialReason.contains("부분 수신"))
+
+        let stale = makeTick(
+            timestamp: now,
+            askUpdatedAt: now.addingTimeInterval(-3)
+        )
+        guard case .blocked(let staleReason) = OrderBookDepthGuard.evaluate(
+            request: request,
+            tick: stale,
+            now: now
+        ) else {
+            Issue.record("오래된 호가는 거부되어야 합니다.")
+            return
+        }
+        #expect(staleReason.contains("오래되었습니다"))
+    }
+
+    @Test func aggregateBidAskRatioDoesNotAffectPerLevelGuard() {
+        let now = Date()
+        let tick = makeTick(timestamp: now, askUpdatedAt: now)
+        let request = OrderRequest(
+            symbol: "005930",
+            side: .buy,
+            orderType: .limit,
+            quantity: 10,
+            price: 101
+        )
+
+        #expect(tick.totalBidVolume == 0)
+        #expect(tick.totalAskVolume == 1_000_000)
+        #expect(OrderBookDepthGuard.evaluate(request: request, tick: tick, now: now) == .allowed)
+    }
+
+    @Test func sufficientCombinedDepthCannotCompensateForOneThinLevel() {
+        let now = Date()
+        let asks = (0..<10).map {
+            OrderBookLevel(price: 101 + $0, volume: $0 == 0 ? 19 : 1000)
+        }
+        let tick = makeTick(timestamp: now, askLevels: asks, askUpdatedAt: now)
+        let request = OrderRequest(
+            symbol: "005930",
+            side: .buy,
+            orderType: .market,
+            quantity: 10,
+            price: 0
+        )
+
+        guard case .blocked(let reason) = OrderBookDepthGuard.evaluate(
+            request: request,
+            tick: tick,
+            now: now
+        ) else {
+            Issue.record("호가 단계별 잔량은 합산 없이 개별로 검증되어야 합니다.")
+            return
+        }
+        #expect(reason.contains("101원"))
+        #expect(reason.contains("19주"))
+    }
+}
+
+@Suite
 struct ProgressiveQuoteUpdateTests {
     @Test func officialQuoteUpdatesMergeFieldsIncrementallyAndRejectOtherSymbols() {
         var snapshot = OfficialStockQuoteSnapshot.empty(symbol: "005930")

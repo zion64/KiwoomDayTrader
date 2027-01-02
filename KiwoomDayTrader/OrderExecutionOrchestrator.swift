@@ -9,6 +9,7 @@
 // 4. 2026-12-30 01:48, 시간 경과 변수 배제 — 지정가 매수 2호가 이상 상승 이탈 시 즉시 취소(kt10003), 손익분기점 아래 지정가 손절매도 미체결 시 즉시 현재가 1호가 아래 정정(kt10002) 추가
 // 5. 2026-12-31 10:32, 2계층 로깅 정책 반영 — 모든 주문요청·정정·취소·거부·오류 및 체결응답 로그에 persistToAudit: true 명시
 // 6. 2027-01-01 19:03, 04 잔고통보 후 공유 REST 리미터를 통한 디바운스 계좌 재조회로 예수금 0원 갱신
+// 7. 2027-01-02, 최종 수량과 실시간 체결 가능 호가 단계별 잔량을 모든 주문 제출 전에 검증
 // ============================================================================
 
 import Foundation
@@ -416,6 +417,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
                 }
                 return
             }
+            guard passesOrderBookDepthGuard(request) else { return }
             
             guard await stateActor.tryAcquireOrderLock(for: symbol) else { return }
             recentOrderDispatchTimestamp[symbol] = Date()
@@ -517,6 +519,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
             isNXTExtendedSession: scheduler.isNXTExtendedSessionActive
         )
         guard let request = built.request else { return }
+        guard passesOrderBookDepthGuard(request) else { return }
         guard await stateActor.tryAcquireOrderLock(for: symbol) else { return }
         
         let avgBuyPrice = accountSummary.holdings.first { $0.symbol == symbol }?.averageBuyPrice ?? price
@@ -647,6 +650,7 @@ final class OrderExecutionOrchestrator: ObservableObject {
             }
             return
         }
+        guard passesOrderBookDepthGuard(request) else { return }
         
         guard await stateActor.tryAcquireOrderLock(for: symbol) else {
             journalService.appendLog(level: .warning, symbol: symbol, message: "수동 주문 보류: 이미 처리 중이거나 미체결 주문이 대기 중입니다.", persistToAudit: false)
@@ -763,8 +767,6 @@ final class OrderExecutionOrchestrator: ObservableObject {
         let holdings = await stateActor.getAllHoldings()
         let exchangeOpt = SystemSettingsStore.current.exchangeOption
         for (symbol, quantity) in holdings where quantity > 0 {
-            guard await stateActor.tryAcquireOrderLock(for: symbol) else { continue }
-            
             let existingHolding = accountSummary.holdings.first { $0.symbol == symbol }
             let avgBuyPrice = existingHolding?.averageBuyPrice ?? 0
             let estSellPrice = existingHolding?.currentPrice ?? avgBuyPrice
@@ -777,6 +779,8 @@ final class OrderExecutionOrchestrator: ObservableObject {
                 price: 0,
                 exchangeOption: exchangeOpt
             )
+            guard passesOrderBookDepthGuard(request) else { continue }
+            guard await stateActor.tryAcquireOrderLock(for: symbol) else { continue }
             journalService.appendLog(
                 level: .trade,
                 symbol: symbol,
@@ -830,6 +834,24 @@ final class OrderExecutionOrchestrator: ObservableObject {
         }
     }
     // [OrderExecutionOrchestrator.swift - 블럭 14/14]
+    private func passesOrderBookDepthGuard(_ request: OrderRequest) -> Bool {
+        switch OrderBookDepthGuard.evaluate(
+            request: request,
+            tick: feedProcessor.latestOrderBookTick(for: request.symbol)
+        ) {
+        case .allowed:
+            return true
+        case .blocked(let reason):
+            journalService.appendLog(
+                level: .warning,
+                symbol: request.symbol,
+                message: reason,
+                persistToAudit: false
+            )
+            return false
+        }
+    }
+
     /// 매도 체결 건의 세후 실현손익과 수익률을 계산하여 매매 기록에 추가하는 헬퍼 메서드
     @discardableResult
     private func recordSellExecution(
