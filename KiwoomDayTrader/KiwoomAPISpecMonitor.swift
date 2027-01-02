@@ -1,9 +1,10 @@
 // ============================================================================
 // 파일명: KiwoomAPISpecMonitor.swift
-// 설명: 키움 공식 GitHub REST API 명세 변경을 감시하고 앱 사용 TR의 요청·응답 스키마 변경을 알리는 모듈
+// 설명: 키움 공식 GitHub REST·WebSocket API 명세의 요청·응답 스키마 변경을 알리는 모듈
 // 변경이력:
 // 1. 2027-01-01 11:46, Copilot SDK (VS Code) - 공식 API 명세의 앱 사용 TR 변경 감시 및 설정 화면 알림 추가
 // 2. 2027-01-01 14:00, Copilot SDK (VS Code) - 공식 meta.API 명칭을 로그 포맷터가 읽을 수 있도록 영구 저장
+// 3. 2027-01-02 19:14, Copilot - 기존 REST 기준선을 보존하면서 WebSocket TR 명세 변경 감시 추가
 // ============================================================================
 
 import Combine
@@ -34,6 +35,10 @@ enum KiwoomAPISpecParser {
         "au10001", "au10002", "kt10000", "kt10001", "kt10002", "kt10003",
         "kt00004", "ka10001", "ka10003", "ka10004", "ka10080", "ka10099", "ka20001"
     ]
+    static let trackedWebSocketTRCodes: Set<String> = [
+        "00", "04", "0A", "0B", "0C", "0D", "0E", "0F", "0G", "0H",
+        "0I", "0J", "0U", "0g", "0m", "0s", "0u", "0w", "1h"
+    ]
 
     static func parseFingerprints(
         from data: Data
@@ -50,7 +55,7 @@ enum KiwoomAPISpecParser {
             guard
                 let metadata = api["meta"] as? [String: Any],
                 let trCode = metadata["API ID"] as? String,
-                trackedTRCodes.contains(trCode),
+                (trackedTRCodes.contains(trCode) || trackedWebSocketTRCodes.contains(trCode)),
                 let name = metadata["API 명"] as? String,
                 let method = metadata["Method"] as? String,
                 let url = metadata["URL"] as? String,
@@ -101,6 +106,7 @@ private enum KiwoomAPISpecParserError: LocalizedError {
 @MainActor
 final class KiwoomAPISpecMonitor: ObservableObject {
     static let trackedTRCodes = KiwoomAPISpecParser.trackedTRCodes
+    static let trackedWebSocketTRCodes = KiwoomAPISpecParser.trackedWebSocketTRCodes
 
     static let officialSpecURL = URL(string:
         "https://github.com/Kiwoom-Securities/Kiwoom-REST-API/blob/main/kiwoom/_data/kiwoom_api_spec.json"
@@ -115,6 +121,7 @@ final class KiwoomAPISpecMonitor: ObservableObject {
         static let lastAttempt = "kiwoom.apiSpecMonitor.lastAttempt"
         static let lastSeenSHA = "kiwoom.apiSpecMonitor.lastSeenSHA"
         static let snapshot = "kiwoom.apiSpecMonitor.snapshot"
+        static let webSocketBaselineCodes = "kiwoom.apiSpecMonitor.webSocketBaselineCodes"
         static let apiNames = "kiwoom.apiSpecMonitor.apiNames"
         static let pendingTRCodes = "kiwoom.apiSpecMonitor.pendingTRCodes"
         static let isUpdatePending = "kiwoom.apiSpecMonitor.isUpdatePending"
@@ -164,10 +171,16 @@ final class KiwoomAPISpecMonitor: ObservableObject {
     @Published private(set) var missingTRCodes: [String]
     @Published private(set) var isUpdatePending: Bool
 
+    var changedRESTTRCodes: [String] { changedTRCodes.filter(Self.trackedTRCodes.contains) }
+    var changedWebSocketTRCodes: [String] { changedTRCodes.filter(Self.trackedWebSocketTRCodes.contains) }
+    var missingRESTTRCodes: [String] { missingTRCodes.filter(Self.trackedTRCodes.contains) }
+    var missingWebSocketTRCodes: [String] { missingTRCodes.filter(Self.trackedWebSocketTRCodes.contains) }
+
     private let defaults: UserDefaults
     private let session: URLSession
     private var lastSeenSHA: String?
     private var lastSnapshot: [String: KiwoomAPIContractFingerprint] = [:]
+    private var webSocketBaselineCodes: Set<String>?
     private var snapshotLoadFailed = false
 
     init(defaults: UserDefaults = .standard, session: URLSession = .shared) {
@@ -180,6 +193,7 @@ final class KiwoomAPISpecMonitor: ObservableObject {
         self.missingTRCodes = defaults.stringArray(forKey: StorageKey.missingTRCodes) ?? []
         self.isUpdatePending = defaults.bool(forKey: StorageKey.isUpdatePending)
         self.lastSeenSHA = defaults.string(forKey: StorageKey.lastSeenSHA)
+        self.webSocketBaselineCodes = defaults.stringArray(forKey: StorageKey.webSocketBaselineCodes).map(Set.init)
 
         if let snapshotData = defaults.data(forKey: StorageKey.snapshot) {
             do {
@@ -187,7 +201,7 @@ final class KiwoomAPISpecMonitor: ObservableObject {
                     [String: KiwoomAPIContractFingerprint].self,
                     from: snapshotData
                 )
-                defaults.set(self.lastSnapshot.mapValues(\.name), forKey: StorageKey.apiNames)
+                defaults.set(self.restAPINameMap(), forKey: StorageKey.apiNames)
             } catch {
                 self.snapshotLoadFailed = true
             }
@@ -222,7 +236,7 @@ final class KiwoomAPISpecMonitor: ObservableObject {
                 throw MonitorError.invalidCommitSHA
             }
 
-            if latestSHA == lastSeenSHA, !lastSnapshot.isEmpty {
+            if latestSHA == lastSeenSHA, !lastSnapshot.isEmpty, webSocketBaselineCodes != nil {
                 checkError = nil
                 defaults.removeObject(forKey: StorageKey.checkError)
                 updateStatusForSuccessfulCheck()
@@ -231,14 +245,16 @@ final class KiwoomAPISpecMonitor: ObservableObject {
 
             let specData = try await fetchSpec(at: latestSHA)
             let newSnapshot = try KiwoomAPISpecParser.parseFingerprints(from: specData)
-            guard !newSnapshot.isEmpty else {
+            guard !Self.trackedTRCodes.isDisjoint(with: newSnapshot.keys) else {
                 throw MonitorError.noTrackedTRs
             }
-            let missingCodes = Self.trackedTRCodes.subtracting(newSnapshot.keys)
+            let missingCodes = Self.trackedTRCodes.union(Self.trackedWebSocketTRCodes).subtracting(newSnapshot.keys)
+            let newWebSocketCodes = Self.trackedWebSocketTRCodes.intersection(newSnapshot.keys)
 
             if lastSeenSHA == nil || lastSnapshot.isEmpty {
                 lastSnapshot = newSnapshot
                 lastSeenSHA = latestSHA
+                webSocketBaselineCodes = newWebSocketCodes
                 missingTRCodes = missingCodes.sorted()
                 try persistSnapshot()
                 checkError = nil
@@ -248,9 +264,13 @@ final class KiwoomAPISpecMonitor: ObservableObject {
                 return
             }
 
-            let changedCodes = Self.trackedTRCodes.filter {
+            let changedRESTCodes = Self.trackedTRCodes.filter {
                 lastSnapshot[$0] != newSnapshot[$0]
             }
+            let changedWebSocketCodes = (webSocketBaselineCodes ?? []).filter {
+                lastSnapshot[$0] != newSnapshot[$0]
+            }
+            let changedCodes = changedRESTCodes.union(changedWebSocketCodes)
             if !changedCodes.isEmpty {
                 changedTRCodes = Array(Set(changedTRCodes).union(changedCodes)).sorted()
                 isUpdatePending = true
@@ -258,6 +278,7 @@ final class KiwoomAPISpecMonitor: ObservableObject {
 
             lastSnapshot = newSnapshot
             lastSeenSHA = latestSHA
+            webSocketBaselineCodes = (webSocketBaselineCodes ?? []).union(newWebSocketCodes)
             missingTRCodes = missingCodes.sorted()
             try persistSnapshot()
             checkError = nil
@@ -330,8 +351,9 @@ final class KiwoomAPISpecMonitor: ObservableObject {
     private func persistSnapshot() throws {
         let data = try JSONEncoder().encode(lastSnapshot)
         defaults.set(data, forKey: StorageKey.snapshot)
-        defaults.set(lastSnapshot.mapValues(\.name), forKey: StorageKey.apiNames)
+        defaults.set(restAPINameMap(), forKey: StorageKey.apiNames)
         defaults.set(lastSeenSHA, forKey: StorageKey.lastSeenSHA)
+        defaults.set(webSocketBaselineCodes?.sorted(), forKey: StorageKey.webSocketBaselineCodes)
         defaults.set(missingTRCodes, forKey: StorageKey.missingTRCodes)
         defaults.set(changedTRCodes, forKey: StorageKey.pendingTRCodes)
         defaults.set(isUpdatePending, forKey: StorageKey.isUpdatePending)
@@ -345,7 +367,7 @@ final class KiwoomAPISpecMonitor: ObservableObject {
 
     private func updateStatusForSuccessfulCheck() {
         if isUpdatePending {
-            statusMessage = "앱 사용 TR 명세 변경을 검토해야 합니다: \(changedTRCodes.joined(separator: ", "))"
+            statusMessage = "REST·WebSocket TR 명세 변경을 검토해야 합니다."
         } else {
             statusMessage = "마지막 확인 이후 앱 사용 TR 명세 변경이 없습니다."
         }
@@ -354,5 +376,9 @@ final class KiwoomAPISpecMonitor: ObservableObject {
 
     private static func isValidCommitSHA(_ sha: String) -> Bool {
         (40...64).contains(sha.count) && sha.allSatisfy(\.isHexDigit)
+    }
+
+    private func restAPINameMap() -> [String: String] {
+        lastSnapshot.filter { Self.trackedTRCodes.contains($0.key) }.mapValues(\.name)
     }
 }

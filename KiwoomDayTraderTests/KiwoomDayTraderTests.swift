@@ -17,6 +17,58 @@ struct KiwoomDayTraderTests {
         // https://developer.apple.com/documentation/testing
     }
 
+    private final class APISpecURLProtocol: URLProtocol {
+        private static let lock = NSLock()
+        private static var sha = ""
+        private static var spec = Data()
+        private static var count = 0
+        private static var lastSpecURL: URL?
+
+        static var specRequestCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return count
+        }
+
+        static var specURL: URL? {
+            lock.lock()
+            defer { lock.unlock() }
+            return lastSpecURL
+        }
+
+        static func configure(sha: String, spec: Data) {
+            lock.lock()
+            defer { lock.unlock() }
+            self.sha = sha
+            self.spec = spec
+            self.count = 0
+            self.lastSpecURL = nil
+        }
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            let url = request.url!
+            Self.lock.lock()
+            let data: Data
+            if url.host == "api.github.com" {
+                data = Data("[{\"sha\":\"\(Self.sha)\"}]".utf8)
+            } else {
+                Self.count += 1
+                Self.lastSpecURL = url
+                data = Self.spec
+            }
+            Self.lock.unlock()
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        override func stopLoading() {}
+    }
+
     // 작성자: Copilot (AI assistant)
     // 작성일시: 2026-12-29 20:50 KST
     // 변경 사유: 정상 종료 감지와 이전 세대 종료 신호 무시 동작을 검증
@@ -111,6 +163,125 @@ struct KiwoomDayTraderTests {
         }
 
         #expect(try fingerprint(responseType: "String") != fingerprint(responseType: "Number"))
+    }
+
+    @Test @MainActor func apiSpecMonitorMigratesAndTracksWebSocketContracts() async throws {
+        let suiteName = "KiwoomDayTraderTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [APISpecURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let webSocketCodes: Set<String> = [
+            "00", "04", "0A", "0B", "0C", "0D", "0E", "0F", "0G", "0H",
+            "0I", "0J", "0U", "0g", "0m", "0s", "0u", "0w", "1h"
+        ]
+        func spec(codes: Set<String>, restType: String = "String",
+                  webSocketPath: String = "/api/dostk/websocket",
+                  webSocketType: String = "String") throws -> Data {
+            func api(_ code: String, name: String, path: String, type: String) -> [String: Any] {
+                [
+                    "meta": ["API ID": code, "API 명": name, "Method": "POST", "URL": path],
+                    "request": ["header": [], "body": [["element": "request", "type": type]]],
+                    "response": ["header": [], "body": [["element": "response", "type": type]]]
+                ]
+            }
+            var apis: [String: Any] = [
+                "rest": api("ka10004", name: "호가요청", path: "/rest", type: restType)
+            ]
+            for code in codes {
+                let name = code == "0G" ? "ETF NAV" : (code == "0g" ? "주식종목정보" : code)
+                apis[code] = api(code, name: name, path: code == "0G" ? webSocketPath : "/api/dostk/websocket",
+                                 type: code == "0g" ? webSocketType : "String")
+            }
+            return try JSONSerialization.data(withJSONObject: ["apis": apis])
+        }
+
+        let initialSpec = try spec(codes: webSocketCodes.subtracting(["1h"]))
+        let parsed = try KiwoomAPISpecParser.parseFingerprints(from: initialSpec)
+        #expect(Set(parsed.keys) == webSocketCodes.subtracting(["1h"]).union(["ka10004"]))
+        #expect(parsed["0G"]?.name == "ETF NAV")
+        #expect(parsed["0g"]?.name == "주식종목정보")
+        #expect(parsed["0G"]?.url == "/api/dostk/websocket")
+        #expect(parsed["0g"]?.requestBody.first?.element == "request")
+        #expect(parsed["0g"]?.responseBody.first?.element == "response")
+
+        let sha1 = String(repeating: "a", count: 40)
+        defaults.set(sha1, forKey: "kiwoom.apiSpecMonitor.lastSeenSHA")
+        defaults.set(try JSONEncoder().encode(["ka10004": try #require(parsed["ka10004"])]),
+                     forKey: "kiwoom.apiSpecMonitor.snapshot")
+        defaults.set(["ka10001"], forKey: "kiwoom.apiSpecMonitor.pendingTRCodes")
+        defaults.set(true, forKey: "kiwoom.apiSpecMonitor.isUpdatePending")
+        APISpecURLProtocol.configure(sha: sha1, spec: initialSpec)
+
+        var monitor = KiwoomAPISpecMonitor(defaults: defaults, session: session)
+        await monitor.checkNow()
+        #expect(monitor.checkError == nil)
+        #expect(monitor.changedRESTTRCodes == ["ka10001"])
+        #expect(monitor.changedWebSocketTRCodes.isEmpty)
+        #expect(monitor.missingWebSocketTRCodes == ["1h"])
+        #expect(monitor.isUpdatePending)
+        #expect(APISpecURLProtocol.specRequestCount == 1)
+        #expect(APISpecURLProtocol.specURL?.absoluteString ==
+                "https://raw.githubusercontent.com/Kiwoom-Securities/Kiwoom-REST-API/\(sha1)/kiwoom/_data/kiwoom_api_spec.json")
+        #expect(KiwoomAPISpecMonitor.persistedAPINameMap(defaults: defaults) == ["ka10004": "호가요청"])
+
+        monitor = KiwoomAPISpecMonitor(defaults: defaults, session: session)
+        await monitor.checkNow()
+        #expect(APISpecURLProtocol.specRequestCount == 1)
+        #expect(monitor.changedRESTTRCodes == ["ka10001"])
+
+        APISpecURLProtocol.configure(
+            sha: String(repeating: "b", count: 40),
+            spec: try spec(codes: webSocketCodes.subtracting(["00"]), restType: "Number",
+                           webSocketPath: "/changed", webSocketType: "Number")
+        )
+        await monitor.checkNow()
+        #expect(Set(monitor.changedRESTTRCodes) == ["ka10001", "ka10004"])
+        #expect(Set(monitor.changedWebSocketTRCodes) == ["00", "0G", "0g"])
+        #expect(monitor.missingWebSocketTRCodes == ["00"])
+        #expect(monitor.isUpdatePending)
+
+        monitor.markUpdatesReviewed()
+        monitor = KiwoomAPISpecMonitor(defaults: defaults, session: session)
+        #expect(!monitor.isUpdatePending)
+        #expect(monitor.changedTRCodes.isEmpty)
+        #expect(monitor.missingWebSocketTRCodes == ["00"])
+
+        APISpecURLProtocol.configure(
+            sha: String(repeating: "c", count: 40),
+            spec: try spec(codes: webSocketCodes.subtracting(["1h"]), restType: "Number",
+                           webSocketPath: "/changed", webSocketType: "Number")
+        )
+        await monitor.checkNow()
+        #expect(Set(monitor.changedWebSocketTRCodes) == ["00", "1h"])
+        #expect(monitor.changedRESTTRCodes.isEmpty)
+        #expect(monitor.missingWebSocketTRCodes == ["1h"])
+        #expect(monitor.isUpdatePending)
+
+        monitor.markUpdatesReviewed()
+        let sha4 = String(repeating: "d", count: 40)
+        APISpecURLProtocol.configure(sha: sha4, spec: Data("{}".utf8))
+        await monitor.checkNow()
+        #expect(monitor.checkError != nil)
+        #expect(!monitor.isUpdatePending)
+        #expect(monitor.missingWebSocketTRCodes == ["1h"])
+        APISpecURLProtocol.configure(sha: sha4, spec: try spec(codes: webSocketCodes))
+        await monitor.checkNow()
+        #expect(monitor.checkError == nil)
+        #expect(Set(monitor.changedWebSocketTRCodes) == ["0G", "0g", "1h"])
+        #expect(monitor.changedRESTTRCodes == ["ka10004"])
+
+        defaults.removePersistentDomain(forName: suiteName)
+        APISpecURLProtocol.configure(sha: sha1, spec: try spec(codes: webSocketCodes))
+        monitor = KiwoomAPISpecMonitor(defaults: defaults, session: session)
+        await monitor.checkNow()
+        #expect(monitor.checkError == nil)
+        #expect(monitor.changedTRCodes.isEmpty)
+        #expect(monitor.missingWebSocketTRCodes.isEmpty)
+        #expect(!monitor.isUpdatePending)
     }
 
     @Test func accountSummaryParserMapsOfficialKt00004Fields() {
