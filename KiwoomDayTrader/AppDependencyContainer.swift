@@ -15,6 +15,7 @@
 // 10. 2026-12-31 19:52, 앱 종료 및 인증정보 교체 시 WebSocket 종료 후 명시적 토큰 폐기(au10002)를 수행하는 performGracefulTerminationCleanup() 추가
 // 11. 2027-01-01 11:46, 공식 키움 API 명세 변경 감시 서비스를 앱 전역 의존성으로 조립
 // 12. 2027-01-02 12:42, Copilot, 주문 API 호출을 진단 수준과 무관한 감사 기록으로 전달
+// 13. 2027-01-02 19:15, Copilot, WebSocket 명세 감시 상태를 REST 기준선과 분리해 조립
 // ============================================================================
 
 import Foundation
@@ -37,6 +38,7 @@ final class AppDependencyContainer: ObservableObject {
     @Published private(set) var scheduler: MarketScheduler
     @Published private(set) var coordinator: AutoTradingCoordinator
     @Published private(set) var apiSpecMonitor: KiwoomAPISpecMonitor
+    @Published private(set) var webSocketAPISpecMonitor: KiwoomWebSocketAPISpecMonitor
     
     private let credentialStore: CredentialStoringProtocol
     private var activeSimulationEnvironment: SimulatedMarketEnvironment?
@@ -52,6 +54,7 @@ final class AppDependencyContainer: ObservableObject {
         self.credentialStore = resolvedStore
         self.savedBudgetPerSymbol = maxBudgetPerSymbol
         self.apiSpecMonitor = KiwoomAPISpecMonitor()
+        self.webSocketAPISpecMonitor = KiwoomWebSocketAPISpecMonitor()
         
         let loadedCredentials = (try? resolvedStore.loadCredentials()) ?? .empty
         self.currentCredentials = loadedCredentials

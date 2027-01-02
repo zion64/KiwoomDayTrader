@@ -69,6 +69,9 @@ struct KiwoomDayTraderApp: App {
             .task {
                 await container.apiSpecMonitor.checkIfNeeded()
             }
+            .task {
+                await container.webSocketAPISpecMonitor.checkIfNeeded()
+            }
             .sheet(isPresented: $showUserGuideSheet) {
                 UserGuideSheetView()
                     .environment(\.appFontScale, appFontScale)
