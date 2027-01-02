@@ -11,6 +11,122 @@ import Testing
 
 struct KiwoomDayTraderTests {
 
+    @Test func endpointResolutionPreservesRealtimeTRCaseAndRejectsMissingDuplicates() throws {
+        let defaultTRCodes = KiwoomEndpointStore.defaultRecords.flatMap(\.trCodes)
+        #expect(defaultTRCodes.count == 242)
+        #expect(defaultTRCodes.contains("0G"))
+        #expect(defaultTRCodes.contains("0g"))
+        #expect(defaultTRCodes.contains("0U"))
+        #expect(defaultTRCodes.contains("0u"))
+
+        let upperEndpoint = KiwoomEndpointRecord(
+            categoryName: "ETF NAV",
+            path: "/custom/etf",
+            trCodes: ["0G"]
+        )
+        let lowerEndpoint = KiwoomEndpointRecord(
+            categoryName: "주식종목정보",
+            path: "/custom/stock-info",
+            trCodes: ["0g"]
+        )
+
+        #expect(try KiwoomConfig.endpointRecord(forTRCode: "0G", records: [upperEndpoint, lowerEndpoint]).path == "/custom/etf")
+        #expect(try KiwoomConfig.endpointRecord(forTRCode: "0g", records: [upperEndpoint, lowerEndpoint]).path == "/custom/stock-info")
+
+        do {
+            _ = try KiwoomConfig.endpointRecord(forTRCode: "0x", records: [upperEndpoint, lowerEndpoint])
+            Issue.record("Expected an unregistered TR error")
+        } catch let error as KiwoomEndpointResolutionError {
+            #expect(error == .unregisteredTR("0x"))
+        }
+
+        let duplicateEndpoint = KiwoomEndpointRecord(
+            categoryName: "duplicate",
+            path: "/duplicate",
+            trCodes: ["0G"]
+        )
+        do {
+            _ = try KiwoomConfig.endpointRecord(
+                forTRCode: "0G",
+                records: [upperEndpoint, duplicateEndpoint]
+            )
+            Issue.record("Expected a duplicate TR error")
+        } catch let error as KiwoomEndpointResolutionError {
+            #expect(error == .duplicateTR("0G"))
+        }
+    }
+
+    @Test func restAndWebSocketURLsUseConfiguredPathsAndEnvironmentBases() throws {
+        var settings = SystemRuntimeSettings.default
+        settings.productionRestBaseURL = "https://rest-production.example/"
+        settings.mockRestBaseURL = "https://rest-mock.example/"
+        settings.productionWebSocketURL = "wss://ws-production.example:10000/"
+        settings.mockWebSocketURL = "wss://ws-mock.example:10000/"
+
+        let restEndpoint = KiwoomEndpointRecord(
+            categoryName: "국내주식·시세",
+            path: "/custom/rest",
+            trCodes: ["ka10004"]
+        )
+        #expect(KiwoomConfig.getURL(
+            "ka10004",
+            isMockTrading: false,
+            settings: settings,
+            records: [restEndpoint]
+        ) == "https://rest-production.example/custom/rest")
+        #expect(KiwoomConfig.getURL(
+            "ka10004",
+            isMockTrading: true,
+            settings: settings,
+            records: [restEndpoint]
+        ) == "https://rest-mock.example/custom/rest")
+
+        let webSocketEndpoint = KiwoomEndpointRecord(
+            categoryName: "실시간시세",
+            path: "/custom/websocket",
+            trCodes: ["0B", "0D", "0g", "0J", "00", "04", "0s"]
+        )
+        #expect(try KiwoomConfig.webSocketURL(
+            forTRCodes: ["0B", "0g", "0J", "00", "04", "0s"],
+            isMockTrading: false,
+            settings: settings,
+            records: [webSocketEndpoint]
+        ) == "wss://ws-production.example:10000/custom/websocket")
+        #expect(try KiwoomConfig.webSocketURL(
+            forTRCodes: ["0B", "0g"],
+            isMockTrading: true,
+            settings: settings,
+            records: [webSocketEndpoint]
+        ) == "wss://ws-mock.example:10000/custom/websocket")
+    }
+
+    @Test func webSocketURLRejectsTRsMappedToDifferentEndpoints() {
+        let firstEndpoint = KiwoomEndpointRecord(
+            categoryName: "first",
+            path: "/first",
+            trCodes: ["0B"]
+        )
+        let secondEndpoint = KiwoomEndpointRecord(
+            categoryName: "second",
+            path: "/second",
+            trCodes: ["0g"]
+        )
+
+        do {
+            _ = try KiwoomConfig.webSocketURL(
+                forTRCodes: ["0B", "0g"],
+                isMockTrading: false,
+                settings: .default,
+                records: [firstEndpoint, secondEndpoint]
+            )
+            Issue.record("Expected a mixed-endpoint error")
+        } catch let error as KiwoomEndpointResolutionError {
+            #expect(error == .differentWebSocketEndpoints(["0B", "0g"]))
+        } catch {
+            Issue.record("Unexpected endpoint resolution error: \(error)")
+        }
+    }
+
     @Test func example() async throws {
         // Write your test here and use APIs like `#expect(...)` to check expected conditions.
         // Swift Testing Documentation

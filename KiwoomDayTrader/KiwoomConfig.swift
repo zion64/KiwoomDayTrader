@@ -10,6 +10,8 @@
 // 6. 2026-12-31 19:02, 키움 REST API 공식 가이드 전 항목 마스터 데이터 완비 및 기존 디스크 JSON의 카테고리·TR 자동 병합 동기화 적용
 // 7. 2026-12-31 19:08, 미국주식(/api/us/...) 항목 전부 제외 — OAuth·국내주식·국내 실시간시세/조건검색(242개) 마스터 데이터로 정리
 // 8. 2026-12-31 19:15, 가이드 중분류 기준 총 21개 카테고리(국내주식·조건검색 분리 및 국내주식·관심종목 포함) 완성 및 카테고리명 기준 자동 병합 보강
+// 9. 2027-01-02 19:30, TR 대소문자를 보존하고 중복·미등록 WebSocket TR을 오류 처리하며 구독 TR로 접속 경로 결정
+// 10. 2027-01-02 19:30, 공식 대소문자 구분 TR 2개를 복원하고 실제 기본 마스터 개수 242개 확인
 // ============================================================================
 
 import Foundation
@@ -28,12 +30,12 @@ nonisolated struct KiwoomEndpointRecord: Identifiable, Codable, Sendable, Equata
         self.trCodes = Self.normalizeTRList(trCodes)
     }
     
-    /// TR 코드 배열을 소문자 정규화·공백 제거·중복 제거하여 반환하는 헬퍼 메서드
+    /// TR 코드 배열에서 공백을 제거하고 대소문자를 보존한 채 중복을 제거하는 헬퍼 메서드
     static func normalizeTRList(_ rawList: [String]) -> [String] {
         var seen: Set<String> = .init()
         var result: [String] = .init()
         for raw in rawList {
-            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty, !seen.contains(clean) else { continue }
             seen.insert(clean)
             result.append(clean)
@@ -42,7 +44,7 @@ nonisolated struct KiwoomEndpointRecord: Identifiable, Codable, Sendable, Equata
     }
 }
 
-/// KiwoomEndpoints.json 파일을 관리하고 1개의 TR이 오직 1개의 엔드포인트에만 소속되도록 보장하는 스레드 안전 마스터 저장소
+/// KiwoomEndpoints.json 파일을 관리하고 저장·조회 시 TR의 단일 endpoint 소속을 검증하는 스레드 안전 마스터 저장소
 nonisolated enum KiwoomEndpointStore {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var cachedRecords: [KiwoomEndpointRecord]?
@@ -109,7 +111,7 @@ nonisolated enum KiwoomEndpointStore {
             "ka10171", "ka10172", "ka10173", "ka10174"
         ]),
         KiwoomEndpointRecord(categoryName: "실시간시세", path: "/api/websocket", trCodes: [
-            "00", "04", "0a", "0b", "0c", "0d", "0e", "0f", "0g", "0h", "0i", "0j", "0u", "0m", "0s", "0w", "1h"
+            "00", "04", "0A", "0B", "0C", "0D", "0E", "0F", "0G", "0H", "0I", "0J", "0U", "0g", "0m", "0s", "0u", "0w", "1h"
         ])
     ]
     
@@ -122,7 +124,7 @@ nonisolated enum KiwoomEndpointStore {
         return dirURL.appendingPathComponent("KiwoomEndpoints.json")
     }
     
-    /// 메모리 캐시 또는 KiwoomEndpoints.json에서 최신 레코드를 조회하고 마스터 데이터의 누락 카테고리·TR을 자동 병합하는 메서드
+    /// 메모리 캐시 또는 KiwoomEndpoints.json에서 레코드를 조회하고 누락 카테고리·TR을 병합하되 중복 TR은 보존해 조회 오류로 알리는 메서드
     static func loadRecords() -> [KiwoomEndpointRecord] {
         lock.lock()
         if let cached = cachedRecords {
@@ -141,8 +143,11 @@ nonisolated enum KiwoomEndpointStore {
            let decoded = try? JSONDecoder().decode([KiwoomEndpointRecord].self, from: data),
            !decoded.isEmpty {
             let beforeFilterCount = decoded.count
-            var merged = enforceSingleTROwnership(decoded.filter { !$0.path.hasPrefix("/api/us/") && !$0.categoryName.hasPrefix("미국주식") })
-            var didModify = (merged.count != beforeFilterCount)
+            var merged = canonicalizeDefaultTRCodes(
+                decoded.filter { !$0.path.hasPrefix("/api/us/") && !$0.categoryName.hasPrefix("미국주식") }
+            )
+            var didModify = merged.count != beforeFilterCount
+                || merged != decoded.filter { !$0.path.hasPrefix("/api/us/") && !$0.categoryName.hasPrefix("미국주식") }
             let allExistingTRs = Set(merged.flatMap { $0.trCodes })
             
             for defRec in fullDefaults {
@@ -157,7 +162,7 @@ nonisolated enum KiwoomEndpointStore {
                     didModify = true
                 }
             }
-            finalRecords = enforceSingleTROwnership(merged)
+            finalRecords = merged
             needsDiskSync = didModify
         }
         
@@ -218,6 +223,24 @@ nonisolated enum KiwoomEndpointStore {
         return defaults
     }
     
+    /// 기본 TR의 공식 대소문자를 복원하되 대소문자가 구분되는 TR 코드는 그대로 유지하는 헬퍼 메서드
+    private static func canonicalizeDefaultTRCodes(_ records: [KiwoomEndpointRecord]) -> [KiwoomEndpointRecord] {
+        let defaultsByLowercase = Dictionary(grouping: defaultRecords.flatMap(\.trCodes), by: { $0.lowercased() })
+        return records.map { record in
+            let canonicalCodes = record.trCodes.map { code -> String in
+                guard let candidates = defaultsByLowercase[code.lowercased()] else { return code }
+                if candidates.contains(code) { return code }
+                return candidates.count == 1 ? candidates[0] : code
+            }
+            return KiwoomEndpointRecord(
+                id: record.id,
+                categoryName: record.categoryName,
+                path: record.path,
+                trCodes: canonicalCodes
+            )
+        }
+    }
+
     /// 기존 배열 내에서 중복 TR이 발견될 경우 선행 엔드포인트에만 유지하도록 정제하는 내부 헬퍼 메서드
     private static func enforceSingleTROwnership(_ records: [KiwoomEndpointRecord]) -> [KiwoomEndpointRecord] {
         var usedTRs: Set<String> = .init()
@@ -240,38 +263,143 @@ nonisolated enum KiwoomEndpointStore {
     }
 }
 
+/// TR endpoint 조회 및 WebSocket 단일 연결 검증 오류
+enum KiwoomEndpointResolutionError: LocalizedError, Equatable {
+    case emptyTRCodes
+    case unregisteredTR(String)
+    case duplicateTR(String)
+    case differentWebSocketEndpoints([String])
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyTRCodes:
+            return "WebSocket TR 코드는 하나 이상 지정해야 합니다."
+        case .unregisteredTR(let code):
+            return "등록되지 않은 TR 코드입니다: \(code)"
+        case .duplicateTR(let code):
+            return "TR 코드가 여러 endpoint에 중복 등록되어 있습니다: \(code)"
+        case .differentWebSocketEndpoints(let codes):
+            return "같은 WebSocket 연결의 TR은 동일 endpoint에 등록되어야 합니다: \(codes.joined(separator: ", "))"
+        }
+    }
+}
+
 /// 키움증권 REST API 및 WebSocket 접속 URL을 JSON 마스터 설정 기반으로 해석해 반환하는 캡슐화된 설정 열거형
 nonisolated enum KiwoomConfig {
     /// 카테고리명(예: "국내주식·시세", "시세") 또는 TR 코드(예: "ka10004")와 모의/실전 여부를 받아 완성된 REST 요청 URL 문자열을 반환하는 유일한 REST 공개 메서드
     static func getURL(_ categoryOrTR: String, isMockTrading: Bool? = nil) -> String {
         let resolvedMock = isMockTrading ?? false
-        let base = restBaseURL(isMockTrading: resolvedMock)
-        let path = endpointPath(forKey: categoryOrTR)
+        return getURL(
+            categoryOrTR,
+            isMockTrading: resolvedMock,
+            settings: SystemSettingsStore.current,
+            records: KiwoomEndpointStore.loadRecords()
+        )
+    }
+
+    /// 지정한 설정과 endpoint 레코드로 REST URL을 조립하는 테스트 가능한 헬퍼 메서드
+    /// - Parameters:
+    ///   - categoryOrTR: endpoint 카테고리명 또는 TR 코드
+    ///   - isMockTrading: 모의투자 환경 여부
+    ///   - settings: 적용할 런타임 설정
+    ///   - records: endpoint 매핑 레코드
+    static func getURL(
+        _ categoryOrTR: String,
+        isMockTrading: Bool,
+        settings: SystemRuntimeSettings,
+        records: [KiwoomEndpointRecord]
+    ) -> String {
+        let rawBase = isMockTrading ? settings.mockRestBaseURL : settings.productionRestBaseURL
+        let base = rawBase
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let path = endpointPath(forKey: categoryOrTR, records: records)
         guard !path.isEmpty else { return base }
         return base + path
     }
     
-    /// 실전투자 / 모의투자 구분에 따른 WebSocket 접속 전체 URL(KiwoomEndpoints.json "실시간시세" 경로 결합)을 반환하는 유일한 WebSocket 공개 메서드
-    static func webSocketURL(isMockTrading: Bool) -> String {
-        let settings = SystemSettingsStore.current
+    /// 지정한 WebSocket TR 코드들이 동일 endpoint에 매핑되는지 검증하고 환경별 전체 연결 URL을 반환하는 메서드
+    /// - Parameters:
+    ///   - trCodes: 한 연결에서 구독할 WebSocket TR 코드 목록
+    ///   - isMockTrading: 모의투자 환경 여부
+    static func webSocketURL(forTRCodes trCodes: [String], isMockTrading: Bool) throws -> String {
+        try webSocketURL(
+            forTRCodes: trCodes,
+            isMockTrading: isMockTrading,
+            settings: SystemSettingsStore.current,
+            records: KiwoomEndpointStore.loadRecords()
+        )
+    }
+
+    /// 주어진 TR 레코드와 설정으로 WebSocket 연결 URL을 조립하는 테스트 가능한 헬퍼 메서드
+    /// - Parameters:
+    ///   - trCodes: 한 연결에서 구독할 WebSocket TR 코드 목록
+    ///   - isMockTrading: 모의투자 환경 여부
+    ///   - settings: 적용할 런타임 설정
+    ///   - records: endpoint 매핑 레코드
+    static func webSocketURL(
+        forTRCodes trCodes: [String],
+        isMockTrading: Bool,
+        settings: SystemRuntimeSettings,
+        records: [KiwoomEndpointRecord]
+    ) throws -> String {
+        guard !trCodes.isEmpty else {
+            throw KiwoomEndpointResolutionError.emptyTRCodes
+        }
+        let resolvedRecords = try trCodes.map { try endpointRecord(forTRCode: $0, records: records) }
+        guard let endpoint = resolvedRecords.first else {
+            throw KiwoomEndpointResolutionError.emptyTRCodes
+        }
+        guard resolvedRecords.allSatisfy({ $0.id == endpoint.id }) else {
+            throw KiwoomEndpointResolutionError.differentWebSocketEndpoints(trCodes)
+        }
         let raw = isMockTrading ? settings.mockWebSocketURL : settings.productionWebSocketURL
         let cleanBase = raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let wsPath = endpointPath(forKey: "실시간시세")
-        return cleanBase + wsPath
+        let path = endpoint.path.hasPrefix("/") ? endpoint.path : "/" + endpoint.path
+        return cleanBase + path
+    }
+
+    /// 소속 endpoint 레코드를 검증해 WebSocket TR 코드의 매핑 정보를 반환하는 공개 메서드
+    /// - Parameter trCode: 정확한 대소문자를 포함한 WebSocket TR 코드
+    static func endpointRecord(forTRCode trCode: String) throws -> KiwoomEndpointRecord {
+        try endpointRecord(forTRCode: trCode, records: KiwoomEndpointStore.loadRecords())
+    }
+
+    /// 주어진 레코드에서 TR 코드가 정확히 하나의 endpoint에 등록되었는지 확인하는 메서드
+    /// - Parameters:
+    ///   - trCode: 정확한 대소문자를 포함한 TR 코드
+    ///   - records: 검색할 endpoint 레코드
+    static func endpointRecord(
+        forTRCode trCode: String,
+        records: [KiwoomEndpointRecord]
+    ) throws -> KiwoomEndpointRecord {
+        let cleanCode = trCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = records.filter { $0.trCodes.contains(cleanCode) }
+        guard !matches.isEmpty else {
+            throw KiwoomEndpointResolutionError.unregisteredTR(cleanCode)
+        }
+        guard matches.count == 1, let endpoint = matches.first else {
+            throw KiwoomEndpointResolutionError.duplicateTR(cleanCode)
+        }
+        return endpoint
     }
     
     /// 카테고리명 또는 TR·실시간 코드에 해당하는 상대 경로(endpoint path)를 JSON에서 조회하는 내부 전용 헬퍼 메서드
-    private static func endpointPath(forKey key: String) -> String {
+    private static func endpointPath(forKey key: String, records: [KiwoomEndpointRecord]) -> String {
         let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lowerKey = cleanKey.lowercased()
-        let records = KiwoomEndpointStore.loadRecords()
         
         if let byExactCategory = records.first(where: { $0.categoryName.caseInsensitiveCompare(cleanKey) == .orderedSame }) {
             return byExactCategory.path
         }
-        if let byTR = records.first(where: { $0.trCodes.contains(lowerKey) }) {
+        if let byTR = records.first(where: { $0.trCodes.contains(cleanKey) }) {
+            return byTR.path
+        }
+        let caseInsensitiveMatches = records.filter {
+            $0.trCodes.contains(where: { $0.caseInsensitiveCompare(cleanKey) == .orderedSame })
+        }
+        if caseInsensitiveMatches.count == 1, let byTR = caseInsensitiveMatches.first {
             return byTR.path
         }
         if let bySuffixCategory = records.first(where: { $0.categoryName.hasSuffix("·" + cleanKey) }) {
@@ -280,12 +408,4 @@ nonisolated enum KiwoomConfig {
         return ""
     }
     
-    /// 실전투자 / 모의투자 구분에 따른 현재 설정된 REST API 기본 도메인을 반환하는 내부 전용 헬퍼 메서드
-    private static func restBaseURL(isMockTrading: Bool) -> String {
-        let settings = SystemSettingsStore.current
-        let raw = isMockTrading ? settings.mockRestBaseURL : settings.productionRestBaseURL
-        return raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    }
 }

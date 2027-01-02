@@ -1,7 +1,7 @@
 // [SystemSettingsSheetView.swift - 블럭 1/8]
 // ============================================================================
 // 파일명: SystemSettingsSheetView.swift
-// 설명: 5개 기능별 탭(거래소·NXT / 키움 API 서버·동적 1:N 엔드포인트:TR 관리 / 청산정책·휴장일 / 거래비용 / 백업·복원) 설정 시트 모듈
+// 설명: 5개 기능별 탭(거래소·NXT / 키움 API 서버·동적 REST·WebSocket 1:N 엔드포인트:TR 관리 / 청산정책·휴장일 / 거래비용 / 백업·복원) 설정 시트 모듈
 // 변경이력:
 // 1. 2026-12-26 00:48, 거래소(KRX/NXT/SOR), NXT 프리마켓(08:00~08:50) 옵션, 서버 URL 및 전체 백업·복원 지원
 // 2. 2026-12-26 21:58, 'API 호출기록 로깅' 스위치 UI 추가 (조립된 전체 URL 및 요청·응답 시스템 로그 기록 제어)
@@ -17,6 +17,7 @@
 // 12. 2026-12-31 17:24, 고정 5개 엔드포인트 필드를 KiwoomEndpoints.json 기반 1:N(엔드포인트:TR, 단일 TR 유일 소속 보장) 동적 레코드 추가·수정·삭제 UI로 개편
 // 13. 2027-01-01 11:46, 공식 API 명세 변경 감시 상태·변경 TR·수동 확인 UI 추가
 // 14. 2027-01-02 12:42, Copilot, 일반 진단 로그 최소 수준 선택 추가
+// 15. 2027-01-02 19:30, TR 입력의 대소문자 보존으로 0G와 0g를 서로 다른 코드로 관리
 // ============================================================================
 
 import SwiftUI
@@ -476,9 +477,9 @@ struct SystemSettingsSheetView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("REST API 엔드포인트 · TR 매핑 관리 (1:N · KiwoomEndpoints.json)")
+                    Text("REST·WebSocket 엔드포인트 · TR 매핑 관리 (1:N · KiwoomEndpoints.json)")
                         .scaledFont(size: 14, weight: .bold, scale: fontScale)
-                    Text("하나의 엔드포인트는 여러 TR을 가질 수 있으며, 하나의 TR은 오직 하나의 엔드포인트에만 소속됩니다.")
+                    Text("하나의 endpoint는 여러 TR을 가질 수 있으며, 하나의 TR 코드는 정확히 하나의 endpoint에 소속됩니다.")
                         .scaledFont(size: 10.5, scale: fontScale)
                         .foregroundColor(.secondary)
                 }
@@ -606,7 +607,7 @@ struct SystemSettingsSheetView: View {
     
     /// 특정 엔드포인트에 새 TR 코드를 추가하면서 전체 레코드 내 1:N 유일 소속 규칙을 검증하는 헬퍼 메서드
     private func appendTRCode(to endpointID: UUID) {
-        let raw = (newTRInputByEndpointID[endpointID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let raw = (newTRInputByEndpointID[endpointID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return }
         if let owner = endpointRecords.first(where: { $0.trCodes.contains(raw) }) {
             isErrorMessage = true
