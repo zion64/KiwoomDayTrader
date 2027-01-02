@@ -3,6 +3,7 @@
 //  KiwoomDayTraderTests
 //
 //  Created by 안종덕 on 12/25/26.
+//  2027-01-02 10:16, Copilot, 공식 REST·WebSocket 명세 지문과 오류 검증 추가
 //
 
 import Foundation
@@ -46,12 +47,12 @@ struct KiwoomDayTraderTests {
             "호가요청(ka10004)": {
               "meta": {"API ID": "ka10004", "API 명": "호가요청", "Method": "POST", "URL": "/api/dostk/mrkcond"},
               "request": {
-                "header": [{"element": "api-id", "depth": 0, "type": "String", "required": "Y", "length": "10", "한글명": "TR명"}],
-                "body": [{"element": "stk_cd", "depth": 0, "type": "String", "required": "Y", "length": "20", "한글명": "종목코드", "description": "excluded"}]
+                "header": [{"element": "api-id", "depth": 0, "is_section": false, "type": "String", "required": "Y", "length": "10", "한글명": "TR명"}],
+                "body": [{"element": "stk_cd", "depth": 0, "is_section": false, "type": "String", "required": "Y", "length": "20", "한글명": "종목코드", "description": "excluded"}]
               },
               "response": {
                 "header": [],
-                "body": [{"element": "bid_req_base_tm", "depth": 0, "type": "String", "required": "N", "length": "20", "한글명": "호가잔량기준시간"}]
+                "body": [{"element": "bid_req_base_tm", "depth": 0, "is_section": false, "type": "String", "required": "N", "length": "20", "한글명": "호가잔량기준시간"}]
               }
             },
             "미사용API(ka19999)": {
@@ -66,7 +67,7 @@ struct KiwoomDayTraderTests {
         let fingerprints = try KiwoomAPISpecParser.parseFingerprints(from: Data(json.utf8))
         let fingerprint = try #require(fingerprints["ka10004"])
 
-        #expect(fingerprints.count == 1)
+        #expect(fingerprints.count == 2)
         #expect(fingerprint.name == "호가요청")
         #expect(fingerprint.requestBody.first?.element == "stk_cd")
         #expect(fingerprint.requestBody.first?.required == "Y")
@@ -101,7 +102,7 @@ struct KiwoomDayTraderTests {
                   "request": {"header": [], "body": []},
                   "response": {
                     "header": [],
-                    "body": [{"element": "bid_req_base_tm", "depth": 0, "type": "\(responseType)", "required": "N", "length": "20", "한글명": "호가잔량기준시간"}]
+                    "body": [{"element": "bid_req_base_tm", "depth": 0, "is_section": false, "type": "\(responseType)", "required": "N", "length": "20", "한글명": "호가잔량기준시간"}]
                   }
                 }
               }
@@ -111,6 +112,105 @@ struct KiwoomDayTraderTests {
         }
 
         #expect(try fingerprint(responseType: "String") != fingerprint(responseType: "Number"))
+    }
+
+    // 2027-01-02 10:16, Copilot - 저장소의 공식 fixture에서 REST와 WebSocket의 정확한 계약을 확인합니다.
+    @Test func officialAPISpecParsesAllExactIDsAndNestedFields() throws {
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Specs/kiwoom_api_spec.json")
+        let data = try Data(contentsOf: fixture)
+        let root = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let apis = try #require(root["apis"] as? [String: [String: Any]])
+        let ids = try apis.values.map { api in
+            let meta = try #require(api["meta"] as? [String: Any])
+            return try #require(meta["API ID"] as? String)
+        }
+        let fingerprints = try KiwoomAPISpecParser.parseFingerprints(from: data)
+
+        #expect(Set(ids).count == ids.count)
+        #expect(Set(fingerprints.keys) == Set(ids))
+        let rest = try #require(fingerprints["ka10004"])
+        #expect(rest.name == "주식호가요청")
+        #expect(rest.url == "/api/dostk/mrkcond")
+        #expect(rest.requestBody.first?.element == "stk_cd")
+        #expect(rest.responseBody.first?.element == "bid_req_base_tm")
+
+        let etf = try #require(fingerprints["0G"])
+        let stock = try #require(fingerprints["0g"])
+        #expect(etf.name == "ETF NAV")
+        #expect(stock.name == "주식종목정보")
+        #expect(etf.method == "POST")
+        #expect(etf.url == "/api/dostk/websocket")
+        #expect(etf.requestHeaders.first?.element == "api-id")
+        let item = try #require(etf.requestBody.first { $0.element == "item" })
+        #expect(item.depth == 1 && item.koreanName == "실시간 등록 요소")
+        #expect(item.type == "String" && item.required == "N" && item.length == "100")
+        let nav = try #require(etf.responseBody.first { $0.element == "36" })
+        #expect(nav.depth == 2 && nav.koreanName == "NAV" && nav.type == "String")
+        #expect(stock.responseBody.contains { $0.element == "370" && $0.depth == 2 })
+        #expect(!stock.responseBody.contains { $0.element == "36" })
+    }
+
+    // 2027-01-02 10:16, Copilot - 명세의 중복 ID와 누락·오타·타입 오류가 조용히 무시되지 않는지 확인합니다.
+    @Test func apiSpecRejectsDuplicateIDsAndMalformedStructures() throws {
+        let field: [String: Any] = [
+            "element": "item", "depth": 1, "is_section": false, "type": "String",
+            "required": "N", "length": "100", "한글명": "요소"
+        ]
+        let api: [String: Any] = [
+            "meta": ["API ID": "0G", "API 명": "ETF NAV", "Method": "POST", "URL": "/websocket"],
+            "request": ["header": [], "body": [field]],
+            "response": ["header": [], "body": []]
+        ]
+        let valid = ["apis": ["arbitrary key": api]]
+        let validData = try JSONSerialization.data(withJSONObject: valid)
+        let original = try #require(KiwoomAPISpecParser.parseFingerprints(from: validData)["0G"])
+        #expect(try JSONDecoder().decode(KiwoomAPIContractFingerprint.self, from: JSONEncoder().encode(original)) == original)
+        let changes: [(String, Any)] = [
+            ("element", "other"), ("depth", 2), ("is_section", true), ("type", "LIST"),
+            ("required", "Y"), ("length", "50"), ("한글명", "다른 요소")
+        ]
+        for (key, value) in changes {
+            var changedField = field
+            changedField[key] = value
+            var changedAPI = api
+            changedAPI["request"] = ["header": [], "body": [changedField]]
+            let changedData = try JSONSerialization.data(withJSONObject: ["apis": ["arbitrary key": changedAPI]])
+            #expect(try KiwoomAPISpecParser.parseFingerprints(from: changedData)["0G"] != original)
+        }
+
+        var missingField = field
+        missingField.removeValue(forKey: "required")
+        var wrongType = field
+        wrongType["depth"] = "1"
+        var missingBody = api
+        missingBody["response"] = ["header": []]
+        var badField = api
+        badField["request"] = ["header": [], "body": [missingField]]
+        var badType = api
+        badType["request"] = ["header": [], "body": [wrongType]]
+        var negativeDepth = field
+        negativeDepth["depth"] = -1
+        var badDepth = api
+        badDepth["request"] = ["header": [], "body": [negativeDepth]]
+        var missingID = api
+        missingID["meta"] = ["API 명": "ETF NAV", "Method": "POST", "URL": "/websocket"]
+        let invalid: [[String: Any]] = [
+            [:], ["apis": [:]], ["apis": ["a": api, "b": api]],
+            ["apis": ["a": missingBody]], ["apis": ["a": badField]],
+            ["apis": ["a": badType]], ["apis": ["a": badDepth]], ["apis": ["a": missingID]],
+            ["apis": ["a": api, "untracked": missingBody]]
+        ]
+        for value in invalid {
+            let data = try JSONSerialization.data(withJSONObject: value)
+            #expect(throws: (any Error).self) {
+                try KiwoomAPISpecParser.parseFingerprints(from: data)
+            }
+        }
+        #expect(throws: (any Error).self) {
+            try KiwoomAPISpecParser.parseFingerprints(from: Data("{".utf8))
+        }
     }
 
     @Test func accountSummaryParserMapsOfficialKt00004Fields() {

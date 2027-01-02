@@ -1,9 +1,10 @@
 // ============================================================================
 // 파일명: KiwoomAPISpecMonitor.swift
-// 설명: 키움 공식 GitHub REST API 명세 변경을 감시하고 앱 사용 TR의 요청·응답 스키마 변경을 알리는 모듈
+// 설명: 키움 공식 GitHub API 명세를 파싱하고 앱 사용 TR의 요청·응답 스키마 변경을 알리는 모듈
 // 변경이력:
 // 1. 2027-01-01 11:46, Copilot SDK (VS Code) - 공식 API 명세의 앱 사용 TR 변경 감시 및 설정 화면 알림 추가
 // 2. 2027-01-01 14:00, Copilot SDK (VS Code) - 공식 meta.API 명칭을 로그 포맷터가 읽을 수 있도록 영구 저장
+// 3. 2027-01-02 10:16, Copilot - REST와 WebSocket의 공식 계약을 정확한 API ID로 파싱하고 구조 오류를 검출
 // ============================================================================
 
 import Combine
@@ -35,57 +36,98 @@ enum KiwoomAPISpecParser {
         "kt00004", "ka10001", "ka10003", "ka10004", "ka10080", "ka10099", "ka20001"
     ]
 
+    // 2027-01-02 10:16, Copilot - data의 공식 명세 전체를 API ID별 비교 지문으로 변환합니다.
     static func parseFingerprints(
         from data: Data
     ) throws -> [String: KiwoomAPIContractFingerprint] {
-        guard
-            let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let apis = root["apis"] as? [String: [String: Any]]
-        else {
+        let spec: Spec
+        do {
+            spec = try JSONDecoder().decode(Spec.self, from: data)
+        } catch {
             throw KiwoomAPISpecParserError.invalidSpec
         }
+        guard !spec.apis.isEmpty else { throw KiwoomAPISpecParserError.invalidSpec }
 
         var fingerprints: [String: KiwoomAPIContractFingerprint] = [:]
-        for api in apis.values {
+        for api in spec.apis.values {
+            let metadata = api.meta
             guard
-                let metadata = api["meta"] as? [String: Any],
-                let trCode = metadata["API ID"] as? String,
-                trackedTRCodes.contains(trCode),
-                let name = metadata["API 명"] as? String,
-                let method = metadata["Method"] as? String,
-                let url = metadata["URL"] as? String,
-                let request = api["request"] as? [String: Any],
-                let response = api["response"] as? [String: Any]
+                !metadata.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                !metadata.name.isEmpty, !metadata.method.isEmpty, !metadata.url.isEmpty,
+                fingerprints[metadata.id] == nil
             else {
-                continue
+                throw KiwoomAPISpecParserError.invalidSpec
             }
 
-            fingerprints[trCode] = KiwoomAPIContractFingerprint(
-                name: name,
-                method: method,
-                url: url,
-                requestHeaders: parseFields(request["header"]),
-                requestBody: parseFields(request["body"]),
-                responseHeaders: parseFields(response["header"]),
-                responseBody: parseFields(response["body"])
+            fingerprints[metadata.id] = KiwoomAPIContractFingerprint(
+                name: metadata.name,
+                method: metadata.method,
+                url: metadata.url,
+                requestHeaders: try parseFields(api.request.header),
+                requestBody: try parseFields(api.request.body),
+                responseHeaders: try parseFields(api.response.header),
+                responseBody: try parseFields(api.response.body)
             )
         }
         return fingerprints
     }
 
-    private static func parseFields(_ value: Any?) -> [KiwoomAPIFieldFingerprint] {
-        guard let items = value as? [[String: Any]] else { return [] }
-        return items.compactMap { item in
-            guard let element = item["element"] as? String else { return nil }
+    // 2027-01-02 10:16, Copilot - items의 필수 속성과 중첩 깊이를 검증하여 지문을 만듭니다.
+    private static func parseFields(_ items: [Field]) throws -> [KiwoomAPIFieldFingerprint] {
+        try items.map { item in
+            guard !item.element.isEmpty, item.depth >= 0 else {
+                throw KiwoomAPISpecParserError.invalidSpec
+            }
             return KiwoomAPIFieldFingerprint(
-                element: element,
-                depth: item["depth"] as? Int ?? 0,
-                type: item["type"] as? String ?? "",
-                required: item["required"] as? String ?? "",
-                length: item["length"] as? String ?? "",
-                koreanName: item["한글명"] as? String ?? "",
-                isSection: item["is_section"] as? Bool ?? false
+                element: item.element,
+                depth: item.depth,
+                type: item.type,
+                required: item.required,
+                length: item.length,
+                koreanName: item.koreanName,
+                isSection: item.isSection
             )
+        }
+    }
+
+    private struct Spec: Decodable {
+        let apis: [String: API]
+    }
+
+    private struct API: Decodable {
+        let meta: Metadata
+        let request: Fields
+        let response: Fields
+    }
+
+    private struct Metadata: Decodable {
+        let id: String
+        let name: String
+        let method: String
+        let url: String
+
+        enum CodingKeys: String, CodingKey {
+            case id = "API ID", name = "API 명", method = "Method", url = "URL"
+        }
+    }
+
+    private struct Fields: Decodable {
+        let header: [Field]
+        let body: [Field]
+    }
+
+    private struct Field: Decodable {
+        let element: String
+        let depth: Int
+        let type: String
+        let required: String
+        let length: String
+        let koreanName: String
+        let isSection: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case element, depth, type, required, length
+            case koreanName = "한글명", isSection = "is_section"
         }
     }
 }
@@ -230,7 +272,8 @@ final class KiwoomAPISpecMonitor: ObservableObject {
             }
 
             let specData = try await fetchSpec(at: latestSHA)
-            let newSnapshot = try KiwoomAPISpecParser.parseFingerprints(from: specData)
+            let allFingerprints = try KiwoomAPISpecParser.parseFingerprints(from: specData)
+            let newSnapshot = allFingerprints.filter { Self.trackedTRCodes.contains($0.key) }
             guard !newSnapshot.isEmpty else {
                 throw MonitorError.noTrackedTRs
             }
