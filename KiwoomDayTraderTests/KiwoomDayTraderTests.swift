@@ -60,6 +60,7 @@ struct KiwoomDayTraderTests {
               "response": {"header": [], "body": []}
             }
           }
+
         }
         """
 
@@ -111,6 +112,169 @@ struct KiwoomDayTraderTests {
         }
 
         #expect(try fingerprint(responseType: "String") != fingerprint(responseType: "Number"))
+    }
+
+    @Test func webSocketSpecParserPreservesCaseAndFingerprintsFieldsAndPaths() throws {
+        let original = try webSocketSpec(["0G", "0g", "00"])
+        let changedPath = try webSocketSpec(["00"], url: "/changed")
+        let changedField = try webSocketSpec(["00"], responseType: "Number")
+        let originalFingerprints = try KiwoomWebSocketAPISpecParser.parseFingerprints(from: original)
+        let originalWebSocketFingerprint = try #require(originalFingerprints["00"])
+        let changedPathFingerprint = try #require(
+            KiwoomWebSocketAPISpecParser.parseFingerprints(from: changedPath)["00"]
+        )
+        let changedFieldFingerprint = try #require(
+            KiwoomWebSocketAPISpecParser.parseFingerprints(from: changedField)["00"]
+        )
+
+        #expect(originalFingerprints.count == 3)
+        #expect(originalFingerprints["0G"] != nil)
+        #expect(originalFingerprints["0g"] != nil)
+        #expect(originalFingerprints["0G"] != originalFingerprints["0g"])
+        #expect(originalWebSocketFingerprint != changedPathFingerprint)
+        #expect(changedPathFingerprint.url == "/changed")
+        #expect(originalWebSocketFingerprint != changedFieldFingerprint)
+        #expect(changedFieldFingerprint.responseBody.first?.type == "Number")
+    }
+
+    @Test @MainActor func webSocketMonitorSetsInitialBaselineWithoutAlertAndKeepsRESTState() async throws {
+        let (defaults, suiteName) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("rest-sha", forKey: "kiwoom.apiSpecMonitor.lastSeenSHA")
+        defaults.set(["ka10004"], forKey: "kiwoom.apiSpecMonitor.pendingTRCodes")
+        defaults.set(true, forKey: "kiwoom.apiSpecMonitor.isUpdatePending")
+        let spec = try webSocketSpec(["00", "0G"])
+        let monitor = webSocketMonitor(defaults: defaults, sha: String(repeating: "a", count: 40), spec: spec)
+
+        await monitor.checkNow()
+
+        #expect(monitor.changedTRCodes.isEmpty)
+        #expect(!monitor.isUpdatePending)
+        #expect(monitor.missingTRCodes.count == KiwoomWebSocketAPISpecParser.trackedTRCodes.count - 2)
+        #expect(defaults.string(forKey: "kiwoom.apiSpecMonitor.lastSeenSHA") == "rest-sha")
+        #expect(defaults.stringArray(forKey: "kiwoom.apiSpecMonitor.pendingTRCodes") == ["ka10004"])
+        #expect(defaults.bool(forKey: "kiwoom.apiSpecMonitor.isUpdatePending"))
+        #expect(defaults.data(forKey: "kiwoom.webSocketAPISpecMonitor.baseline") != nil)
+    }
+
+    @Test @MainActor func webSocketMonitorReportsChangesMissingAndAddedTRs() async throws {
+        let (defaults, suiteName) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let originalSpec = try webSocketSpec(["00", "0G"])
+        let initialMonitor = webSocketMonitor(
+            defaults: defaults,
+            sha: String(repeating: "a", count: 40),
+            spec: originalSpec
+        )
+        await initialMonitor.checkNow()
+
+        let updatedSpec = try webSocketSpec(["00", "0g"], url: "/changed", responseType: "Number")
+        let updatedMonitor = webSocketMonitor(
+            defaults: defaults,
+            sha: String(repeating: "b", count: 40),
+            spec: updatedSpec
+        )
+        await updatedMonitor.checkNow()
+
+        #expect(updatedMonitor.changedTRCodes.contains("00"))
+        #expect(updatedMonitor.changedTRCodes.contains("0g"))
+        #expect(updatedMonitor.missingTRCodes.contains("0G"))
+        #expect(updatedMonitor.isUpdatePending)
+        #expect(updatedMonitor.statusMessage.contains("변경"))
+    }
+
+    @Test @MainActor func webSocketMonitorDoesNotAlertForUnchangedContracts() async throws {
+        let (defaults, suiteName) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let spec = try webSocketSpec(["00"])
+        let initialMonitor = webSocketMonitor(
+            defaults: defaults,
+            sha: String(repeating: "a", count: 40),
+            spec: spec
+        )
+        await initialMonitor.checkNow()
+
+        let updatedMonitor = webSocketMonitor(
+            defaults: defaults,
+            sha: String(repeating: "b", count: 40),
+            spec: spec
+        )
+        await updatedMonitor.checkNow()
+
+        #expect(updatedMonitor.changedTRCodes.isEmpty)
+        #expect(!updatedMonitor.isUpdatePending)
+        #expect(updatedMonitor.statusMessage.contains("변경이 없습니다"))
+    }
+
+    @Test @MainActor func webSocketMonitorPreservesBaselineAndPendingChangesOnFetchOrParseFailure() async throws {
+        let (defaults, suiteName) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let initialSpec = try webSocketSpec(["00"])
+        let initialMonitor = webSocketMonitor(
+            defaults: defaults,
+            sha: String(repeating: "a", count: 40),
+            spec: initialSpec
+        )
+        await initialMonitor.checkNow()
+
+        let changedSpec = try webSocketSpec(["00"], responseType: "Number")
+        let changedMonitor = webSocketMonitor(
+            defaults: defaults,
+            sha: String(repeating: "b", count: 40),
+            spec: changedSpec
+        )
+        await changedMonitor.checkNow()
+        let savedBaseline = try #require(defaults.data(forKey: "kiwoom.webSocketAPISpecMonitor.baseline"))
+
+        let failedFetchMonitor = KiwoomWebSocketAPISpecMonitor(
+            defaults: defaults,
+            specSource: { throw SpecFetchFailure.offline }
+        )
+        await failedFetchMonitor.checkNow()
+
+        #expect(defaults.data(forKey: "kiwoom.webSocketAPISpecMonitor.baseline") == savedBaseline)
+        #expect(failedFetchMonitor.changedTRCodes == ["00"])
+        #expect(failedFetchMonitor.isUpdatePending)
+        #expect(failedFetchMonitor.checkError != nil)
+
+        let failedParseMonitor = webSocketMonitor(
+            defaults: defaults,
+            sha: String(repeating: "c", count: 40),
+            spec: Data("not-json".utf8)
+        )
+        await failedParseMonitor.checkNow()
+
+        #expect(defaults.data(forKey: "kiwoom.webSocketAPISpecMonitor.baseline") == savedBaseline)
+        #expect(failedParseMonitor.changedTRCodes == ["00"])
+        #expect(failedParseMonitor.isUpdatePending)
+        #expect(failedParseMonitor.checkError != nil)
+    }
+
+    @Test @MainActor func webSocketMonitorSkipsCorruptedBaselineWithoutOverwritingIt() async throws {
+        let (defaults, suiteName) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let corruptedData = try JSONSerialization.data(withJSONObject: [
+            "snapshot": [String: String](),
+            "changedTRCodes": [String](),
+            "missingTRCodes": [String](),
+            "isUpdatePending": false
+        ])
+        defaults.set(corruptedData, forKey: "kiwoom.webSocketAPISpecMonitor.baseline")
+        var sourceCalled = false
+        let monitor = KiwoomWebSocketAPISpecMonitor(
+            defaults: defaults,
+            specSource: {
+                sourceCalled = true
+                return (String(repeating: "a", count: 40), try webSocketSpec(["00"]))
+            }
+        )
+
+        await monitor.checkNow()
+
+        #expect(!sourceCalled)
+        #expect(defaults.data(forKey: "kiwoom.webSocketAPISpecMonitor.baseline") == corruptedData)
+        #expect(monitor.checkError?.contains("손상") == true)
+        #expect(monitor.statusMessage.contains("건너뜀"))
     }
 
     @Test func accountSummaryParserMapsOfficialKt00004Fields() {
@@ -388,4 +552,59 @@ struct ProgressiveQuoteUpdateTests {
         #expect(merged.bidAskRatio == 3.2)
         #expect(merged.buyPressure == 1.8)
     }
+}
+
+private enum SpecFetchFailure: Error {
+    case offline
+}
+
+@MainActor
+private func isolatedDefaults() throws -> (UserDefaults, String) {
+    let suiteName = "KiwoomDayTraderTests.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suiteName) else {
+        throw CocoaError(.fileReadUnknown)
+    }
+    defaults.removePersistentDomain(forName: suiteName)
+    return (defaults, suiteName)
+}
+
+@MainActor
+private func webSocketMonitor(
+    defaults: UserDefaults,
+    sha: String,
+    spec: Data
+) -> KiwoomWebSocketAPISpecMonitor {
+    KiwoomWebSocketAPISpecMonitor(
+        defaults: defaults,
+        specSource: { (sha: sha, data: spec) }
+    )
+}
+
+private func webSocketSpec(
+    _ trCodes: [String],
+    url: String = "/api/dostk/websocket",
+    responseType: String = "String"
+) throws -> Data {
+    var apis: [String: [String: Any]] = [:]
+    for trCode in trCodes {
+        let field: [String: Any] = [
+            "element": "fid_1",
+            "depth": 0,
+            "type": responseType,
+            "required": "Y",
+            "length": "10",
+            "한글명": "필드"
+        ]
+        apis["임의 키(\(trCode))"] = [
+            "meta": [
+                "API ID": trCode,
+                "API 명": "API \(trCode)",
+                "Method": "POST",
+                "URL": url
+            ],
+            "request": ["header": [field], "body": [field]],
+            "response": ["header": [field], "body": [field]]
+        ]
+    }
+    return try JSONSerialization.data(withJSONObject: ["apis": apis])
 }
