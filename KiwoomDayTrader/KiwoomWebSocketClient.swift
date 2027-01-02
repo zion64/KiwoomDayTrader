@@ -23,6 +23,7 @@
 // 18. 2026-12-31 14:33, 추측성 4자리 업종코드 제거 및 키움 공식 3자리 표준 업종코드(001/101/201)만 구독하도록 정리
 // 19. 2026-12-31 22:08, 공식 WebSocket 스펙 외 비공식 폴백 키(950, 27/28) 및 구버전 A 접두사 추정 제거 + 바스켓 삭제 시 종목 캐시 즉시 해제
 // 20. 2027-01-01 19:03, REAL 응답 본문 전체를 메모리 구조체로 전달하고 FID 951을 예수금으로 오인하지 않도록 수정
+// 21. 2027-01-02 19:17, Copilot - 실시간 FID 명칭·설명을 표시 전용 진단 로그에 추가
 // ============================================================================
 
 import Foundation
@@ -67,6 +68,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
     private var intradayOpenMap: [String: Int] = .init()
     private var intradayHighMap: [String: Int] = .init()
     private var intradayLowMap: [String: Int] = .init()
+    private var loggedRealtimeFieldDescriptions: [String: String] = .init()
     // [KiwoomWebSocketClient.swift - 블럭 2/9]
     /// 모의/실전 여부와 인증 관리자를 주입받아 WebSocket 클라이언트를 초기화하는 생성자
     init(isMockTrading: Bool, authManager: AuthManagingProtocol) {
@@ -607,6 +609,7 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 .replacingOccurrences(of: "_AL", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard let rawValues = entry.values else { continue }
+            logRealtimeFIDDescriptions(apiID: type, fids: rawValues.keys)
             let values = rawValues.mapValues(\.foundationValue)
             
             if type == "0D", !cleanSymbol.isEmpty {
@@ -641,7 +644,36 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
             }
         }
     }
-    
+
+    /// 2027-01-02 19:17, Copilot: 명세 설명만 새 FID별로 로그에 표시하고 수신값은 노출하지 않습니다.
+    private func logRealtimeFIDDescriptions<S: Sequence>(apiID: String, fids: S) where S.Element == String {
+        let apiMetadata = KiwoomRealtimeFieldMetadataStore.shared.metadata(for: apiID)
+        var newDescriptions: [String] = []
+        for fid in fids.sorted() {
+            let field = apiMetadata?.fields[fid]
+            let fieldName = field?.koreanName.isEmpty == false ? field?.koreanName : nil
+            let description = field?.description.isEmpty == false ? field?.description : nil
+            var display = "FID " + fid
+            if let fieldName {
+                display += " " + fieldName
+            }
+            if let description {
+                display += " — " + description
+            }
+
+            let key = apiID + "\u{0}" + fid
+            guard loggedRealtimeFieldDescriptions[key] != display else { continue }
+            loggedRealtimeFieldDescriptions[key] = display
+            newDescriptions.append(display)
+        }
+
+        guard !newDescriptions.isEmpty else { return }
+        let apiName = apiMetadata.map { "(\($0.koreanName))" } ?? ""
+        for description in newDescriptions {
+            emitSocketLog("📖 [WS FID 설명] " + apiID + apiName + ": " + description)
+        }
+    }
+
     /// 키움 실시간 장시작시간(0s) 패킷에서 장운영구분(215)·체결시간(20)·장시작예상잔여시간(214)을 파싱하는 메서드
     private func parseMarketSessionNotice(values: [String: Any]) -> MarketSessionNotice? {
         let opCode = (values["215"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
