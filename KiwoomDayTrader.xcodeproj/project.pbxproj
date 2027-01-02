@@ -40,6 +40,16 @@
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
+		84642D1F30E7EB9F00DDECBE /* Specs */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Specs;
+			sourceTree = "<group>";
+		};
+		8464320C30E7EBB500DDECBE /* Samples */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Samples;
+			sourceTree = "<group>";
+		};
 		846C87DE30DE2E8600844D78 /* KiwoomDayTrader */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = KiwoomDayTrader;
@@ -85,6 +95,8 @@
 		846C87D330DE2E8600844D78 = {
 			isa = PBXGroup;
 			children = (
+				8464320C30E7EBB500DDECBE /* Samples */,
+				84642D1F30E7EB9F00DDECBE /* Specs */,
 				849C33C030E67C6700F4C58F /* CHANGELOG.md */,
 				849C33BC30E61BC200F4C58F /* Article.txt */,
 				847169EB30E4117700C241FC /* README.md */,
