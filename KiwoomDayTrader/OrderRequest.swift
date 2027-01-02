@@ -107,9 +107,9 @@ nonisolated enum OrderBookDepthGuard {
             )
         }
 
-        let isMarketOrder = request.orderType == .market && !request.forceLimitOrder
+        let isLimitOrder = (request.orderType == .limit || request.forceLimitOrder) && request.price > 0
         let executableLevels = levels.filter { level in
-            guard !isMarketOrder else { return true }
+            guard isLimitOrder else { return true }
             return isBuy ? level.price <= request.price : level.price >= request.price
         }
         guard !executableLevels.isEmpty else {

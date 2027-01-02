@@ -402,6 +402,20 @@ struct OrderBookDepthGuardTests {
             Issue.record("시장가 주문은 체결 가능 가격대의 전체 호가를 검사해야 합니다.")
             return
         }
+
+        let forcedLimitBuy = OrderRequest(
+            symbol: "005930",
+            side: .buy,
+            orderType: .market,
+            quantity: 10,
+            price: 103,
+            forceLimitOrder: true
+        )
+        #expect(OrderBookDepthGuard.evaluate(
+            request: forcedLimitBuy,
+            tick: tick,
+            now: now
+        ) == .allowed)
     }
 
     @Test func missingPartialAndOldRealtimeQuotesAreRejected() {
