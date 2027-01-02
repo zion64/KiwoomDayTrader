@@ -408,7 +408,7 @@ struct SystemSettingsSheetView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("공식 API 명세 변경 감시")
+                    Text("공식 API 명세 검증 및 변경 감시")
                         .scaledFont(size: 14, weight: .bold, scale: fontScale)
                     Text(apiSpecMonitor.statusMessage)
                         .scaledFont(size: 11, scale: fontScale)
@@ -416,20 +416,32 @@ struct SystemSettingsSheetView: View {
                 }
 
                 Spacer()
+            }
 
-                Button {
-                    Task { await apiSpecMonitor.checkNow() }
-                } label: {
-                    if apiSpecMonitor.isChecking {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Label("지금 확인", systemImage: "arrow.clockwise")
+            Text(apiSpecMonitor.verificationStatus)
+                .scaledFont(size: 11, scale: fontScale)
+                .foregroundColor(
+                    apiSpecMonitor.verificationState == .verified
+                        ? .green
+                        : apiSpecMonitor.verificationState == .failed
+                            ? .red
+                            : apiSpecMonitor.verificationState == .skipped
+                                ? .orange
+                                : .secondary
+                )
+
+            if !apiSpecMonitor.verificationResults.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(apiSpecMonitor.verificationResults, id: \.self) { result in
+                            Text(result)
+                                .scaledFont(size: 10, scale: fontScale)
+                                .foregroundColor(result.contains("표기 차이") ? .orange : .secondary)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(apiSpecMonitor.isChecking)
+                .frame(maxHeight: 100)
             }
 
             if let lastCheckedAt = apiSpecMonitor.lastCheckedAt {
@@ -463,7 +475,7 @@ struct SystemSettingsSheetView: View {
                 }
             }
 
-            Text("요청·응답 필드와 타입을 비교합니다. 변경 사항은 알림만 제공하며 앱 설정이나 매매 로직을 자동 수정하지 않습니다.")
+            Text("앱 시작 시 한 번 확인합니다. 검증을 건너뛰어도 API 호출은 차단하지 않으며, 이 실행에서는 다시 검사하지 않습니다.")
                 .scaledFont(size: 10, scale: fontScale)
                 .foregroundColor(.secondary)
         }
