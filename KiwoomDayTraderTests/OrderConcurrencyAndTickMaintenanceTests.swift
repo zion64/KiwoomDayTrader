@@ -5,6 +5,7 @@
 // 변경이력:
 // 1. 2026-12-30 07:35, 핵심 주문 동시성 및 호가 기반 미체결 관리 회귀 테스트 5종 초기 구현
 // 2. 2027-01-01 19:03, 전체 WebSocket 응답 필드 보존·FID 951 오매핑 방지·04 통보 후 0원 예수금 재조회 테스트 추가
+// 3. 2027-01-02 19:14, Copilot, 실제 REAL 디코더에서 전달된 잔고 통보로 예수금 재조회 경로 검증
 // ============================================================================
 
 import XCTest
@@ -84,7 +85,8 @@ final class OrderConcurrencyAndTickMaintenanceTests: XCTestCase {
     /// 테스트용 OrderExecutionOrchestrator 및 협력 객체 조립 헬퍼 메서드
     private func makeTestHarness(
         holdings: [HoldingPosition] = [],
-        deposit: Int = 10_000_000
+        deposit: Int = 10_000_000,
+        useLocalStorage: Bool = true
     ) async -> (
         orchestrator: OrderExecutionOrchestrator,
         stateActor: TradingStateActor,
@@ -106,7 +108,12 @@ final class OrderConcurrencyAndTickMaintenanceTests: XCTestCase {
                 holdings: holdings
             )
         )
-        let nameResolver = StockNameResolver(stockInfoClient: nil, stockListClient: nil, isSimulationMode: false)
+        let nameResolver = StockNameResolver(
+            stockInfoClient: nil,
+            stockListClient: nil,
+            isSimulationMode: false,
+            loadLocalCatalogOnInit: useLocalStorage
+        )
         nameResolver.registerKnownNames(["005930": "삼성전자"])
         
         let strategyEngine = BasketStrategyEngine(
@@ -117,7 +124,8 @@ final class OrderConcurrencyAndTickMaintenanceTests: XCTestCase {
         let journalService = TradingJournalAndAuditService(
             nameResolver: nameResolver,
             journalExporter: TradeJournalExporter(),
-            isSimulationMode: false
+            isSimulationMode: false,
+            restoreAuditLogs: useLocalStorage
         )
         let feedProcessor = MarketFeedBatchProcessor(
             strategyEngine: strategyEngine,
@@ -356,7 +364,7 @@ final class OrderConcurrencyAndTickMaintenanceTests: XCTestCase {
     }
 
     func testBalanceNoticeRefreshesDepositFromAccountSummaryWithoutUsingFID951() async throws {
-        let harness = await makeTestHarness(deposit: 10_000_000)
+        let harness = await makeTestHarness(deposit: 10_000_000, useLocalStorage: false)
         let zeroDepositSummary = AccountSummary(
             depositAmount: 0,
             totalPurchaseAmount: 0,
@@ -369,22 +377,17 @@ final class OrderConcurrencyAndTickMaintenanceTests: XCTestCase {
 
         let response = try WebSocketRealtimeResponse(
             body: """
-            {"trnm":"REAL","data":[{"type":"04","name":"잔고","item":"","values":{"9001":"A005930","930":"0","951":"999999999"}}]}
+            {"trnm":"REAL","data":[{"type":"04","name":"잔고","item":"","values":{"9001":"TEST","930":"0","951":"999999999"}}]}
             """
         )
-        let notice = OrderExecutionNotice(
-            noticeType: "04",
-            orderNumber: "",
-            symbol: "005930",
-            stockName: "삼성전자",
-            side: nil,
-            filledQuantity: 0,
-            filledPrice: 0,
-            holdingQuantity: 0,
-            averageBuyPrice: 0,
-            timestamp: Date(),
-            realtimeResponse: response
-        )
+        let client = KiwoomWebSocketClient(isMockTrading: true, authManager: UnusedWebSocketAuth())
+        let notices = await client.executionNoticeStream()
+        await client.handleRealtimeResponse(response)
+        await client.disconnect()
+        var iterator = notices.makeAsyncIterator()
+        let decodedNotice = await iterator.next()
+        let notice = try XCTUnwrap(decodedNotice)
+        XCTAssertEqual(notice.realtimeResponse?.rawBody, response.rawBody)
 
         await harness.orchestrator.handleExecutionNotice(notice)
         XCTAssertEqual(harness.orchestrator.accountSummary.depositAmount, 10_000_000)

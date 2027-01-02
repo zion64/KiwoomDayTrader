@@ -10,6 +10,7 @@
 // 5. 2026-12-29 21:42, 키움 주식기본정보요청(ka10001) 공식 일간 시가·고가·저가·기준가 스냅샷 조회 추가
 // 6. 2026-12-31 23:25, 로컬 DB 우선 조회 보장, 구버전 A 접두사 치환 제거 및 병렬·건별 스트리밍 스냅샷 조회(streamOfficialQuoteSnapshots) 추가
 // 7. 2027-01-01 18:18, 종목별 API 응답의 부분 업데이트를 받은 즉시 상위 화면 계층으로 전달
+// 8. 2027-01-02 19:14, Copilot, 디스크를 사용하지 않는 합성 테스트를 위해 초기 로컬 종목 적재를 선택 가능하게 변경
 // ============================================================================
 
 import Foundation
@@ -31,13 +32,14 @@ final class StockNameResolver: ObservableObject {
     private let stockInfoClient: StockInfoQueryingProtocol?
     private let stockListClient: KiwoomStockListClient?
     private let isSimulationMode: Bool
-    private let localDB = LocalStockMasterDatabase.shared
+    private lazy var localDB = LocalStockMasterDatabase.shared
     private var hasLoadedLocalCatalog: Bool = false
     
     init(
         stockInfoClient: StockInfoQueryingProtocol? = nil,
         stockListClient: KiwoomStockListClient? = nil,
-        isSimulationMode: Bool = false
+        isSimulationMode: Bool = false,
+        loadLocalCatalogOnInit: Bool = true
     ) {
         self.stockInfoClient = stockInfoClient
         self.stockListClient = stockListClient
@@ -50,10 +52,12 @@ final class StockNameResolver: ObservableObject {
         }
         self.symbolToItemMap = initialMap
         
-        Task { [weak self] in
-            // 앱 첫 화면 프레임이 즉시 렌더링되도록 0.35초 양보 후 전 종목 마스터 적재
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            await self?.loadFromLocalDatabase(forceReload: false)
+        if loadLocalCatalogOnInit {
+            Task { [weak self] in
+                // 앱 첫 화면 프레임이 즉시 렌더링되도록 0.35초 양보 후 전 종목 마스터 적재
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                await self?.loadFromLocalDatabase(forceReload: false)
+            }
         }
     }
     
