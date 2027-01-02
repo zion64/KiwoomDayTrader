@@ -23,6 +23,7 @@
 // 18. 2026-12-31 14:33, 추측성 4자리 업종코드 제거 및 키움 공식 3자리 표준 업종코드(001/101/201)만 구독하도록 정리
 // 19. 2026-12-31 22:08, 공식 WebSocket 스펙 외 비공식 폴백 키(950, 27/28) 및 구버전 A 접두사 추정 제거 + 바스켓 삭제 시 종목 캐시 즉시 해제
 // 20. 2027-01-01 19:03, REAL 응답 본문 전체를 메모리 구조체로 전달하고 FID 951을 예수금으로 오인하지 않도록 수정
+// 21. 2027-01-02 19:30, 실제 구독 TR 코드의 endpoint 매핑 검증 후 WebSocket 연결 URL 조립
 // ============================================================================
 
 import Foundation
@@ -200,6 +201,21 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 continue
             }
             
+            let url: URL
+            do {
+                let urlString = try KiwoomConfig.webSocketURL(
+                    forTRCodes: ["0B", "0D", "0g", "0J", "00", "04", "0s"],
+                    isMockTrading: isMockTrading
+                )
+                guard let resolvedURL = URL(string: urlString) else {
+                    throw URLError(.badURL)
+                }
+                url = resolvedURL
+            } catch {
+                emitSocketLog("❌ [WS endpoint 설정 오류] " + error.localizedDescription, isError: true)
+                break
+            }
+
             let resolvedToken: String?
             if shouldForceTokenRefreshOnNextConnect {
                 shouldForceTokenRefreshOnNextConnect = false
@@ -209,9 +225,8 @@ actor KiwoomWebSocketClient: MarketStreamProtocol {
                 resolvedToken = try? await authManager.getValidToken()
             }
             
-            guard let token = resolvedToken,
-                  let url = URL(string: KiwoomConfig.webSocketURL(isMockTrading: isMockTrading)) else {
-                emitSocketLog("⚠️ [WS 토큰/URL 오류] 유효한 토큰을 확보하지 못해 " + String(Int(backoffSeconds)) + "초 후 재시도", isError: true)
+            guard let token = resolvedToken else {
+                emitSocketLog("⚠️ [WS 토큰 오류] 유효한 토큰을 확보하지 못해 " + String(Int(backoffSeconds)) + "초 후 재시도", isError: true)
                 try? await Task.sleep(nanoseconds: UInt64(backoffSeconds * 1_000_000_000))
                 backoffSeconds = min(backoffSeconds * 2.0, 30.0)
                 continue
