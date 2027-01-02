@@ -4,6 +4,7 @@
 // 변경이력:
 // 1. 2027-01-01 11:46, Copilot SDK (VS Code) - 공식 API 명세의 앱 사용 TR 변경 감시 및 설정 화면 알림 추가
 // 2. 2027-01-01 14:00, Copilot SDK (VS Code) - 공식 meta.API 명칭을 로그 포맷터가 읽을 수 있도록 영구 저장
+// 3. 2027-01-02 10:09, Copilot, 시작 시 REST·WebSocket 명세 검증을 실행별 1회 수행하고 생략 상태와 결과를 보존
 // ============================================================================
 
 import Combine
@@ -34,6 +35,7 @@ enum KiwoomAPISpecParser {
         "au10001", "au10002", "kt10000", "kt10001", "kt10002", "kt10003",
         "kt00004", "ka10001", "ka10003", "ka10004", "ka10080", "ka10099", "ka20001"
     ]
+    static let trackedWebSocketTRCodes: Set<String> = ["00", "04", "0B", "0D", "0g", "0J", "0s"]
 
     static func parseFingerprints(
         from data: Data
@@ -47,44 +49,63 @@ enum KiwoomAPISpecParser {
 
         var fingerprints: [String: KiwoomAPIContractFingerprint] = [:]
         for api in apis.values {
-            guard
-                let metadata = api["meta"] as? [String: Any],
-                let trCode = metadata["API ID"] as? String,
-                trackedTRCodes.contains(trCode),
-                let name = metadata["API 명"] as? String,
-                let method = metadata["Method"] as? String,
-                let url = metadata["URL"] as? String,
-                let request = api["request"] as? [String: Any],
-                let response = api["response"] as? [String: Any]
-            else {
-                continue
+            guard let metadata = api["meta"] as? [String: Any],
+                  let trCode = metadata["API ID"] as? String,
+                  expectedTRCodes().contains(trCode) else { continue }
+            guard let name = metadata["API 명"] as? String,
+                  let method = metadata["Method"] as? String,
+                  let url = metadata["URL"] as? String,
+                  let request = api["request"] as? [String: Any],
+                  let response = api["response"] as? [String: Any],
+                  !name.isEmpty,
+                  !method.isEmpty,
+                  !url.isEmpty,
+                  fingerprints[trCode] == nil else {
+                throw KiwoomAPISpecParserError.invalidSpec
             }
 
             fingerprints[trCode] = KiwoomAPIContractFingerprint(
                 name: name,
                 method: method,
                 url: url,
-                requestHeaders: parseFields(request["header"]),
-                requestBody: parseFields(request["body"]),
-                responseHeaders: parseFields(response["header"]),
-                responseBody: parseFields(response["body"])
+                requestHeaders: try parseFields(request["header"]),
+                requestBody: try parseFields(request["body"]),
+                responseHeaders: try parseFields(response["header"]),
+                responseBody: try parseFields(response["body"])
             )
         }
         return fingerprints
     }
 
-    private static func parseFields(_ value: Any?) -> [KiwoomAPIFieldFingerprint] {
-        guard let items = value as? [[String: Any]] else { return [] }
-        return items.compactMap { item in
-            guard let element = item["element"] as? String else { return nil }
+    /// 현재 앱의 REST 및 WebSocket 명세 검증 대상 TR 코드를 반환하는 메서드
+    static func expectedTRCodes() -> Set<String> {
+        trackedTRCodes.union(trackedWebSocketTRCodes)
+    }
+
+    private static func parseFields(_ value: Any?) throws -> [KiwoomAPIFieldFingerprint] {
+        guard let items = value as? [[String: Any]] else {
+            throw KiwoomAPISpecParserError.invalidSpec
+        }
+        return try items.map { item in
+            guard let element = item["element"] as? String,
+                  let depth = item["depth"] as? Int,
+                  let type = item["type"] as? String,
+                  let required = item["required"] as? String,
+                  let length = item["length"] as? String,
+                  let koreanName = item["한글명"] as? String,
+                  let isSection = item["is_section"] as? Bool,
+                  !element.isEmpty,
+                  !type.isEmpty else {
+                throw KiwoomAPISpecParserError.invalidSpec
+            }
             return KiwoomAPIFieldFingerprint(
                 element: element,
-                depth: item["depth"] as? Int ?? 0,
-                type: item["type"] as? String ?? "",
-                required: item["required"] as? String ?? "",
-                length: item["length"] as? String ?? "",
-                koreanName: item["한글명"] as? String ?? "",
-                isSection: item["is_section"] as? Bool ?? false
+                depth: depth,
+                type: type,
+                required: required,
+                length: length,
+                koreanName: koreanName,
+                isSection: isSection
             )
         }
     }
@@ -105,6 +126,7 @@ final class KiwoomAPISpecMonitor: ObservableObject {
     static let officialSpecURL = URL(string:
         "https://github.com/Kiwoom-Securities/Kiwoom-REST-API/blob/main/kiwoom/_data/kiwoom_api_spec.json"
     )!
+    static let expectedTRCodes = KiwoomAPISpecParser.expectedTRCodes()
 
     static func persistedAPINameMap(defaults: UserDefaults = .standard) -> [String: String] {
         guard let storedNames = defaults.dictionary(forKey: StorageKey.apiNames) else { return [:] }
@@ -121,7 +143,64 @@ final class KiwoomAPISpecMonitor: ObservableObject {
         static let missingTRCodes = "kiwoom.apiSpecMonitor.missingTRCodes"
         static let statusMessage = "kiwoom.apiSpecMonitor.statusMessage"
         static let checkError = "kiwoom.apiSpecMonitor.checkError"
+        static let verificationState = "kiwoom.apiSpecMonitor.verificationState"
+        static let verificationStatus = "kiwoom.apiSpecMonitor.verificationStatus"
+        static let verificationResults = "kiwoom.apiSpecMonitor.verificationResults"
     }
+
+    enum VerificationState: String, Equatable {
+        case notStarted
+        case checking
+        case verified
+        case skipped
+        case failed
+    }
+
+    private static let implementedRequestBodyFields: [String: Set<String>] = [
+        "au10001": ["grant_type", "appkey", "secretkey"],
+        "au10002": ["appkey", "secretkey", "token"],
+        "kt10000": ["dmst_stex_tp", "stk_cd", "ord_qty", "ord_uv", "trde_tp", "cond_uv"],
+        "kt10001": ["dmst_stex_tp", "stk_cd", "ord_qty", "ord_uv", "trde_tp", "cond_uv"],
+        "kt10002": ["dmst_stex_tp", "orig_ord_no", "stk_cd", "mdfy_qty", "mdfy_uv", "mdfy_cond_uv"],
+        "kt10003": ["dmst_stex_tp", "orig_ord_no", "stk_cd", "cncl_qty"],
+        "kt00004": ["qry_tp", "dmst_stex_tp"],
+        "ka10001": ["stk_cd"],
+        "ka10003": ["stk_cd"],
+        "ka10004": ["stk_cd"],
+        "ka10080": ["stk_cd", "tic_scope", "upd_stkpc_tp", "base_dt"],
+        "ka10099": ["mrkt_tp"],
+        "ka20001": ["mrkt_tp", "inds_cd"],
+        "00": ["trnm", "grp_no", "refresh", "data"],
+        "04": ["trnm", "grp_no", "refresh", "data"],
+        "0B": ["trnm", "grp_no", "refresh", "data"],
+        "0D": ["trnm", "grp_no", "refresh", "data"],
+        "0g": ["trnm", "grp_no", "refresh", "data"],
+        "0J": ["trnm", "grp_no", "refresh", "data"],
+        "0s": ["trnm", "grp_no", "refresh", "data"]
+    ]
+
+    private static let implementedResponseBodyFields: [String: Set<String>] = [
+        "au10001": ["token", "expires_dt"],
+        "au10002": [],
+        "kt10000": ["ord_no"],
+        "kt10001": ["ord_no"],
+        "kt10002": ["ord_no"],
+        "kt10003": ["ord_no"],
+        "kt00004": ["entr", "tot_est_amt", "tot_pur_amt", "lspft", "lspft_rt"],
+        "ka10001": ["stk_cd", "stk_nm", "cur_prc"],
+        "ka10003": ["cntr_infr", "cur_prc", "cntr_trde_qty"],
+        "ka10004": ["bid_req_base_tm", "sel_fpr_req", "buy_fpr_req"],
+        "ka10080": ["stk_min_pole_chart_qry", "cntr_tm", "cur_prc"],
+        "ka10099": ["list", "code", "name"],
+        "ka20001": ["cur_prc", "flu_rt", "trde_qty"],
+        "00": ["trnm", "data", "type", "item", "values"],
+        "04": ["trnm", "data", "type", "item", "values"],
+        "0B": ["trnm", "data", "type", "item", "values"],
+        "0D": ["trnm", "data", "type", "item", "values"],
+        "0g": ["trnm", "data", "type", "item", "values"],
+        "0J": ["trnm", "data", "type", "item", "values"],
+        "0s": ["trnm", "data", "type", "item", "values"]
+    ]
 
     private struct CommitSummary: Decodable {
         let sha: String
@@ -133,8 +212,7 @@ final class KiwoomAPISpecMonitor: ObservableObject {
         case httpStatus(Int)
         case noCommit
         case invalidCommitSHA
-        case noTrackedTRs
-        case corruptedSavedSnapshot
+        case incompleteSpec
 
         var errorDescription: String? {
             switch self {
@@ -148,10 +226,8 @@ final class KiwoomAPISpecMonitor: ObservableObject {
                 return "공식 API 명세 파일의 변경 이력을 찾을 수 없습니다."
             case .invalidCommitSHA:
                 return "GitHub 응답에 유효한 명세 커밋 ID가 없습니다."
-            case .noTrackedTRs:
-                return "공식 명세에서 앱이 사용하는 TR을 찾지 못해 기준선을 갱신하지 않았습니다."
-            case .corruptedSavedSnapshot:
-                return "저장된 API 명세 기준선이 손상되어 변경을 안전하게 비교할 수 없습니다."
+            case .incompleteSpec:
+                return "공식 명세에서 앱이 사용하는 REST·WebSocket TR을 모두 찾지 못했습니다."
             }
         }
     }
@@ -163,23 +239,37 @@ final class KiwoomAPISpecMonitor: ObservableObject {
     @Published private(set) var changedTRCodes: [String]
     @Published private(set) var missingTRCodes: [String]
     @Published private(set) var isUpdatePending: Bool
+    @Published private(set) var verificationState: VerificationState = .notStarted
+    @Published private(set) var verificationStatus: String = "이번 실행의 명세 검증을 기다리는 중입니다."
+    @Published private(set) var verificationResults: [String] = []
 
     private let defaults: UserDefaults
     private let session: URLSession
     private var lastSeenSHA: String?
     private var lastSnapshot: [String: KiwoomAPIContractFingerprint] = [:]
     private var snapshotLoadFailed = false
+    private var hasAttemptedThisRun = false
 
     init(defaults: UserDefaults = .standard, session: URLSession = .shared) {
         self.defaults = defaults
         self.session = session
-        self.lastCheckedAt = defaults.object(forKey: StorageKey.lastAttempt) as? Date
+        self.lastCheckedAt = nil
         self.statusMessage = defaults.string(forKey: StorageKey.statusMessage) ?? "아직 공식 API 명세를 확인하지 않았습니다."
-        self.checkError = defaults.string(forKey: StorageKey.checkError)
+        self.checkError = nil
         self.changedTRCodes = defaults.stringArray(forKey: StorageKey.pendingTRCodes) ?? []
         self.missingTRCodes = defaults.stringArray(forKey: StorageKey.missingTRCodes) ?? []
         self.isUpdatePending = defaults.bool(forKey: StorageKey.isUpdatePending)
         self.lastSeenSHA = defaults.string(forKey: StorageKey.lastSeenSHA)
+        if let state = VerificationState(rawValue: defaults.string(forKey: StorageKey.verificationState) ?? ""),
+           state != .notStarted {
+            self.verificationState = state
+            self.verificationResults = defaults.stringArray(forKey: StorageKey.verificationResults) ?? []
+            let savedStatus = defaults.string(forKey: StorageKey.verificationStatus)
+                ?? "이전 실행에서 명세 검증 결과를 저장했습니다."
+            self.verificationStatus = state == .checking
+                ? "이전 실행에서 검증이 완료되지 않았습니다. 이번 실행에서 다시 시도합니다."
+                : "이전 실행 결과: \(savedStatus)"
+        }
 
         if let snapshotData = defaults.data(forKey: StorageKey.snapshot) {
             do {
@@ -194,81 +284,95 @@ final class KiwoomAPISpecMonitor: ObservableObject {
         }
     }
 
+    /// 같은 앱 실행에서 공식 명세 검증을 한 번만 수행하는 시작 검증 메서드
     func checkIfNeeded() async {
-        guard !isChecking else { return }
-        if let lastCheckedAt,
-           Date().timeIntervalSince(lastCheckedAt) < 24 * 60 * 60 {
-            return
-        }
-        await checkNow()
-    }
-
-    func checkNow() async {
-        guard !isChecking else { return }
+        guard !isChecking, !hasAttemptedThisRun else { return }
+        hasAttemptedThisRun = true
         isChecking = true
         defer { isChecking = false }
+
+        verificationState = .checking
+        verificationStatus = "공식 REST·WebSocket 명세를 가져와 이번 실행의 계약을 확인하고 있습니다."
+        verificationResults = []
+        persistVerification()
 
         let attemptDate = Date()
         lastCheckedAt = attemptDate
         defaults.set(attemptDate, forKey: StorageKey.lastAttempt)
 
         do {
-            guard !snapshotLoadFailed else {
-                throw MonitorError.corruptedSavedSnapshot
-            }
-
             let latestSHA = try await fetchLatestCommitSHA()
             guard Self.isValidCommitSHA(latestSHA) else {
                 throw MonitorError.invalidCommitSHA
             }
 
-            if latestSHA == lastSeenSHA, !lastSnapshot.isEmpty {
-                checkError = nil
-                defaults.removeObject(forKey: StorageKey.checkError)
-                updateStatusForSuccessfulCheck()
+            let specData = try await fetchSpec(at: latestSHA)
+            let newSnapshot = try KiwoomAPISpecParser.parseFingerprints(from: specData)
+            let missingCodes = KiwoomAPISpecParser.expectedTRCodes()
+                .subtracting(newSnapshot.keys)
+            guard missingCodes.isEmpty else {
+                throw MonitorError.incompleteSpec
+            }
+            verificationResults = Self.compareContracts(newSnapshot)
+            let failedResults = verificationResults.filter { $0.contains("불일치") || $0.contains("누락") }
+            guard failedResults.isEmpty else {
+                verificationState = .failed
+                verificationStatus = "명세는 읽었지만 앱 구현과 다른 계약이 \(failedResults.count)건 발견되었습니다."
+                checkError = verificationStatus
+                defaults.set(verificationStatus, forKey: StorageKey.checkError)
+                persistVerification()
                 return
             }
 
-            let specData = try await fetchSpec(at: latestSHA)
-            let newSnapshot = try KiwoomAPISpecParser.parseFingerprints(from: specData)
-            guard !newSnapshot.isEmpty else {
-                throw MonitorError.noTrackedTRs
-            }
-            let missingCodes = Self.trackedTRCodes.subtracting(newSnapshot.keys)
-
-            if lastSeenSHA == nil || lastSnapshot.isEmpty {
+            if snapshotLoadFailed {
                 lastSnapshot = newSnapshot
                 lastSeenSHA = latestSHA
-                missingTRCodes = missingCodes.sorted()
+                missingTRCodes = []
+                try persistSnapshot()
+                snapshotLoadFailed = false
+                checkError = nil
+                defaults.removeObject(forKey: StorageKey.checkError)
+                statusMessage = "저장된 기준선이 손상되어 검증한 공식 명세로 새 기준선을 저장했습니다."
+                persistStatus()
+            } else if lastSeenSHA == nil || lastSnapshot.isEmpty {
+                lastSnapshot = newSnapshot
+                lastSeenSHA = latestSHA
+                missingTRCodes = []
                 try persistSnapshot()
                 checkError = nil
                 defaults.removeObject(forKey: StorageKey.checkError)
-                statusMessage = "공식 API 명세 기준선을 저장했습니다. 이후 변경부터 감시합니다."
+                statusMessage = "공식 API 명세 기준선을 저장했습니다."
                 persistStatus()
-                return
+            } else if !snapshotLoadFailed {
+                let changedCodes = KiwoomAPISpecParser.expectedTRCodes().filter {
+                    lastSnapshot[$0] != newSnapshot[$0]
+                }
+                if !changedCodes.isEmpty {
+                    changedTRCodes = Array(Set(changedTRCodes).union(changedCodes)).sorted()
+                    isUpdatePending = true
+                }
+
+                lastSnapshot = newSnapshot
+                lastSeenSHA = latestSHA
+                missingTRCodes = []
+                try persistSnapshot()
+                checkError = nil
+                defaults.removeObject(forKey: StorageKey.checkError)
+                updateStatusForSuccessfulCheck()
             }
 
-            let changedCodes = Self.trackedTRCodes.filter {
-                lastSnapshot[$0] != newSnapshot[$0]
-            }
-            if !changedCodes.isEmpty {
-                changedTRCodes = Array(Set(changedTRCodes).union(changedCodes)).sorted()
-                isUpdatePending = true
-            }
-
-            lastSnapshot = newSnapshot
-            lastSeenSHA = latestSHA
-            missingTRCodes = missingCodes.sorted()
-            try persistSnapshot()
+            verificationState = .verified
+            verificationStatus = "공식 REST·WebSocket 명세와 앱 endpoint·요청·응답 계약 확인을 완료했습니다."
             checkError = nil
-            defaults.removeObject(forKey: StorageKey.checkError)
-            updateStatusForSuccessfulCheck()
+            persistVerification()
         } catch {
             let message = error.localizedDescription
             checkError = message
-            statusMessage = "공식 API 명세 확인 실패: \(message)"
             defaults.set(message, forKey: StorageKey.checkError)
-            persistStatus()
+            verificationState = .skipped
+            verificationStatus = "이번 실행의 명세 검증을 건너뜁니다: \(message) 다음 앱 실행에서 다시 시도합니다."
+            verificationResults = []
+            persistVerification()
         }
     }
 
@@ -341,6 +445,73 @@ final class KiwoomAPISpecMonitor: ObservableObject {
         defaults.set(statusMessage, forKey: StorageKey.statusMessage)
         defaults.set(changedTRCodes, forKey: StorageKey.pendingTRCodes)
         defaults.set(isUpdatePending, forKey: StorageKey.isUpdatePending)
+    }
+
+    /// 현재 실행의 검증 상태와 TR별 결과를 저장하는 메서드
+    private func persistVerification() {
+        defaults.set(verificationState.rawValue, forKey: StorageKey.verificationState)
+        defaults.set(verificationStatus, forKey: StorageKey.verificationStatus)
+        defaults.set(verificationResults, forKey: StorageKey.verificationResults)
+    }
+
+    /// 공식 계약을 앱의 endpoint 설정 및 지원 TR 집합과 대조해 표시할 결과를 만드는 메서드
+    private static func compareContracts(
+        _ contracts: [String: KiwoomAPIContractFingerprint]
+    ) -> [String] {
+        let websocketPathDifference = "/api/dostk/websocket"
+        return expectedTRCodes.sorted().compactMap { trCode in
+            guard let contract = contracts[trCode] else {
+                return "\(trCode): 공식 명세 누락"
+            }
+
+            let configuredPath = KiwoomEndpointStore.loadRecords()
+                .first { $0.trCodes.contains(trCode.lowercased()) }?.path
+            let endpointResult: String
+            if let configuredPath, configuredPath == contract.url {
+                endpointResult = "endpoint 일치"
+            } else if KiwoomAPISpecParser.trackedWebSocketTRCodes.contains(trCode),
+                      contract.url == websocketPathDifference,
+                      configuredPath == "/api/websocket" {
+                endpointResult = "endpoint 출처 표기 차이(공식 JSON/환경설정)"
+            } else {
+                endpointResult = "endpoint 불일치(공식 \(contract.url), 설정 \(configuredPath ?? "미등록"))"
+            }
+
+            let requestFieldCount = contract.requestHeaders.count + contract.requestBody.count
+            let responseFieldCount = contract.responseHeaders.count + contract.responseBody.count
+            let declaredRequestFields = implementedRequestBodyFields[trCode] ?? []
+            let declaredResponseFields = implementedResponseBodyFields[trCode] ?? []
+            let documentedRequestFields = Set(contract.requestBody.map(\.element))
+            let documentedResponseFields = Set(contract.responseBody.map(\.element))
+            let isWebSocket = KiwoomAPISpecParser.trackedWebSocketTRCodes.contains(trCode)
+            let requestHeaderFields = Set(contract.requestHeaders.map(\.element))
+            let requestMetadataMatches = isWebSocket
+                || (contract.method == "POST"
+                    && requestHeaderFields.contains("api-id")
+                    && contract.requestHeaders.first { $0.element == "api-id" }?.type == "String")
+            let requestTypesMatch = declaredRequestFields.allSatisfy { element in
+                let expectedType = isWebSocket && element == "data" ? "LIST" : "String"
+                return contract.requestBody.first { $0.element == element }?.type == expectedType
+            }
+            let responseTypesMatch = declaredResponseFields.allSatisfy { element in
+                let expectedType = element == "data" || element == "values"
+                    || element == "list" || element == "cntr_infr"
+                    || element == "stk_min_pole_chart_qry"
+                    ? "LIST"
+                    : "String"
+                return contract.responseBody.first { $0.element == element }?.type == expectedType
+            }
+            let requestResult = documentedRequestFields.isSuperset(of: declaredRequestFields)
+                && requestMetadataMatches
+                && requestTypesMatch
+                ? "요청 구현 일치"
+                : "요청 불일치"
+            let responseResult = documentedResponseFields.isSuperset(of: declaredResponseFields)
+                && responseTypesMatch
+                ? "응답 구현 일치"
+                : "응답 불일치"
+            return "\(trCode): \(endpointResult), \(requestResult)(\(requestFieldCount) 필드), \(responseResult)(\(responseFieldCount) 필드)"
+        }
     }
 
     private func updateStatusForSuccessfulCheck() {

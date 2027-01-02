@@ -9,6 +9,63 @@ import Foundation
 import Testing
 @testable import KiwoomDayTrader
 
+private final class APISpecMockURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var specData = Data()
+    private static var apiStatusCode = 200
+    private static var specStatusCode = 200
+    private static var failAPIRequest = false
+    private(set) static var requestCount = 0
+
+    static func configure(
+        specData: Data,
+        apiStatusCode: Int = 200,
+        specStatusCode: Int = 200,
+        failAPIRequest: Bool = false
+    ) {
+        lock.lock()
+        self.specData = specData
+        self.apiStatusCode = apiStatusCode
+        self.specStatusCode = specStatusCode
+        self.failAPIRequest = failAPIRequest
+        self.requestCount = 0
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self.requestCount += 1
+        let requestCount = Self.requestCount
+        let failAPIRequest = Self.failAPIRequest
+        let statusCode = requestCount == 1 ? Self.apiStatusCode : Self.specStatusCode
+        let data = Self.specData
+        Self.lock.unlock()
+
+        if requestCount == 1, failAPIRequest {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: statusCode,
+            httpVersion: nil,
+            headerFields: nil
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: requestCount == 1
+            ? Data("[{\"sha\":\"\(String(repeating: "a", count: 40))\"}]".utf8)
+            : data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite(.serialized)
 struct KiwoomDayTraderTests {
 
     @Test func example() async throws {
@@ -46,12 +103,12 @@ struct KiwoomDayTraderTests {
             "호가요청(ka10004)": {
               "meta": {"API ID": "ka10004", "API 명": "호가요청", "Method": "POST", "URL": "/api/dostk/mrkcond"},
               "request": {
-                "header": [{"element": "api-id", "depth": 0, "type": "String", "required": "Y", "length": "10", "한글명": "TR명"}],
-                "body": [{"element": "stk_cd", "depth": 0, "type": "String", "required": "Y", "length": "20", "한글명": "종목코드", "description": "excluded"}]
+                "header": [{"element": "api-id", "depth": 0, "type": "String", "required": "Y", "length": "10", "한글명": "TR명", "is_section": false}],
+                "body": [{"element": "stk_cd", "depth": 0, "type": "String", "required": "Y", "length": "20", "한글명": "종목코드", "is_section": false, "description": "excluded"}]
               },
               "response": {
                 "header": [],
-                "body": [{"element": "bid_req_base_tm", "depth": 0, "type": "String", "required": "N", "length": "20", "한글명": "호가잔량기준시간"}]
+                "body": [{"element": "bid_req_base_tm", "depth": 0, "type": "String", "required": "N", "length": "20", "한글명": "호가잔량기준시간", "is_section": false}]
               }
             },
             "미사용API(ka19999)": {
@@ -101,7 +158,7 @@ struct KiwoomDayTraderTests {
                   "request": {"header": [], "body": []},
                   "response": {
                     "header": [],
-                    "body": [{"element": "bid_req_base_tm", "depth": 0, "type": "\(responseType)", "required": "N", "length": "20", "한글명": "호가잔량기준시간"}]
+                    "body": [{"element": "bid_req_base_tm", "depth": 0, "type": "\(responseType)", "required": "N", "length": "20", "한글명": "호가잔량기준시간", "is_section": false}]
                   }
                 }
               }
@@ -111,6 +168,247 @@ struct KiwoomDayTraderTests {
         }
 
         #expect(try fingerprint(responseType: "String") != fingerprint(responseType: "Number"))
+    }
+
+    @Test @MainActor func startupContractValidationAlwaysFetchesOnceAndStoresCurrentResult() async throws {
+        let specURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Specs/kiwoom_api_spec.json")
+        let specData = try Data(contentsOf: specURL)
+        APISpecMockURLProtocol.configure(
+            specData: specData,
+            apiStatusCode: 200,
+            specStatusCode: 200
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [APISpecMockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+
+        let suiteName = "KiwoomDayTraderTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let savedSnapshot = try KiwoomAPISpecParser.parseFingerprints(from: specData)
+        defaults.set(try JSONEncoder().encode(savedSnapshot), forKey: "kiwoom.apiSpecMonitor.snapshot")
+        defaults.set(String(repeating: "a", count: 40), forKey: "kiwoom.apiSpecMonitor.lastSeenSHA")
+        defaults.set(Date(), forKey: "kiwoom.apiSpecMonitor.lastAttempt")
+
+        let monitor = KiwoomAPISpecMonitor(defaults: defaults, session: session)
+        await monitor.checkIfNeeded()
+        await monitor.checkIfNeeded()
+
+        #expect(monitor.verificationState == .verified)
+        #expect(monitor.verificationResults.count == KiwoomAPISpecParser.expectedTRCodes().count)
+        #expect(monitor.verificationResults.contains { $0.contains("endpoint 출처 표기 차이") })
+        #expect(APISpecMockURLProtocol.requestCount == 2)
+        #expect(defaults.string(forKey: "kiwoom.apiSpecMonitor.verificationState") == "verified")
+    }
+
+    @Test @MainActor func startupContractMismatchIsFailedAndDoesNotReplaceBaseline() async throws {
+        let specURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Specs/kiwoom_api_spec.json")
+        let specData = try Data(contentsOf: specURL)
+        var root = try #require(JSONSerialization.jsonObject(with: specData) as? [String: Any])
+        var apis = try #require(root["apis"] as? [String: [String: Any]])
+        let entry = try #require(apis.first { item in
+            (item.value["meta"] as? [String: Any])?["API ID"] as? String == "ka10004"
+        })
+        var api = entry.value
+        var request = try #require(api["request"] as? [String: Any])
+        request["body"] = []
+        api["request"] = request
+        var response = try #require(api["response"] as? [String: Any])
+        var responseFields = try #require(response["body"] as? [[String: Any]])
+        responseFields[0]["type"] = "Number"
+        response["body"] = responseFields
+        api["response"] = response
+        apis[entry.key] = api
+        root["apis"] = apis
+        let mismatchedSpec = try JSONSerialization.data(withJSONObject: root)
+
+        APISpecMockURLProtocol.configure(
+            specData: mismatchedSpec,
+            apiStatusCode: 200,
+            specStatusCode: 200
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [APISpecMockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+
+        let suiteName = "KiwoomDayTraderTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let priorSnapshot = Data("prior snapshot".utf8)
+        defaults.set(priorSnapshot, forKey: "kiwoom.apiSpecMonitor.snapshot")
+        defaults.set("prior-sha", forKey: "kiwoom.apiSpecMonitor.lastSeenSHA")
+
+        let monitor = KiwoomAPISpecMonitor(defaults: defaults, session: session)
+        await monitor.checkIfNeeded()
+
+        #expect(monitor.verificationState == .failed)
+        #expect(monitor.verificationResults.contains { $0.contains("ka10004") && $0.contains("요청 불일치") })
+        #expect(monitor.verificationResults.contains { $0.contains("ka10004") && $0.contains("응답 불일치") })
+        #expect(defaults.data(forKey: "kiwoom.apiSpecMonitor.snapshot") == priorSnapshot)
+        #expect(defaults.string(forKey: "kiwoom.apiSpecMonitor.lastSeenSHA") == "prior-sha")
+    }
+
+    @Test @MainActor func startupSpecFailureSkipsAndPreservesPreviousBaseline() async throws {
+        APISpecMockURLProtocol.configure(
+            specData: Data("not used".utf8),
+            apiStatusCode: 200,
+            specStatusCode: 404
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [APISpecMockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+
+        let suiteName = "KiwoomDayTraderTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let priorSnapshot = Data("prior snapshot".utf8)
+        defaults.set(priorSnapshot, forKey: "kiwoom.apiSpecMonitor.snapshot")
+        defaults.set("prior-sha", forKey: "kiwoom.apiSpecMonitor.lastSeenSHA")
+        defaults.set("verified", forKey: "kiwoom.apiSpecMonitor.verificationState")
+        defaults.set("이전 검증 결과", forKey: "kiwoom.apiSpecMonitor.verificationStatus")
+
+        let monitor = KiwoomAPISpecMonitor(defaults: defaults, session: session)
+        #expect(monitor.verificationState == .verified)
+        #expect(monitor.verificationStatus.contains("이전 실행 결과"))
+        await monitor.checkIfNeeded()
+        await monitor.checkIfNeeded()
+
+        #expect(monitor.verificationState == .skipped)
+        #expect(monitor.verificationStatus.contains("건너뜁니다"))
+        #expect(!monitor.verificationStatus.contains("완료했습니다"))
+        #expect(defaults.data(forKey: "kiwoom.apiSpecMonitor.snapshot") == priorSnapshot)
+        #expect(defaults.string(forKey: "kiwoom.apiSpecMonitor.lastSeenSHA") == "prior-sha")
+        #expect(APISpecMockURLProtocol.requestCount == 2)
+    }
+
+    @Test @MainActor func successfulRunReplacesCorruptedSavedBaseline() async throws {
+        let specURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Specs/kiwoom_api_spec.json")
+        let specData = try Data(contentsOf: specURL)
+        APISpecMockURLProtocol.configure(
+            specData: specData,
+            apiStatusCode: 200,
+            specStatusCode: 200
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [APISpecMockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+
+        let suiteName = "KiwoomDayTraderTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(Data("corrupted snapshot".utf8), forKey: "kiwoom.apiSpecMonitor.snapshot")
+        defaults.set("prior-sha", forKey: "kiwoom.apiSpecMonitor.lastSeenSHA")
+
+        let monitor = KiwoomAPISpecMonitor(defaults: defaults, session: session)
+        await monitor.checkIfNeeded()
+
+        #expect(monitor.verificationState == .verified)
+        #expect(try JSONDecoder().decode(
+            [String: KiwoomAPIContractFingerprint].self,
+            from: #require(defaults.data(forKey: "kiwoom.apiSpecMonitor.snapshot"))
+        ).count == KiwoomAPISpecParser.expectedTRCodes().count)
+        #expect(defaults.string(forKey: "kiwoom.apiSpecMonitor.lastSeenSHA") == String(repeating: "a", count: 40))
+    }
+
+    @Test @MainActor func startupGitHubConnectionFailureSkipsWithoutUsingStoredSnapshot() async throws {
+        APISpecMockURLProtocol.configure(
+            specData: Data(),
+            failAPIRequest: true
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [APISpecMockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+
+        let suiteName = "KiwoomDayTraderTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let priorSnapshot = Data("prior snapshot".utf8)
+        defaults.set(priorSnapshot, forKey: "kiwoom.apiSpecMonitor.snapshot")
+        defaults.set("prior-sha", forKey: "kiwoom.apiSpecMonitor.lastSeenSHA")
+
+        let monitor = KiwoomAPISpecMonitor(defaults: defaults, session: session)
+        await monitor.checkIfNeeded()
+
+        #expect(monitor.verificationState == .skipped)
+        #expect(monitor.verificationResults.isEmpty)
+        #expect(defaults.data(forKey: "kiwoom.apiSpecMonitor.snapshot") == priorSnapshot)
+        #expect(defaults.string(forKey: "kiwoom.apiSpecMonitor.lastSeenSHA") == "prior-sha")
+        #expect(APISpecMockURLProtocol.requestCount == 1)
+    }
+
+    @Test @MainActor func malformedStartupSpecIsSkippedRatherThanAccepted() async throws {
+        APISpecMockURLProtocol.configure(
+            specData: Data("{".utf8),
+            apiStatusCode: 200,
+            specStatusCode: 200
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [APISpecMockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+
+        let suiteName = "KiwoomDayTraderTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let priorSnapshot = Data("prior snapshot".utf8)
+        defaults.set(priorSnapshot, forKey: "kiwoom.apiSpecMonitor.snapshot")
+        defaults.set("prior-sha", forKey: "kiwoom.apiSpecMonitor.lastSeenSHA")
+
+        let monitor = KiwoomAPISpecMonitor(defaults: defaults, session: session)
+        await monitor.checkIfNeeded()
+
+        #expect(monitor.verificationState == .skipped)
+        #expect(monitor.verificationStatus.contains("건너뜁니다"))
+        #expect(monitor.verificationResults.isEmpty)
+        #expect(defaults.data(forKey: "kiwoom.apiSpecMonitor.snapshot") == priorSnapshot)
+        #expect(defaults.string(forKey: "kiwoom.apiSpecMonitor.lastSeenSHA") == "prior-sha")
+    }
+
+    @Test @MainActor func malformedFieldMetadataSkipsStartupValidation() async throws {
+        let specURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Specs/kiwoom_api_spec.json")
+        let specData = try Data(contentsOf: specURL)
+        var root = try #require(JSONSerialization.jsonObject(with: specData) as? [String: Any])
+        var apis = try #require(root["apis"] as? [String: [String: Any]])
+        let entry = try #require(apis.first { item in
+            (item.value["meta"] as? [String: Any])?["API ID"] as? String == "ka10004"
+        })
+        var api = entry.value
+        var response = try #require(api["response"] as? [String: Any])
+        var responseFields = try #require(response["body"] as? [[String: Any]])
+        responseFields[0].removeValue(forKey: "type")
+        response["body"] = responseFields
+        api["response"] = response
+        apis[entry.key] = api
+        root["apis"] = apis
+
+        APISpecMockURLProtocol.configure(
+            specData: try JSONSerialization.data(withJSONObject: root),
+            apiStatusCode: 200,
+            specStatusCode: 200
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [APISpecMockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let suiteName = "KiwoomDayTraderTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let monitor = KiwoomAPISpecMonitor(defaults: defaults, session: session)
+        await monitor.checkIfNeeded()
+
+        #expect(monitor.verificationState == .skipped)
+        #expect(monitor.verificationStatus.contains("건너뜁니다"))
     }
 
     @Test func accountSummaryParserMapsOfficialKt00004Fields() {
