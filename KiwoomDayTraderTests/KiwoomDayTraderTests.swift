@@ -91,6 +91,61 @@ struct KiwoomDayTraderTests {
         #expect(logMessage == "[REST 호출] api-id:ka10004(호가요청)")
     }
 
+    /// 2027-01-02 19:17, Copilot: 저장소의 공식 JSON에서 한글 실시간 FID 설명을 확인합니다.
+    @Test func parsesRealtimeMetadataFromOfficialSpec() throws {
+        let specURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Specs/kiwoom_api_spec.json")
+        let metadata = try KiwoomAPISpecParser.parseRealtimeFieldMetadata(
+            from: Data(contentsOf: specURL)
+        )
+
+        #expect(metadata["0B"]?.koreanName == "주식체결")
+        #expect(metadata["0B"]?.fields["10"]?.koreanName == "현재가")
+        #expect(metadata["0B"]?.fields["10"]?.description.contains("원") == true)
+        #expect(metadata["0G"]?.koreanName == "ETF NAV")
+        #expect(metadata["0g"]?.koreanName == "주식종목정보")
+    }
+
+    /// 2027-01-02 19:17, Copilot: API ID와 FID는 명세 키·대소문자를 그대로 보존합니다.
+    @Test func realtimeMetadataUsesExactAPIIDAndFID() throws {
+        let json = """
+        {
+          "apis": {
+            "화면 표시용 키": {
+              "meta": {"API ID": "0g", "API 명": "소문자 API"},
+              "response": {
+                "body": [
+                  {"element": "data", "depth": 0},
+                  {"element": "values", "depth": 1},
+                  {"element": "fId", "depth": 2, "한글명": "대소문자 필드", "description": "원문 보존"}
+                ]
+              }
+            }
+          }
+        }
+        """
+        let metadata = try KiwoomAPISpecParser.parseRealtimeFieldMetadata(from: Data(json.utf8))
+
+        #expect(metadata["0g"]?.koreanName == "소문자 API")
+        #expect(metadata["화면 표시용 키"] == nil)
+        #expect(metadata["0g"]?.fields["fId"]?.koreanName == "대소문자 필드")
+        #expect(metadata["0g"]?.fields["FID"] == nil)
+    }
+
+    /// 2027-01-02 19:17, Copilot: 잘못된 JSON 구조가 조용히 빈 조회 결과가 되지 않는지 검증합니다.
+    @Test func malformedRealtimeMetadataSpecThrows() {
+        var didThrow = false
+        do {
+            _ = try KiwoomAPISpecParser.parseRealtimeFieldMetadata(from: Data(#"{"apis":{}}"#.utf8))
+        } catch {
+            didThrow = true
+        }
+
+        #expect(didThrow)
+    }
+
     @Test func apiSpecFingerprintChangesWhenResponseFieldTypeChanges() throws {
         func fingerprint(responseType: String) throws -> KiwoomAPIContractFingerprint {
             let json = """

@@ -1,9 +1,10 @@
 // ============================================================================
 // 파일명: KiwoomAPISpecMonitor.swift
-// 설명: 키움 공식 GitHub REST API 명세 변경을 감시하고 앱 사용 TR의 요청·응답 스키마 변경을 알리는 모듈
+// 설명: 키움 공식 API 명세의 REST 변경 감시와 실시간 FID 진단 메타데이터 조회를 담당하는 모듈
 // 변경이력:
 // 1. 2027-01-01 11:46, Copilot SDK (VS Code) - 공식 API 명세의 앱 사용 TR 변경 감시 및 설정 화면 알림 추가
 // 2. 2027-01-01 14:00, Copilot SDK (VS Code) - 공식 meta.API 명칭을 로그 포맷터가 읽을 수 있도록 영구 저장
+// 3. 2027-01-02 19:17, Copilot - 공식 명세의 WebSocket FID 설명을 진단용으로 파싱·캐시
 // ============================================================================
 
 import Combine
@@ -27,6 +28,44 @@ struct KiwoomAPIContractFingerprint: Codable, Equatable {
     let requestBody: [KiwoomAPIFieldFingerprint]
     let responseHeaders: [KiwoomAPIFieldFingerprint]
     let responseBody: [KiwoomAPIFieldFingerprint]
+}
+
+struct KiwoomRealtimeFIDDescription: Codable, Equatable, Sendable {
+    let koreanName: String
+    let description: String
+}
+
+struct KiwoomRealtimeAPIMetadata: Codable, Equatable, Sendable {
+    let koreanName: String
+    let fields: [String: KiwoomRealtimeFIDDescription]
+}
+
+nonisolated final class KiwoomRealtimeFieldMetadataStore: @unchecked Sendable {
+    static let shared = KiwoomRealtimeFieldMetadataStore()
+
+    private let lock = NSLock()
+    private var metadata: [String: KiwoomRealtimeAPIMetadata] = [:]
+
+    /// 2027-01-02 19:17, Copilot: 공식 명세에서 파싱한 진단 전용 메타데이터를 메모리에 교체합니다.
+    func replace(with metadata: [String: KiwoomRealtimeAPIMetadata]) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.metadata = metadata
+    }
+
+    /// 2027-01-02 19:17, Copilot: 대소문자를 보존한 API ID로 진단 메타데이터를 조회합니다.
+    func metadata(for apiID: String) -> KiwoomRealtimeAPIMetadata? {
+        lock.lock()
+        defer { lock.unlock() }
+        return metadata[apiID]
+    }
+
+    /// 2027-01-02 19:17, Copilot: 진단 메타데이터가 아직 로드되지 않았는지 반환합니다.
+    var isEmpty: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return metadata.isEmpty
+    }
 }
 
 enum KiwoomAPISpecParser {
@@ -73,6 +112,74 @@ enum KiwoomAPISpecParser {
         return fingerprints
     }
 
+    /// 2027-01-02 19:17, Copilot: 공식 JSON의 meta API ID와 response.values FID 설명을 추출합니다.
+    static func parseRealtimeFieldMetadata(
+        from data: Data
+    ) throws -> [String: KiwoomRealtimeAPIMetadata] {
+        guard
+            let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let apis = root["apis"] as? [String: [String: Any]]
+        else {
+            throw KiwoomAPISpecParserError.invalidRealtimeSpec
+        }
+
+        var result: [String: KiwoomRealtimeAPIMetadata] = [:]
+        for api in apis.values {
+            guard
+                let response = api["response"] as? [String: Any],
+                let body = response["body"] as? [[String: Any]]
+            else {
+                continue
+            }
+
+            var isValuesSection = false
+            var fields: [String: KiwoomRealtimeFIDDescription] = [:]
+            for item in body {
+                guard let depth = item["depth"] as? Int else { continue }
+                guard let element = item["element"] as? String else {
+                    if depth == 2 && isValuesSection {
+                        throw KiwoomAPISpecParserError.invalidRealtimeSpec
+                    }
+                    continue
+                }
+
+                if depth == 0 {
+                    isValuesSection = false
+                } else if depth == 1 {
+                    isValuesSection = element == "values"
+                } else if depth == 2 && isValuesSection {
+                    guard fields[element] == nil else {
+                        throw KiwoomAPISpecParserError.duplicateRealtimeFID(element)
+                    }
+                    fields[element] = KiwoomRealtimeFIDDescription(
+                        koreanName: item["한글명"] as? String ?? "",
+                        description: item["description"] as? String ?? ""
+                    )
+                }
+            }
+
+            guard !fields.isEmpty else { continue }
+            guard
+                let metadata = api["meta"] as? [String: Any],
+                let apiID = metadata["API ID"] as? String,
+                !apiID.isEmpty,
+                let koreanName = metadata["API 명"] as? String,
+                !koreanName.isEmpty
+            else {
+                throw KiwoomAPISpecParserError.invalidRealtimeSpec
+            }
+            guard result[apiID] == nil else {
+                throw KiwoomAPISpecParserError.duplicateRealtimeAPIID(apiID)
+            }
+            result[apiID] = KiwoomRealtimeAPIMetadata(koreanName: koreanName, fields: fields)
+        }
+
+        guard !result.isEmpty else {
+            throw KiwoomAPISpecParserError.invalidRealtimeSpec
+        }
+        return result
+    }
+
     private static func parseFields(_ value: Any?) -> [KiwoomAPIFieldFingerprint] {
         guard let items = value as? [[String: Any]] else { return [] }
         return items.compactMap { item in
@@ -92,9 +199,21 @@ enum KiwoomAPISpecParser {
 
 private enum KiwoomAPISpecParserError: LocalizedError {
     case invalidSpec
+    case invalidRealtimeSpec
+    case duplicateRealtimeAPIID(String)
+    case duplicateRealtimeFID(String)
 
     var errorDescription: String? {
-        "공식 API 명세 JSON 형식이 올바르지 않습니다."
+        switch self {
+        case .invalidSpec:
+            "공식 API 명세 JSON 형식이 올바르지 않습니다."
+        case .invalidRealtimeSpec:
+            "공식 API 명세의 실시간 FID 구조가 올바르지 않습니다."
+        case .duplicateRealtimeAPIID(let apiID):
+            "공식 API 명세에 중복된 실시간 API ID가 있습니다: \(apiID)"
+        case .duplicateRealtimeFID(let fid):
+            "공식 API 명세에 중복된 실시간 FID가 있습니다: \(fid)"
+        }
     }
 }
 
@@ -121,6 +240,7 @@ final class KiwoomAPISpecMonitor: ObservableObject {
         static let missingTRCodes = "kiwoom.apiSpecMonitor.missingTRCodes"
         static let statusMessage = "kiwoom.apiSpecMonitor.statusMessage"
         static let checkError = "kiwoom.apiSpecMonitor.checkError"
+        static let realtimeFieldMetadata = "kiwoom.apiSpecMonitor.realtimeFieldMetadata"
     }
 
     private struct CommitSummary: Decodable {
@@ -166,13 +286,19 @@ final class KiwoomAPISpecMonitor: ObservableObject {
 
     private let defaults: UserDefaults
     private let session: URLSession
+    private let realtimeFieldMetadataStore: KiwoomRealtimeFieldMetadataStore
     private var lastSeenSHA: String?
     private var lastSnapshot: [String: KiwoomAPIContractFingerprint] = [:]
     private var snapshotLoadFailed = false
 
-    init(defaults: UserDefaults = .standard, session: URLSession = .shared) {
+    init(
+        defaults: UserDefaults = .standard,
+        session: URLSession = .shared,
+        realtimeFieldMetadataStore: KiwoomRealtimeFieldMetadataStore = .shared
+    ) {
         self.defaults = defaults
         self.session = session
+        self.realtimeFieldMetadataStore = realtimeFieldMetadataStore
         self.lastCheckedAt = defaults.object(forKey: StorageKey.lastAttempt) as? Date
         self.statusMessage = defaults.string(forKey: StorageKey.statusMessage) ?? "아직 공식 API 명세를 확인하지 않았습니다."
         self.checkError = defaults.string(forKey: StorageKey.checkError)
@@ -180,6 +306,20 @@ final class KiwoomAPISpecMonitor: ObservableObject {
         self.missingTRCodes = defaults.stringArray(forKey: StorageKey.missingTRCodes) ?? []
         self.isUpdatePending = defaults.bool(forKey: StorageKey.isUpdatePending)
         self.lastSeenSHA = defaults.string(forKey: StorageKey.lastSeenSHA)
+
+        if let metadataData = defaults.data(forKey: StorageKey.realtimeFieldMetadata) {
+            do {
+                let metadata = try JSONDecoder().decode(
+                    [String: KiwoomRealtimeAPIMetadata].self,
+                    from: metadataData
+                )
+                realtimeFieldMetadataStore.replace(with: metadata)
+            } catch {
+                let message = "저장된 실시간 FID 명세 메타데이터를 읽을 수 없습니다."
+                self.checkError = message
+                self.statusMessage = "공식 API 명세 확인 실패: " + message
+            }
+        }
 
         if let snapshotData = defaults.data(forKey: StorageKey.snapshot) {
             do {
@@ -196,7 +336,8 @@ final class KiwoomAPISpecMonitor: ObservableObject {
 
     func checkIfNeeded() async {
         guard !isChecking else { return }
-        if let lastCheckedAt,
+        if !realtimeFieldMetadataStore.isEmpty,
+           let lastCheckedAt,
            Date().timeIntervalSince(lastCheckedAt) < 24 * 60 * 60 {
             return
         }
@@ -222,7 +363,9 @@ final class KiwoomAPISpecMonitor: ObservableObject {
                 throw MonitorError.invalidCommitSHA
             }
 
-            if latestSHA == lastSeenSHA, !lastSnapshot.isEmpty {
+            if latestSHA == lastSeenSHA,
+               !lastSnapshot.isEmpty,
+               !realtimeFieldMetadataStore.isEmpty {
                 checkError = nil
                 defaults.removeObject(forKey: StorageKey.checkError)
                 updateStatusForSuccessfulCheck()
@@ -231,6 +374,10 @@ final class KiwoomAPISpecMonitor: ObservableObject {
 
             let specData = try await fetchSpec(at: latestSHA)
             let newSnapshot = try KiwoomAPISpecParser.parseFingerprints(from: specData)
+            let realtimeMetadata = try KiwoomAPISpecParser.parseRealtimeFieldMetadata(from: specData)
+            let realtimeMetadataData = try JSONEncoder().encode(realtimeMetadata)
+            defaults.set(realtimeMetadataData, forKey: StorageKey.realtimeFieldMetadata)
+            realtimeFieldMetadataStore.replace(with: realtimeMetadata)
             guard !newSnapshot.isEmpty else {
                 throw MonitorError.noTrackedTRs
             }
