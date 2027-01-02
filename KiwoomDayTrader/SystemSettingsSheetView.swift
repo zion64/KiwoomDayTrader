@@ -17,6 +17,7 @@
 // 12. 2026-12-31 17:24, 고정 5개 엔드포인트 필드를 KiwoomEndpoints.json 기반 1:N(엔드포인트:TR, 단일 TR 유일 소속 보장) 동적 레코드 추가·수정·삭제 UI로 개편
 // 13. 2027-01-01 11:46, 공식 API 명세 변경 감시 상태·변경 TR·수동 확인 UI 추가
 // 14. 2027-01-02 12:42, Copilot, 일반 진단 로그 최소 수준 선택 추가
+// 15. 2027-01-02 19:14, Copilot, 공식 명세 변경 및 누락 TR을 REST와 WebSocket으로 구분 표시
 // ============================================================================
 
 import SwiftUI
@@ -438,14 +439,26 @@ struct SystemSettingsSheetView: View {
                     .foregroundColor(.secondary)
             }
 
-            if !apiSpecMonitor.changedTRCodes.isEmpty {
-                Text("변경된 앱 사용 TR: \(apiSpecMonitor.changedTRCodes.joined(separator: ", "))")
+            if !apiSpecMonitor.changedRESTTRCodes.isEmpty {
+                Text("변경된 REST TR: \(apiSpecMonitor.changedRESTTRCodes.joined(separator: ", "))")
                     .scaledFont(size: 11, weight: .semibold, scale: fontScale)
                     .foregroundColor(.orange)
             }
 
-            if !apiSpecMonitor.missingTRCodes.isEmpty {
-                Text("공식 명세 파일에서 찾지 못한 앱 사용 TR: \(apiSpecMonitor.missingTRCodes.joined(separator: ", "))")
+            if !apiSpecMonitor.changedWebSocketTRCodes.isEmpty {
+                Text("변경된 WebSocket TR: \(apiSpecMonitor.changedWebSocketTRCodes.joined(separator: ", "))")
+                    .scaledFont(size: 11, weight: .semibold, scale: fontScale)
+                    .foregroundColor(.orange)
+            }
+
+            if !apiSpecMonitor.missingRESTTRCodes.isEmpty {
+                Text("공식 명세에서 찾지 못한 REST TR: \(apiSpecMonitor.missingRESTTRCodes.joined(separator: ", "))")
+                    .scaledFont(size: 10.5, scale: fontScale)
+                    .foregroundColor(.orange)
+            }
+
+            if !apiSpecMonitor.missingWebSocketTRCodes.isEmpty {
+                Text("공식 명세에서 찾지 못한 WebSocket TR: \(apiSpecMonitor.missingWebSocketTRCodes.joined(separator: ", "))")
                     .scaledFont(size: 10.5, scale: fontScale)
                     .foregroundColor(.orange)
             }
